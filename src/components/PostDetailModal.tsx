@@ -262,7 +262,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                     resolvedUrl,
                   ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
-                  const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
+                  const cleanId = (post.id || '').replace(/^reel-/, '').replace(/^post-/, '');
                   const permanentSrc = sources.find((s) =>
                     s.startsWith('/api/media/') ||
                     s.startsWith('https://') ||
@@ -506,7 +506,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                       </span>
                     </div>
                     <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                      ₹{post.productTag.price.toLocaleString('en-IN')}
+                      ₹{(post.productTag.price ?? 0).toLocaleString('en-IN')}
                     </p>
                   </div>
                 </div>
@@ -525,7 +525,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             )}
 
             {/* Comments list */}
-            {post.comments.length === 0 ? (
+            {!Array.isArray(post.comments) || post.comments.length === 0 ? (
               <div className="text-center py-8 text-neutral-400 text-xs">
                 No comments yet. Start the conversation!
               </div>
@@ -668,7 +668,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             </div>
 
             <div className="text-xs font-semibold text-neutral-900 dark:text-white">
-              {post.likesCount.toLocaleString()} likes
+              {(post.likesCount ?? 0).toLocaleString()} likes
             </div>
             <div className="text-[10px] text-neutral-400 uppercase mt-0.5 tracking-wider">
               {post.timestamp}

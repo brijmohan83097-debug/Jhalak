@@ -1412,10 +1412,11 @@ export default function App() {
     setPosts((prev) =>
       prev.map((post) => {
         if (post.id === postId) {
+          const existingComments = Array.isArray(post.comments) ? post.comments : [];
           return {
             ...post,
-            comments: [...post.comments, newComment],
-            commentsCount: post.comments.length + 1,
+            comments: [...existingComments, newComment],
+            commentsCount: existingComments.length + 1,
           };
         }
         return post;
@@ -1441,9 +1442,10 @@ export default function App() {
     if (selectedPostDetail && selectedPostDetail.id === postId) {
       setSelectedPostDetail((prev) => {
         if (!prev) return null;
+        const existingComments = Array.isArray(prev.comments) ? prev.comments : [];
         return {
           ...prev,
-          comments: [...prev.comments, newComment],
+          comments: [...existingComments, newComment],
         };
       });
     }
@@ -1453,9 +1455,11 @@ export default function App() {
         if (!prev) return null;
         return {
           ...prev,
-          posts: prev.posts.map((p) =>
-            p.id === postId ? { ...p, comments: [...p.comments, newComment] } : p
-          ),
+          posts: prev.posts.map((p) => {
+            if (p.id !== postId) return p;
+            const existingComments = Array.isArray(p.comments) ? p.comments : [];
+            return { ...p, comments: [...existingComments, newComment] };
+          }),
         };
       });
     }
@@ -1801,10 +1805,10 @@ export default function App() {
   };
 
   const handleUserBlocked = (username: string) => {
-    const clean = username.toLowerCase().replace(/^@/, '').trim();
+    const clean = (username || '').toLowerCase().replace(/^@/, '').trim();
     moderationService.blockUser(clean);
-    setPosts((prev) => prev.filter((p) => p.username.toLowerCase() !== clean));
-    setReels((prev) => prev.filter((r) => r.username.toLowerCase() !== clean));
+    setPosts((prev) => prev.filter((p) => (p.username || '').toLowerCase().replace(/^@/, '').trim() !== clean));
+    setReels((prev) => prev.filter((r) => (r.username || '').toLowerCase().replace(/^@/, '').trim() !== clean));
     setBlockedVersion((v) => v + 1);
     showToast(`Blocked @${clean}. Their content has been hidden from your feed 🚫`);
   };
@@ -1987,10 +1991,10 @@ export default function App() {
   };
 
   const handleAdminBanUser = (username: string) => {
-    const clean = username.toLowerCase().replace(/^@/, '').trim();
+    const clean = (username || '').toLowerCase().replace(/^@/, '').trim();
     moderationService.banUserAccount(clean);
-    setPosts((prev) => prev.filter((p) => p.username.toLowerCase() !== clean));
-    setReels((prev) => prev.filter((r) => r.username.toLowerCase() !== clean));
+    setPosts((prev) => prev.filter((p) => (p.username || '').toLowerCase().replace(/^@/, '').trim() !== clean));
+    setReels((prev) => prev.filter((r) => (r.username || '').toLowerCase().replace(/^@/, '').trim() !== clean));
     setBlockedVersion((v) => v + 1);
     showToast(`User @${clean} account banned & all posts removed. 🚫`);
   };
@@ -2137,9 +2141,10 @@ export default function App() {
     setPosts((prev) =>
       prev.map((post) => {
         if (post.id === postId) {
+          const existingComments = Array.isArray(post.comments) ? post.comments : [];
           return {
             ...post,
-            comments: post.comments.map((c) => {
+            comments: existingComments.map((c) => {
               if (c.id === commentId) {
                 const isLiked = !c.isLiked;
                 const likesCount = isLiked
@@ -2468,10 +2473,11 @@ export default function App() {
     setReels((prev) =>
       prev.map((reel) => {
         if (reel.id === reelId) {
+          const existingComments = Array.isArray(reel.comments) ? reel.comments : [];
           return {
             ...reel,
-            commentsCount: reel.commentsCount + 1,
-            comments: [...reel.comments, newComment],
+            commentsCount: (reel.commentsCount || existingComments.length || 0) + 1,
+            comments: [...existingComments, newComment],
           };
         }
         return reel;
@@ -4025,7 +4031,7 @@ export default function App() {
                   )) ||
                   (currentUser.email && selectedProfileUser.email && currentUser.email.toLowerCase() === selectedProfileUser.email.toLowerCase()) ||
                   selectedProfileUser.id === 'user-me' ||
-                  selectedProfileUser.username.toLowerCase().replace(/^@/, '') === 'you'
+                  (selectedProfileUser.username || '').toLowerCase().replace(/^@/, '') === 'you'
                 )
               );
 
@@ -4064,7 +4070,7 @@ export default function App() {
                   )) ||
                   (currentUser.email && selectedProfileUser.email && currentUser.email.toLowerCase() === selectedProfileUser.email.toLowerCase()) ||
                   selectedProfileUser.id === 'user-me' ||
-                  selectedProfileUser.username.toLowerCase().replace(/^@/, '') === 'you'
+                  (selectedProfileUser.username || '').toLowerCase().replace(/^@/, '') === 'you'
                 )
               );
 

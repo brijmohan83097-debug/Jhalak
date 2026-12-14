@@ -44,8 +44,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   };
 
   const filteredConversations = conversations.filter((c) =>
-    c.user.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    c.user.username.toLowerCase().includes(searchQuery.toLowerCase())
+    (c.user?.name || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+    (c.user?.username || '').toLowerCase().includes(searchQuery.toLowerCase())
   );
 
   return (
@@ -118,7 +118,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 </span>
               </div>
               <span className="text-[11px] text-neutral-600 dark:text-neutral-400 truncate max-w-[65px]">
-                {c.user.name.split(' ')[0]}
+                {(c.user?.name || c.user?.username || 'User').split(' ')[0]}
               </span>
             </div>
           ))}

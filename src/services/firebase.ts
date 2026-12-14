@@ -187,6 +187,16 @@ export interface FirestoreErrorInfo {
   };
 }
 
+function isFirestorePermissionError(error: unknown): boolean {
+  const code = String((error as any)?.code || '').toLowerCase();
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    msg.includes('permission-denied') ||
+    msg.includes('missing or insufficient permissions')
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -880,11 +890,18 @@ export function subscribeToFirestoreUsers(callback: (users: User[]) => void): ()
         callback(users);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, 'users');
+        if (isFirestorePermissionError(error)) {
+          handleFirestoreError(error, OperationType.GET, 'users');
+        }
+        console.warn('[Firestore] Users subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, 'users');
+    if (isFirestorePermissionError(error)) {
+      handleFirestoreError(error, OperationType.GET, 'users');
+    }
+    console.warn('[Firestore] Users subscription setup notice:', (error as any)?.message || error);
+    return () => {};
   }
 }
 
@@ -906,11 +923,18 @@ export function subscribeToUserProfile(
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+        if (isFirestorePermissionError(error)) {
+          handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+        }
+        console.warn('[Firestore] Profile subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+    if (isFirestorePermissionError(error)) {
+      handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+    }
+    console.warn('[Firestore] Profile subscription setup notice:', (error as any)?.message || error);
+    return () => {};
   }
 }
 
@@ -1195,11 +1219,18 @@ export function subscribeToFirestorePosts(callback: (posts: Post[]) => void) {
         callback(uniquePosts);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+        if (isFirestorePermissionError(error)) {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
+        console.warn('[Firestore] Posts subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+    if (isFirestorePermissionError(error)) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+    console.warn('[Firestore] Posts subscription setup notice:', (error as any)?.message || error);
+    return () => {};
   }
 }
 
@@ -2102,11 +2133,18 @@ export function subscribeToFirestoreConversations(
         callback(convs);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+        if (isFirestorePermissionError(error)) {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
+        console.warn('[Firestore] Conversations subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+    if (isFirestorePermissionError(error)) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+    console.warn('[Firestore] Conversations subscription setup notice:', (error as any)?.message || error);
+    return () => {};
   }
 }
 

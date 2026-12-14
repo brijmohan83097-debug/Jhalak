@@ -252,7 +252,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       addCreator({
         id: p.userId || uname,
         username: p.username,
-        name: p.username.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+        name: (p.username || 'User').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
         avatar: p.userAvatar || `https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80`,
         isVerified: p.isVerified || false,
         followersCount: 0,
@@ -329,8 +329,8 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     if (!q) return creators.slice(0, 6);
     return creators.filter(
       (c) =>
-        c.username.toLowerCase().includes(q) ||
-        c.name.toLowerCase().includes(q) ||
+        (c.username || '').toLowerCase().includes(q) ||
+        (c.name || '').toLowerCase().includes(q) ||
         (c.bio && c.bio.toLowerCase().includes(q))
     );
   }, [creators, searchQuery]);
@@ -632,7 +632,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                           @{creator.username}
                         </p>
                         <p className="text-[11px] text-rose-500 font-semibold mt-0.5">
-                          {(creator.followersCount / 1000).toFixed(1)}k followers
+                          {((creator.followersCount || 0) / 1000).toFixed(1)}k followers
                         </p>
                       </div>
                     </div>

@@ -79,12 +79,31 @@ export const GoLiveStudio: React.FC<GoLiveStudioProps> = ({
       try {
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           const stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: isFrontCamera ? 'user' : 'environment' },
+            video: isFrontCamera
+              ? { facingMode: 'user', frameRate: { ideal: 30, max: 30 } }
+              : { facingMode: 'environment' },
             audio: true,
           });
+          const vTrack = stream.getVideoTracks()[0];
+          if (vTrack && isFrontCamera) {
+            try {
+              const caps = typeof (vTrack as any).getCapabilities === 'function'
+                ? ((vTrack as any).getCapabilities() as any)
+                : null;
+              if (caps?.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
+                const resetZoom = 1 >= caps.zoom.min && 1 <= caps.zoom.max ? 1 : caps.zoom.min;
+                if (typeof (vTrack as any).applyConstraints === 'function') {
+                  await (vTrack as any).applyConstraints({ advanced: [{ zoom: resetZoom }] }).catch(() => {});
+                }
+              }
+            } catch {}
+          }
           if (active && videoPreviewRef.current) {
             videoPreviewRef.current.srcObject = stream;
             mediaStreamRef.current = stream;
+            videoPreviewRef.current.play().catch(() => {});
+          } else {
+            stream.getTracks().forEach((t) => t.stop());
           }
         }
       } catch {

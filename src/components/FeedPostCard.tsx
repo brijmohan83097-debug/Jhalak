@@ -547,7 +547,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     setCommentText('');
   };
 
-  const isLongCaption = post.caption.length > 90;
+  const isLongCaption = (post.caption || '').length > 90;
 
   const handleReportPostAction = () => {
     setShowOptionsMenu(false);
@@ -555,7 +555,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     moderationService.reportItem({
       id: post.id,
       type: 'post',
-      username: post.username,
+      username: post.username || '',
       reason: 'Inappropriate content',
     });
     if (onReportPost) {
@@ -602,10 +602,10 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   const handleBlockUserAction = () => {
     setShowOptionsMenu(false);
     setIsDismissed(true);
-    const clean = post.username.toLowerCase().replace(/^@/, '').trim();
+    const clean = (post.username || '').toLowerCase().replace(/^@/, '').trim();
     moderationService.blockUser(clean);
     if (onBlockUser) {
-      onBlockUser(post.username);
+      onBlockUser(post.username || '');
     }
   };
 
@@ -948,7 +948,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                   <ShoppingBag className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition" />
                   <span className="max-w-[130px] truncate">{post.productTag.title}</span>
                   <span className="bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded text-[11px] font-bold">
-                    ₹{post.productTag.price.toLocaleString('en-IN')}
+                    ₹{(post.productTag.price ?? 0).toLocaleString('en-IN')}
                   </span>
                 </button>
               </div>
@@ -1056,7 +1056,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               <ShoppingBag className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition" />
               <span className="max-w-[130px] truncate">{post.productTag.title}</span>
               <span className="bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded text-[11px] font-bold">
-                ₹{post.productTag.price.toLocaleString('en-IN')}
+                ₹{(post.productTag.price ?? 0).toLocaleString('en-IN')}
               </span>
             </button>
           </div>
@@ -1183,7 +1183,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
 
         {/* Likes count */}
         <div className="font-semibold text-sm text-neutral-900 dark:text-white mb-1">
-          {post.likesCount.toLocaleString()} {post.likesCount === 1 ? t.like : t.like}s
+          {(post.likesCount ?? 0).toLocaleString()} {(post.likesCount ?? 0) === 1 ? t.like : t.like}s
         </div>
 
         {/* Caption */}
@@ -1191,14 +1191,14 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
           <button
             onClick={handleCreatorClick}
             className="font-semibold mr-1.5 hover:underline cursor-pointer"
-            title={`View @${post.username}'s profile`}
+            title={`View @${post.username || 'creator'}'s profile`}
           >
-            {post.username}
+            {post.username || 'creator'}
           </button>
           <span>
             {showFullCaption || !isLongCaption
-              ? post.caption
-              : `${safeSlice(post.caption, 90)}...`}
+              ? (post.caption || '')
+              : `${safeSlice(post.caption || '', 90)}...`}
           </span>
           {isLongCaption && (
             <button
@@ -1211,7 +1211,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         </div>
 
         {/* Tags */}
-        {post.tags && post.tags.length > 0 && (
+        {Array.isArray(post.tags) && post.tags.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {post.tags.map((tag) => (
               <span
@@ -1246,7 +1246,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                   </span>
                 </div>
                 <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                  ₹{post.productTag.price.toLocaleString('en-IN')}
+                  ₹{(post.productTag.price ?? 0).toLocaleString('en-IN')}
                 </p>
               </div>
             </div>
@@ -1265,7 +1265,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         )}
 
         {/* Comments Count / View all */}
-        {post.comments.length > 0 && (
+        {Array.isArray(post.comments) && post.comments.length > 0 && (
           <button
             onClick={() => (onOpenComments ? onOpenComments(post) : onOpenDetail(post))}
             className="text-xs text-neutral-500 dark:text-neutral-400 mt-2 hover:underline block cursor-pointer text-left"
@@ -1275,7 +1275,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         )}
 
         {/* Recent Comments Preview */}
-        {post.comments.slice(-2).map((c) => (
+        {(Array.isArray(post.comments) ? post.comments : []).slice(-2).map((c) => (
           <div
             key={c.id}
             onClick={() => (onOpenComments ? onOpenComments(post) : onOpenDetail(post))}

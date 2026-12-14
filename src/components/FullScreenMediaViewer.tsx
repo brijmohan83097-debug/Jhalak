@@ -697,10 +697,10 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
         <button
           id="fullscreen-viewer-nav-down"
           onClick={goToNext}
-          disabled={activeIndex === posts.length - 1}
+          disabled={activeIndex >= safePosts.length - 1}
           aria-label="Next post (Down arrow)"
           className={`w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-md border transition shadow-xl ${
-            activeIndex === posts.length - 1
+            activeIndex >= safePosts.length - 1
               ? 'bg-black/30 border-white/10 text-white/30 cursor-not-allowed'
               : 'bg-black/60 hover:bg-black/90 active:scale-95 border-white/20 text-white hover:text-amber-400 cursor-pointer'
           }`}

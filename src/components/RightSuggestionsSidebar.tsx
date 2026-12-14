@@ -151,7 +151,7 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
               (currentUser?.username && u.username && u.username.toLowerCase().replace(/^@/, '') === currentUser.username.toLowerCase().replace(/^@/, '')) ||
               (currentUser?.email && (u as any).email && currentUser.email.toLowerCase() === (u as any).email.toLowerCase()) ||
               u.id === 'user-me' ||
-              u.username.toLowerCase().replace(/^@/, '') === 'you'
+              (u.username || '').toLowerCase().replace(/^@/, '') === 'you'
             );
             if (isSelf) return null;
 

@@ -1113,7 +1113,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   // 3-dot Menu: Block Creator Action
   const handleBlockCurrentUser = () => {
     if (!currentReel) return;
-    const rawUsername = currentReel.username;
+    const rawUsername = currentReel.username || '';
     const clean = rawUsername.toLowerCase().replace(/^@/, '').trim();
     setShowOptionsMenu(false);
 
@@ -1121,12 +1121,14 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       videoRefs.current[activeIndex]?.pause();
     }
 
-    moderationService.blockUser(clean);
+    if (clean) {
+      moderationService.blockUser(clean);
+    }
 
     setQueue((prev) => {
       const next = prev.filter((r) => {
         if (adMobService.isAdItem(r)) return true;
-        return r.username.toLowerCase() !== clean;
+        return (r.username || '').toLowerCase().replace(/^@/, '').trim() !== clean;
       });
       if (activeIndex >= next.length && next.length > 0) {
         setActiveIndex(Math.max(0, next.length - 1));
@@ -1718,7 +1720,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     <ShoppingBag className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition" />
                     <span className="max-w-[130px] truncate">{reel.productTag.title}</span>
                     <span className="bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.2 rounded text-[11px] font-bold">
-                      ₹{reel.productTag.price.toLocaleString('en-IN')}
+                      ₹{(reel.productTag.price ?? 0).toLocaleString('en-IN')}
                     </span>
                     <span className="text-[10px] text-emerald-400 ml-0.5 underline">
                       Chat on WhatsApp ›
@@ -1891,7 +1893,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   />
                 </div>
                 <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">
-                  {reel.likesCount.toLocaleString()}
+                  {(reel.likesCount ?? 0).toLocaleString()}
                 </span>
               </button>
 
@@ -1927,7 +1929,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   <MessageCircle className="w-6 h-6 text-white stroke-[2]" />
                 </div>
                 <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">
-                  {reel.comments.length}
+                  {Array.isArray(reel.comments) ? reel.comments.length : 0}
                 </span>
               </button>
 
@@ -2133,7 +2135,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   <ul className="list-disc list-inside space-y-1 text-neutral-400">
                     <li>Matches your interest in <strong>{currentReel.category || 'Travel'}</strong></li>
                     <li>Based on videos you recently completed, liked, or saved</li>
-                    <li>Trending in your region with {currentReel.likesCount.toLocaleString()} views</li>
+                    <li>Trending in your region with {(currentReel.likesCount ?? 0).toLocaleString()} views</li>
                   </ul>
                 </div>
               )}
@@ -2327,9 +2329,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         <CommentsBottomSheet
           isOpen={showCommentsDrawer}
           onClose={() => setShowCommentsDrawer(false)}
-          comments={currentReel.comments}
+          comments={Array.isArray(currentReel.comments) ? currentReel.comments : []}
           currentUser={currentUser}
-          targetAuthorUsername={currentReel.username}
+          targetAuthorUsername={currentReel.username || ''}
           onAddComment={(text, mediaUrl, mediaType) => {
             onAddComment(currentReel.id, text, mediaUrl, mediaType);
             recommendationEngine.recordInteraction(currentReel.category || 'Vlogging', 'comment');
@@ -2623,7 +2625,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           setQueue((prev) => {
             const next = prev.filter((r) => {
               if (adMobService.isAdItem(r)) return true;
-              return r.username.toLowerCase() !== clean;
+              return (r.username || '').toLowerCase().replace(/^@/, '').trim() !== clean;
             });
             if (activeIndex >= next.length && next.length > 0) {
               setActiveIndex(next.length - 1);

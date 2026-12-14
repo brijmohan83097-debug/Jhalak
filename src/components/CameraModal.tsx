@@ -459,6 +459,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [recordedVideoBlob, setRecordedVideoBlob] = useState<Blob | null>(null);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
   const [videoThumbnail, setVideoThumbnail] = useState<string | null>(null);
+  const [liveVideoDimensions, setLiveVideoDimensions] = useState<{ width: number; height: number } | null>(null);
   const isEditing = !!(capturedPhotoUrl || recordedVideoUrl);
 
   // ==========================================
@@ -513,6 +514,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const timerRef = useRef<number | null>(null);
   const liveTimerRef = useRef<number | null>(null);
   const pressHoldTimerRef = useRef<number | null>(null);
+  const countdownIntervalRef = useRef<number | null>(null);
   const modesScrollRef = useRef<HTMLDivElement | null>(null);
   const pendingHardwareRequestRef = useRef<Promise<void> | null>(null);
   const liveVideoListenersCleanupRef = useRef<(() => void) | null>(null);
@@ -552,8 +554,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         if (!track.enabled) track.enabled = true;
       });
 
+      const syncVideoDimensions = () => {
+        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          setLiveVideoDimensions((prev) =>
+            prev && prev.width === videoEl.videoWidth && prev.height === videoEl.videoHeight
+              ? prev
+              : { width: videoEl.videoWidth, height: videoEl.videoHeight }
+          );
+        }
+      };
+
       const attemptPlay = () => {
         if (videoEl.srcObject !== mediaStream) return;
+        syncVideoDimensions();
         const playPromise = videoEl.play();
         if (playPromise && typeof playPromise.catch === 'function') {
           playPromise.catch(() => {
@@ -569,13 +582,16 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
       const onLoadedMetadata = () => attemptPlay();
       const onCanPlay = () => attemptPlay();
+      const onResize = () => syncVideoDimensions();
 
       videoEl.addEventListener('loadedmetadata', onLoadedMetadata);
       videoEl.addEventListener('canplay', onCanPlay);
+      videoEl.addEventListener('resize', onResize);
 
       liveVideoListenersCleanupRef.current = () => {
         videoEl.removeEventListener('loadedmetadata', onLoadedMetadata);
         videoEl.removeEventListener('canplay', onCanPlay);
+        videoEl.removeEventListener('resize', onResize);
       };
 
       if (videoEl.srcObject !== mediaStream) {
@@ -612,6 +628,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         mediaRecorderRef.current.stop();
       } catch {}
       mediaRecorderRef.current = null;
+    }
+    if (countdownIntervalRef.current !== null) {
+      clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
     }
     if (canvasRecordingAnimIdRef.current !== null) {
       cancelAnimationFrame(canvasRecordingAnimIdRef.current);
@@ -708,14 +728,18 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         ? Math.max(0.42, Math.min(0.75, screenAspect))
         : Math.max(1.33, Math.min(2.2, screenAspect));
 
-      // Tier 1: Safe 720p 30 FPS portrait-aware constraints with native audio clock
+      // Tier 1: Wide-angle native constraints for front camera; portrait-aware 720p for back camera
       try {
         const videoConstraints: MediaTrackConstraints = {
           facingMode: isFrontCamera ? 'user' : 'environment',
           frameRate: { ideal: 30, max: 30 },
         };
 
-        if (activeSize === 'free') {
+        if (isFrontCamera && (activeSize === 'free' || activeSize === '9:16')) {
+          // Avoid forced narrow aspectRatio or 720x1280 crop on front camera sensors so wide angle stays natural
+          videoConstraints.width = { max: 1280 };
+          videoConstraints.height = { max: 1280 };
+        } else if (activeSize === 'free') {
           videoConstraints.aspectRatio = { ideal: portraitOrViewportAspect };
           if (isPortraitViewport) {
             videoConstraints.width = { ideal: 720 };
@@ -756,26 +780,36 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       } catch (err1) {
         console.warn('Tier 1 constraint failed, trying flexible fallback...', err1);
         try {
-          // Tier 2: Flexible portrait-aware 720p camera with audio capped at 30 FPS
+          // Tier 2: Flexible camera fallback without forcing front sensor crop
           newStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: isFrontCamera ? 'user' : 'environment',
-              aspectRatio: { ideal: isPortraitViewport ? portraitOrViewportAspect : 16 / 9 },
-              width: { ideal: isPortraitViewport ? 720 : 1280 },
-              height: { ideal: isPortraitViewport ? 1280 : 720 },
-              frameRate: { ideal: 30, max: 30 },
-            },
+            video: isFrontCamera
+              ? {
+                  facingMode: 'user',
+                  frameRate: { ideal: 30, max: 30 },
+                }
+              : {
+                  facingMode: 'environment',
+                  aspectRatio: { ideal: isPortraitViewport ? portraitOrViewportAspect : 16 / 9 },
+                  width: { ideal: isPortraitViewport ? 720 : 1280 },
+                  height: { ideal: isPortraitViewport ? 1280 : 720 },
+                  frameRate: { ideal: 30, max: 30 },
+                },
             audio: isMicMuted ? false : true,
           });
         } catch (err2) {
           console.warn('Tier 2 failed, trying basic video...', err2);
           try {
             newStream = await navigator.mediaDevices.getUserMedia({
-              video: {
-                facingMode: isFrontCamera ? 'user' : 'environment',
-                aspectRatio: { ideal: isPortraitViewport ? 9 / 16 : 16 / 9 },
-                frameRate: { ideal: 30, max: 30 },
-              },
+              video: isFrontCamera
+                ? {
+                    facingMode: 'user',
+                    frameRate: { ideal: 30, max: 30 },
+                  }
+                : {
+                    facingMode: 'environment',
+                    aspectRatio: { ideal: isPortraitViewport ? 9 / 16 : 16 / 9 },
+                    frameRate: { ideal: 30, max: 30 },
+                  },
               audio: false,
             });
           } catch (err3) {
@@ -800,11 +834,32 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           return;
         }
 
-        // Hint video track for smooth motion encoding
+        // Hint video track for smooth motion encoding & reset zoom (zoom: 1 if supported) for front camera
         const vTrack = newStream.getVideoTracks()[0];
         if (vTrack && 'contentHint' in vTrack) {
           try {
             (vTrack as any).contentHint = 'motion';
+          } catch {}
+        }
+
+        if (vTrack && isFrontCamera) {
+          try {
+            const caps = typeof (vTrack as any).getCapabilities === 'function'
+              ? ((vTrack as any).getCapabilities() as any)
+              : null;
+            if (caps && caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
+              const resetZoom =
+                1 >= caps.zoom.min && 1 <= caps.zoom.max ? 1 : caps.zoom.min;
+              if (typeof (vTrack as any).applyConstraints === 'function') {
+                try {
+                  await (vTrack as any).applyConstraints({ advanced: [{ zoom: resetZoom }] });
+                } catch {
+                  try {
+                    await (vTrack as any).applyConstraints({ zoom: resetZoom });
+                  } catch {}
+                }
+              }
+            }
           } catch {}
         }
 
@@ -854,7 +909,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         const constraints: MediaTrackConstraints = {
           frameRate: { ideal: 30, max: 30 },
         };
-        if (newSize === 'free') {
+        if (isFrontCamera && (newSize === 'free' || newSize === '9:16')) {
+          constraints.width = { max: 1280 };
+          constraints.height = { max: 1280 };
+        } else if (newSize === 'free') {
           const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
           const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
           const isPortrait = vh >= vw;
@@ -1538,12 +1596,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
     if (mode === 'POST' || mode === 'STORY') {
       if (countdownTimer > 0) {
+        if (countdownIntervalRef.current !== null) {
+          clearInterval(countdownIntervalRef.current);
+          countdownIntervalRef.current = null;
+        }
         setActiveCountdown(countdownTimer);
         let currentSec = countdownTimer;
-        const countInterval = setInterval(() => {
+        countdownIntervalRef.current = window.setInterval(() => {
           currentSec -= 1;
           if (currentSec <= 0) {
-            clearInterval(countInterval);
+            if (countdownIntervalRef.current !== null) {
+              clearInterval(countdownIntervalRef.current);
+              countdownIntervalRef.current = null;
+            }
             setActiveCountdown(null);
             captureHighResPhoto();
           } else {
@@ -1778,70 +1843,6 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       saveBlobToIndexedDB(newPostId, capturedPhotoBlob).catch(() => {});
     }
 
-    // Detached background worker: upload to server disk and Firebase Cloud Storage
-    if (isVideo && recordedVideoBlob) {
-      (async () => {
-        try {
-          const formData = new FormData();
-          formData.append('media', recordedVideoBlob, finalFilename);
-          formData.append('filename', finalFilename);
-          formData.append('postId', newPostId);
-          fetch(`/api/media/upload?postId=${newPostId}&filename=${finalFilename}`, {
-            method: 'POST',
-            headers: {
-              'X-Post-Id': newPostId,
-              'X-Filename': finalFilename,
-            },
-            body: formData,
-          }).catch(() => {});
-
-          // Upload to Firebase Cloud Storage for permanent CDN hosting
-          const cloudUrl = await uploadMediaToStorage(
-            recordedVideoBlob,
-            'reels',
-            undefined,
-            newPostId
-          );
-
-          if (cloudUrl && !cloudUrl.startsWith('blob:') && (cloudUrl.startsWith('http://') || cloudUrl.startsWith('https://'))) {
-            // Update Firestore post
-            savePostToFirestore({
-              ...newPost,
-              mediaUrl: cloudUrl,
-              downloadURL: cloudUrl,
-            }).catch(() => {});
-
-            // Update live state across Feed, Reels, Profile views
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(
-                new CustomEvent('jhalak:media_url_updated', {
-                  detail: { postId: newPostId, mediaUrl: cloudUrl, downloadURL: cloudUrl },
-                })
-              );
-            }
-          }
-        } catch (err) {
-          console.warn('[CameraModal] Cloud storage background upload notice:', err);
-        }
-      })();
-    } else if (!isVideo && capturedPhotoBlob) {
-      try {
-        const photoFilename = `${newPostId}.jpg`;
-        const formData = new FormData();
-        formData.append('media', capturedPhotoBlob, photoFilename);
-        formData.append('filename', photoFilename);
-        formData.append('postId', newPostId);
-        fetch(`/api/media/upload?postId=${newPostId}&filename=${photoFilename}`, {
-          method: 'POST',
-          headers: {
-            'X-Post-Id': newPostId,
-            'X-Filename': photoFilename,
-          },
-          body: formData,
-        }).catch(() => {});
-      } catch {}
-    }
-
     // If STORY mode: directly add to stories
     if (mode === 'STORY' && onAddStory) {
       onAddStory(mediaUrl, isVideo ? 'video' : 'image', postCaption || 'Story moment 🌟');
@@ -1915,6 +1916,70 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         createdAtIso: new Date(now).toISOString(),
         isUserCreated: true,
       };
+    }
+
+    // Detached background worker: upload to server disk and Firebase Cloud Storage
+    if (isVideo && recordedVideoBlob) {
+      (async () => {
+        try {
+          const formData = new FormData();
+          formData.append('media', recordedVideoBlob, finalFilename);
+          formData.append('filename', finalFilename);
+          formData.append('postId', newPostId);
+          fetch(`/api/media/upload?postId=${newPostId}&filename=${finalFilename}`, {
+            method: 'POST',
+            headers: {
+              'X-Post-Id': newPostId,
+              'X-Filename': finalFilename,
+            },
+            body: formData,
+          }).catch(() => {});
+
+          // Upload to Firebase Cloud Storage for permanent CDN hosting
+          const cloudUrl = await uploadMediaToStorage(
+            recordedVideoBlob,
+            'reels',
+            undefined,
+            newPostId
+          );
+
+          if (cloudUrl && !cloudUrl.startsWith('blob:') && (cloudUrl.startsWith('http://') || cloudUrl.startsWith('https://'))) {
+            // Update Firestore post
+            savePostToFirestore({
+              ...newPost,
+              mediaUrl: cloudUrl,
+              downloadURL: cloudUrl,
+            }).catch(() => {});
+
+            // Update live state across Feed, Reels, Profile views
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('jhalak:media_url_updated', {
+                  detail: { postId: newPostId, mediaUrl: cloudUrl, downloadURL: cloudUrl },
+                })
+              );
+            }
+          }
+        } catch (err) {
+          console.warn('[CameraModal] Cloud storage background upload notice:', err);
+        }
+      })();
+    } else if (!isVideo && capturedPhotoBlob) {
+      try {
+        const photoFilename = `${newPostId}.jpg`;
+        const formData = new FormData();
+        formData.append('media', capturedPhotoBlob, photoFilename);
+        formData.append('filename', photoFilename);
+        formData.append('postId', newPostId);
+        fetch(`/api/media/upload?postId=${newPostId}&filename=${photoFilename}`, {
+          method: 'POST',
+          headers: {
+            'X-Post-Id': newPostId,
+            'X-Filename': photoFilename,
+          },
+          body: formData,
+        }).catch(() => {});
+      } catch {}
     }
 
     if (onPostCreated) {
@@ -2100,30 +2165,47 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       {/* ======================================================== */}
       {!isEditing && (
         <>
-          {/* Live Camera Video Viewport (fixed inset-0 w-full h-full + object-cover) */}
+          {/* Live Camera Video Viewport (fixed inset-0 w-full h-full; prevent front camera over-zoom/crop) */}
           <div className="fixed inset-0 w-full h-full overflow-hidden bg-black z-0 pointer-events-none">
-            {cameraSize === 'free' || cameraSize === '9:16' ? (
-              <video
-                ref={videoLiveRef}
-                playsInline
-                webkit-playsinline="true"
-                controlsList="nodownload"
-                autoPlay
-                muted
-                style={{
-                  position: 'absolute',
-                  inset: 0,
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'cover',
-                  transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
-                  willChange: isRecording ? 'transform' : 'auto',
-                }}
-                className={`w-full h-full object-cover ${
-                  isFlipping ? 'opacity-50' : 'opacity-100'
-                } ${activeFilterPreset.cssClass}`}
-              />
-            ) : (
+            {cameraSize === 'free' || cameraSize === '9:16' ? (() => {
+              let frontObjectFit: 'cover' | 'contain' = 'cover';
+              if (isFrontCamera) {
+                const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+                const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+                if (liveVideoDimensions && liveVideoDimensions.width > 0 && liveVideoDimensions.height > 0 && vw > 0 && vh > 0) {
+                  const streamAspect = liveVideoDimensions.width / liveVideoDimensions.height;
+                  const viewportAspect = vw / vh;
+                  const cropFactor = Math.max(streamAspect / viewportAspect, viewportAspect / streamAspect);
+                  if (cropFactor > 1.28) {
+                    frontObjectFit = 'contain';
+                  }
+                } else {
+                  frontObjectFit = 'contain';
+                }
+              }
+              return (
+                <video
+                  ref={videoLiveRef}
+                  playsInline
+                  webkit-playsinline="true"
+                  controlsList="nodownload"
+                  autoPlay
+                  muted
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    width: '100%',
+                    height: '100%',
+                    objectFit: frontObjectFit,
+                    transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
+                    willChange: isRecording ? 'transform' : 'auto',
+                  }}
+                  className={`w-full h-full ${frontObjectFit === 'contain' ? 'object-contain' : 'object-cover'} ${
+                    isFlipping ? 'opacity-50' : 'opacity-100'
+                  } ${activeFilterPreset.cssClass}`}
+                />
+              );
+            })() : (
               <div className="w-full h-full flex items-center justify-center">
                 <div
                   className={`relative overflow-hidden ${

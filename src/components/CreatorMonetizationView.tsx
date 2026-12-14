@@ -64,7 +64,7 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
       return 0;
     }
   });
-  const [upiId, setUpiId] = useState(`${currentUser.username.toLowerCase()}@oksbi`);
+  const [upiId, setUpiId] = useState(`${(currentUser.username || 'creator').toLowerCase()}@oksbi`);
   const [isEditingUpi, setIsEditingUpi] = useState(false);
   const [tempUpi, setTempUpi] = useState(upiId);
   const [isProcessingPayout, setIsProcessingPayout] = useState(false);
