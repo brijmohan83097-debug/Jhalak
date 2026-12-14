@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import './JhalakReels.css'; // Apni CSS file yahan import karein
 import { getActiveMediaBlobUrl } from '../utils/persistentMediaStore';
+import { pauseAllMedia } from '../utils/mediaCoordinator';
 
 export interface JhalakReelItem {
   id: string;
@@ -69,13 +70,18 @@ export const JhalakReels: React.FC<JhalakReelsProps> = ({
     }
   }, [passedReels]);
 
-  // Resolve best playable URL (Active Blob > Firebase Download URL > videoUrl)
+  // Resolve best playable URL (Active Blob > HTTPS/HTTP > /api/media/ > stale blob)
   const resolveVideoUrl = (reel: JhalakReelItem): string => {
     const activeBlob = getActiveMediaBlobUrl(reel.id);
     if (activeBlob) return activeBlob;
-    if (reel.downloadURL && reel.downloadURL.startsWith('http')) return reel.downloadURL;
-    if (reel.videoUrl && reel.videoUrl.trim().length > 0) return reel.videoUrl;
-    if (reel.mediaUrl && reel.mediaUrl.trim().length > 0) return reel.mediaUrl;
+    const candidates = [reel.downloadURL, reel.videoUrl, reel.mediaUrl].filter(
+      (u): u is string => typeof u === 'string' && u.trim().length > 0
+    );
+    const httpSrc = candidates.find((u) => u.startsWith('https://') || u.startsWith('http://') || u.startsWith('data:video/'));
+    if (httpSrc) return httpSrc;
+    const serverSrc = candidates.find((u) => u.startsWith('/api/media/'));
+    if (serverSrc) return serverSrc;
+    if (candidates.length > 0) return candidates[0];
     return 'https://www.w3schools.com/html/mov_bbb.mp4';
   };
 
@@ -85,12 +91,13 @@ export const JhalakReels: React.FC<JhalakReelsProps> = ({
     if (!videoElement) return;
 
     if (videoElement.paused) {
+      pauseAllMedia(videoElement);
       // Unfreeze / Resume smoothly
       const playPromise = videoElement.play();
       if (playPromise !== undefined) {
         playPromise
           .then(() => {
-            setPlayStates((prev) => ({ ...prev, [reelId]: true }));
+            setPlayStates({ [reelId]: true });
             setActiveFeedback({ id: reelId, state: 'play' });
             setTimeout(() => setActiveFeedback(null), 500);
           })
@@ -101,7 +108,7 @@ export const JhalakReels: React.FC<JhalakReelsProps> = ({
             videoElement
               .play()
               .then(() => {
-                setPlayStates((prev) => ({ ...prev, [reelId]: true }));
+                setPlayStates({ [reelId]: true });
                 setActiveFeedback({ id: reelId, state: 'play' });
                 setTimeout(() => setActiveFeedback(null), 500);
               })

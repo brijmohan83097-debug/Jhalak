@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
   X,
   RefreshCw,
@@ -513,7 +514,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const liveTimerRef = useRef<number | null>(null);
   const pressHoldTimerRef = useRef<number | null>(null);
   const modesScrollRef = useRef<HTMLDivElement | null>(null);
-  const isRetryingCameraRef = useRef(false);
+  const pendingHardwareRequestRef = useRef<Promise<void> | null>(null);
+  const liveVideoListenersCleanupRef = useRef<(() => void) | null>(null);
   const touchStartXRef = useRef<number | null>(null);
   const canvasRecordingStreamRef = useRef<MediaStream | null>(null);
   const canvasRecordingAnimIdRef = useRef<number | null>(null);
@@ -528,6 +530,62 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const cameraInitSeqRef = useRef<number>(0);
   const editorPlayingRef = useRef<boolean>(editorPlaying);
   editorPlayingRef.current = editorPlaying;
+
+  // Bind MediaStream to <video> and trigger play() reliably on loadedmetadata / canplay
+  const attachAndPlayLiveVideo = useCallback(
+    (videoEl: HTMLVideoElement | null, mediaStream: MediaStream | null) => {
+      if (liveVideoListenersCleanupRef.current) {
+        liveVideoListenersCleanupRef.current();
+        liveVideoListenersCleanupRef.current = null;
+      }
+
+      if (!videoEl || !mediaStream) return;
+
+      videoEl.muted = true;
+      videoEl.defaultMuted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      videoEl.setAttribute('playsinline', 'true');
+      videoEl.setAttribute('webkit-playsinline', 'true');
+
+      mediaStream.getVideoTracks().forEach((track) => {
+        if (!track.enabled) track.enabled = true;
+      });
+
+      const attemptPlay = () => {
+        if (videoEl.srcObject !== mediaStream) return;
+        const playPromise = videoEl.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            // Retry once on next animation frame if browser is still decoding first frame
+            requestAnimationFrame(() => {
+              if (videoEl.srcObject === mediaStream && videoEl.paused) {
+                videoEl.play().catch(() => {});
+              }
+            });
+          });
+        }
+      };
+
+      const onLoadedMetadata = () => attemptPlay();
+      const onCanPlay = () => attemptPlay();
+
+      videoEl.addEventListener('loadedmetadata', onLoadedMetadata);
+      videoEl.addEventListener('canplay', onCanPlay);
+
+      liveVideoListenersCleanupRef.current = () => {
+        videoEl.removeEventListener('loadedmetadata', onLoadedMetadata);
+        videoEl.removeEventListener('canplay', onCanPlay);
+      };
+
+      if (videoEl.srcObject !== mediaStream) {
+        videoEl.srcObject = mediaStream;
+      }
+
+      attemptPlay();
+    },
+    []
+  );
 
   // Pause any background feed/reels audio once when CameraModal mounts (never mid-recording)
   useEffect(() => {
@@ -589,6 +647,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       streamRef.current = null;
     }
 
+    if (liveVideoListenersCleanupRef.current) {
+      liveVideoListenersCleanupRef.current();
+      liveVideoListenersCleanupRef.current = null;
+    }
+
     if (videoLiveRef.current) {
       try {
         videoLiveRef.current.pause();
@@ -609,16 +672,26 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   }, []);
 
-  // Initialize Camera Stream (only re-initializes on front/back flip or mic toggle, not framing changes)
+  // Initialize Camera Stream (serialized safely across StrictMode remounts & flips)
   const startCamera = useCallback(async (forcedSize?: CameraSizeOption) => {
-    if (isRetryingCameraRef.current) return;
-    isRetryingCameraRef.current = true;
-    setCameraLoading(true);
-    setCameraError(null);
-
     cleanupHardwareResources();
     const activeSize = forcedSize || cameraSizeRef.current;
     const mySeq = ++cameraInitSeqRef.current;
+
+    setCameraLoading(true);
+    setCameraError(null);
+
+    // Wait for any in-flight getUserMedia call (e.g. StrictMode first mount) to finish & release hardware
+    if (pendingHardwareRequestRef.current) {
+      await pendingHardwareRequestRef.current.catch(() => {});
+      if (mySeq !== cameraInitSeqRef.current) return;
+    }
+
+    let resolvePendingRequest: (() => void) | null = null;
+    const requestLock = new Promise<void>((resolve) => {
+      resolvePendingRequest = resolve;
+    });
+    pendingHardwareRequestRef.current = requestLock;
 
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -627,17 +700,23 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
       let newStream: MediaStream | null = null;
 
-      // Tier 1: Safe 720p 30 FPS constraints with native audio clock (no forced sampleRate resampling)
-      try {
-        const isPortraitViewport =
-          typeof window !== 'undefined' ? window.innerHeight >= window.innerWidth : true;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+      const isPortraitViewport = vh >= vw;
+      const screenAspect = vw > 0 && vh > 0 ? vw / vh : 9 / 16;
+      const portraitOrViewportAspect = isPortraitViewport
+        ? Math.max(0.42, Math.min(0.75, screenAspect))
+        : Math.max(1.33, Math.min(2.2, screenAspect));
 
+      // Tier 1: Safe 720p 30 FPS portrait-aware constraints with native audio clock
+      try {
         const videoConstraints: MediaTrackConstraints = {
           facingMode: isFrontCamera ? 'user' : 'environment',
           frameRate: { ideal: 30, max: 30 },
         };
 
         if (activeSize === 'free') {
+          videoConstraints.aspectRatio = { ideal: portraitOrViewportAspect };
           if (isPortraitViewport) {
             videoConstraints.width = { ideal: 720 };
             videoConstraints.height = { ideal: 1280 };
@@ -646,15 +725,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             videoConstraints.height = { ideal: 720 };
           }
         } else if (activeSize === '9:16') {
+          videoConstraints.aspectRatio = { ideal: 9 / 16 };
           videoConstraints.width = { ideal: 720 };
           videoConstraints.height = { ideal: 1280 };
         } else if (activeSize === '1:1') {
+          videoConstraints.aspectRatio = { ideal: 1 };
           videoConstraints.width = { ideal: 720 };
           videoConstraints.height = { ideal: 720 };
         } else if (activeSize === '4:5') {
+          videoConstraints.aspectRatio = { ideal: 4 / 5 };
           videoConstraints.width = { ideal: 720 };
           videoConstraints.height = { ideal: 900 };
         } else if (activeSize === '16:9') {
+          videoConstraints.aspectRatio = { ideal: 16 / 9 };
           videoConstraints.width = { ideal: 1280 };
           videoConstraints.height = { ideal: 720 };
         }
@@ -673,12 +756,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       } catch (err1) {
         console.warn('Tier 1 constraint failed, trying flexible fallback...', err1);
         try {
-          // Tier 2: Flexible native 720p camera with audio capped at 30 FPS
+          // Tier 2: Flexible portrait-aware 720p camera with audio capped at 30 FPS
           newStream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: isFrontCamera ? 'user' : 'environment',
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
+              aspectRatio: { ideal: isPortraitViewport ? portraitOrViewportAspect : 16 / 9 },
+              width: { ideal: isPortraitViewport ? 720 : 1280 },
+              height: { ideal: isPortraitViewport ? 1280 : 720 },
               frameRate: { ideal: 30, max: 30 },
             },
             audio: isMicMuted ? false : true,
@@ -689,6 +773,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             newStream = await navigator.mediaDevices.getUserMedia({
               video: {
                 facingMode: isFrontCamera ? 'user' : 'environment',
+                aspectRatio: { ideal: isPortraitViewport ? 9 / 16 : 16 / 9 },
                 frameRate: { ideal: 30, max: 30 },
               },
               audio: false,
@@ -725,13 +810,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
         streamRef.current = newStream;
         setStream(newStream);
-
-        if (videoLiveRef.current) {
-          videoLiveRef.current.srcObject = newStream;
-          videoLiveRef.current.muted = true;
-          videoLiveRef.current.playsInline = true;
-          videoLiveRef.current.play().catch(() => {});
-        }
+        attachAndPlayLiveVideo(videoLiveRef.current, newStream);
       }
     } catch (err: any) {
       if (mySeq !== cameraInitSeqRef.current) return;
@@ -748,10 +827,17 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       }
       setCameraError(errorMsg);
     } finally {
-      isRetryingCameraRef.current = false;
-      setCameraLoading(false);
+      if (pendingHardwareRequestRef.current === requestLock) {
+        pendingHardwareRequestRef.current = null;
+      }
+      if (resolvePendingRequest) {
+        resolvePendingRequest();
+      }
+      if (mySeq === cameraInitSeqRef.current) {
+        setCameraLoading(false);
+      }
     }
-  }, [isFrontCamera, isMicMuted, cleanupHardwareResources]);
+  }, [isFrontCamera, isMicMuted, cleanupHardwareResources, attachAndPlayLiveVideo]);
 
   // Handle changing camera framing size
   const handleSelectCameraSize = (newSize: CameraSizeOption) => {
@@ -769,19 +855,27 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           frameRate: { ideal: 30, max: 30 },
         };
         if (newSize === 'free') {
-          constraints.aspectRatio = undefined;
-          constraints.width = { ideal: 720, max: 1280 };
-          constraints.height = { ideal: 1280, max: 1280 };
+          const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+          const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+          const isPortrait = vh >= vw;
+          const screenAspect = vw > 0 && vh > 0 ? vw / vh : 9 / 16;
+          constraints.aspectRatio = {
+            ideal: isPortrait
+              ? Math.max(0.42, Math.min(0.75, screenAspect))
+              : Math.max(1.33, Math.min(2.2, screenAspect)),
+          };
+          constraints.width = { ideal: isPortrait ? 720 : 1280 };
+          constraints.height = { ideal: isPortrait ? 1280 : 720 };
         } else if (newSize === '9:16') {
-          constraints.aspectRatio = 9 / 16;
+          constraints.aspectRatio = { ideal: 9 / 16 };
           constraints.width = { ideal: 720 };
           constraints.height = { ideal: 1280 };
         } else if (newSize === '1:1') {
-          constraints.aspectRatio = 1;
+          constraints.aspectRatio = { ideal: 1 };
         } else if (newSize === '4:5') {
-          constraints.aspectRatio = 4 / 5;
+          constraints.aspectRatio = { ideal: 4 / 5 };
         } else if (newSize === '16:9') {
-          constraints.aspectRatio = 16 / 9;
+          constraints.aspectRatio = { ideal: 16 / 9 };
           constraints.width = { ideal: 1280 };
           constraints.height = { ideal: 720 };
         }
@@ -808,6 +902,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       if (pressHoldTimerRef.current) clearTimeout(pressHoldTimerRef.current);
     };
   }, [startCamera, cleanupHardwareResources, capturedPhotoUrl, recordedVideoUrl]);
+
+  // Ensure live <video> binds srcObject & plays on loadedmetadata/canplay whenever mounted or stream updates
+  useEffect(() => {
+    if (!isEditing && stream && videoLiveRef.current) {
+      attachAndPlayLiveVideo(videoLiveRef.current, stream);
+    }
+    return () => {
+      if (liveVideoListenersCleanupRef.current) {
+        liveVideoListenersCleanupRef.current();
+        liveVideoListenersCleanupRef.current = null;
+      }
+    };
+  }, [stream, isEditing, cameraSize, attachAndPlayLiveVideo]);
 
   // Live session timer tracking
   useEffect(() => {
@@ -1958,10 +2065,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  return (
+  const modalContent = (
     <div
       id="instagram-camera-modal"
-      className="fixed inset-0 z-50 w-full h-[100dvh] overflow-hidden bg-black select-none touch-none"
+      className="fixed inset-0 z-50 w-full h-full overflow-hidden bg-black select-none touch-none"
       onTouchStart={isEditing ? undefined : handleTouchStart}
       onTouchEnd={isEditing ? undefined : handleTouchEnd}
     >
@@ -1989,24 +2096,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       )}
 
       {/* ======================================================== */}
-      {/* SECTION 1: TRUE FULLSCREEN LIVE CAMERA STREAM (100vw x 100dvh) */}
+      {/* SECTION 1: TRUE FULLSCREEN LIVE CAMERA STREAM (inset-0)  */}
       {/* ======================================================== */}
       {!isEditing && (
         <>
-          {/* Live Camera Video Viewport (Single hardware video element - full height & width object-cover) */}
-          <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-black z-0 pointer-events-none flex items-center justify-center">
-            {/* Video Viewport Frame */}
-            <div
-              className={`relative flex items-center justify-center overflow-hidden ${
-                cameraSize === 'free' || cameraSize === '9:16'
-                  ? 'w-full h-full'
-                  : cameraSize === '1:1'
-                  ? 'w-full max-w-[min(100vw,100dvh)] aspect-square shadow-2xl'
-                  : cameraSize === '4:5'
-                  ? 'h-full max-h-[100dvh] aspect-[4/5] shadow-2xl'
-                  : 'w-full max-w-full aspect-video shadow-2xl'
-              }`}
-            >
+          {/* Live Camera Video Viewport (fixed inset-0 w-full h-full + object-cover) */}
+          <div className="fixed inset-0 w-full h-full overflow-hidden bg-black z-0 pointer-events-none">
+            {cameraSize === 'free' || cameraSize === '9:16' ? (
               <video
                 ref={videoLiveRef}
                 playsInline
@@ -2015,6 +2111,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 autoPlay
                 muted
                 style={{
+                  position: 'absolute',
+                  inset: 0,
                   width: '100%',
                   height: '100%',
                   objectFit: 'cover',
@@ -2025,12 +2123,42 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   isFlipping ? 'opacity-50' : 'opacity-100'
                 } ${activeFilterPreset.cssClass}`}
               />
-
-              {/* Framing Border & Out-of-bounds Mask for fixed aspect ratios (1:1, 4:5, 16:9) */}
-              {cameraSize !== 'free' && cameraSize !== '9:16' && (
-                <div className="absolute inset-0 border-2 border-white/35 pointer-events-none shadow-[0_0_0_9999px_rgba(0,0,0,0.65)]" />
-              )}
-            </div>
+            ) : (
+              <div className="w-full h-full flex items-center justify-center">
+                <div
+                  className={`relative overflow-hidden ${
+                    cameraSize === '1:1'
+                      ? 'w-full max-w-[min(100vw,100vh)] aspect-square shadow-2xl'
+                      : cameraSize === '4:5'
+                      ? 'h-full max-h-full aspect-[4/5] shadow-2xl'
+                      : 'w-full max-w-full aspect-video shadow-2xl'
+                  }`}
+                >
+                  <video
+                    ref={videoLiveRef}
+                    playsInline
+                    webkit-playsinline="true"
+                    controlsList="nodownload"
+                    autoPlay
+                    muted
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
+                      willChange: isRecording ? 'transform' : 'auto',
+                    }}
+                    className={`w-full h-full object-cover ${
+                      isFlipping ? 'opacity-50' : 'opacity-100'
+                    } ${activeFilterPreset.cssClass}`}
+                  />
+                  {/* Framing Border & Out-of-bounds Mask for fixed aspect ratios (1:1, 4:5, 16:9) */}
+                  <div className="absolute inset-0 border-2 border-white/35 pointer-events-none shadow-[0_0_0_9999px_rgba(0,0,0,0.65)]" />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 3x3 Grid Overlay */}
@@ -2462,11 +2590,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         <div
           ref={editorViewportRef}
           onPointerUp={handleOverlayPointerUp}
-          className="relative w-full h-[100dvh] flex flex-col justify-between overflow-hidden bg-black"
+          className="fixed inset-0 w-full h-full flex flex-col justify-between overflow-hidden bg-black"
         >
           {/* MEDIA BACKGROUND LOOP */}
           <div
-            className="absolute inset-0 w-full h-full overflow-hidden bg-black cursor-pointer flex items-center justify-center"
+            className={`absolute inset-0 w-full h-full overflow-hidden bg-black cursor-pointer ${
+              cameraSize === 'free' || cameraSize === '9:16'
+                ? ''
+                : 'flex items-center justify-center'
+            }`}
             onClick={toggleEditorPlayPause}
           >
             {/* Lightweight static thumbnail backdrop instead of decoding a second video */}
@@ -2498,11 +2630,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 onTimeUpdate={handleEditorVideoTimeUpdate}
                 className={`${
                   cameraSize === 'free' || cameraSize === '9:16'
-                    ? 'w-full h-full object-cover'
+                    ? 'absolute inset-0 w-full h-full object-cover'
                     : cameraSize === '1:1'
-                    ? 'w-full max-w-[min(100vw,100dvh)] aspect-square object-cover shadow-2xl'
+                    ? 'w-full max-w-[min(100vw,100vh)] aspect-square object-cover shadow-2xl'
                     : cameraSize === '4:5'
-                    ? 'h-full max-h-[100dvh] aspect-[4/5] object-cover shadow-2xl'
+                    ? 'h-full max-h-full aspect-[4/5] object-cover shadow-2xl'
                     : 'w-full max-w-full aspect-video object-cover shadow-2xl'
                 } transition-all duration-200 ${activeFilterPreset.cssClass}`}
               />
@@ -2512,11 +2644,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 alt="Captured review"
                 className={`${
                   cameraSize === 'free' || cameraSize === '9:16'
-                    ? 'w-full h-full object-cover'
+                    ? 'absolute inset-0 w-full h-full object-cover'
                     : cameraSize === '1:1'
-                    ? 'w-full max-w-[min(100vw,100dvh)] aspect-square object-cover shadow-2xl'
+                    ? 'w-full max-w-[min(100vw,100vh)] aspect-square object-cover shadow-2xl'
                     : cameraSize === '4:5'
-                    ? 'h-full max-h-[100dvh] aspect-[4/5] object-cover shadow-2xl'
+                    ? 'h-full max-h-full aspect-[4/5] object-cover shadow-2xl'
                     : 'w-full max-w-full aspect-video object-cover shadow-2xl'
                 } ${activeFilterPreset.cssClass}`}
               />
@@ -3230,6 +3362,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       )}
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 };
 
 export default CameraModal;

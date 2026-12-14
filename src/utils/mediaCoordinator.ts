@@ -73,6 +73,10 @@ export const pauseAllMedia = (excludeElement?: HTMLMediaElement | null) => {
 
   // 3. Dispatch global app event so active React video players sync their state
   try {
-    window.dispatchEvent(new CustomEvent('app:pause-all-media'));
+    window.dispatchEvent(
+      new CustomEvent('app:pause-all-media', {
+        detail: { excludeElement: excludeElement || null },
+      })
+    );
   } catch {}
 };

@@ -922,6 +922,8 @@ export default function App() {
     // User's newly uploaded reels in local session have highest precedence
     const reelMap = new Map<string, Reel>();
     const seenMediaUrls = new Set<string>();
+    const FALLBACK_URL =
+      'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
     const addReelIfUnique = (r: Reel) => {
       if (!r || !r.id) return;
@@ -929,18 +931,27 @@ export default function App() {
       const rawId = String(r.id).trim();
       const vUrl = String(r.videoUrl || r.downloadURL || '').trim();
 
-      // Filter out duplicate IDs or clean IDs
-      if (reelMap.has(rawId) || (cleanId && reelMap.has(cleanId))) {
-        return;
-      }
-      // Filter out duplicate video URLs so sample/demo reels do not duplicate user reels
-      if (vUrl && seenMediaUrls.has(vUrl)) {
+      const existing = reelMap.get(rawId) || (cleanId ? reelMap.get(cleanId) : undefined);
+      if (existing) {
+        // Merge permanent HTTPS cloud URL from Firestore if existing entry only had a blob/relative URL
+        const betterUrl = [r.downloadURL, r.videoUrl].find(
+          (u) => typeof u === 'string' && (u.startsWith('https://') || u.startsWith('http://'))
+        );
+        if (betterUrl && (!existing.downloadURL || !existing.downloadURL.startsWith('http'))) {
+          existing.downloadURL = betterUrl;
+          existing.videoUrl = betterUrl;
+        }
         return;
       }
 
-      reelMap.set(rawId, r);
-      if (cleanId) reelMap.set(cleanId, r);
-      if (vUrl) seenMediaUrls.add(vUrl);
+      // Only deduplicate by URL for non-user-created items so newly uploaded videos are never dropped
+      if (!r.isUserCreated && vUrl && vUrl !== FALLBACK_URL && seenMediaUrls.has(vUrl)) {
+        return;
+      }
+
+      reelMap.set(rawId, { ...r });
+      if (cleanId) reelMap.set(cleanId, reelMap.get(rawId)!);
+      if (vUrl && vUrl !== FALLBACK_URL) seenMediaUrls.add(vUrl);
     };
 
     // First add local session reels (user uploads have priority)
@@ -1718,19 +1729,21 @@ export default function App() {
       const rawId = String(r.id).trim();
       const cleanId = rawId.replace(/^reel-/, '').replace(/^post-/, '').trim();
       const vUrl = String(r.videoUrl || r.downloadURL || '').trim();
+      const FALLBACK_URL =
+        'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
       // Deduplicate by ID and cleanId
       if (seenIds.has(rawId) || (cleanId && seenIds.has(cleanId))) {
         continue;
       }
-      // Deduplicate by video URL
-      if (vUrl && seenUrls.has(vUrl)) {
+      // Only deduplicate by URL for non-user-created items
+      if (!r.isUserCreated && vUrl && vUrl !== FALLBACK_URL && seenUrls.has(vUrl)) {
         continue;
       }
 
       if (rawId) seenIds.add(rawId);
       if (cleanId) seenIds.add(cleanId);
-      if (vUrl) seenUrls.add(vUrl);
+      if (vUrl && vUrl !== FALLBACK_URL) seenUrls.add(vUrl);
       unique.push(r);
     }
 
@@ -3408,7 +3421,7 @@ export default function App() {
                       if (adMobService.isAdItem(item)) {
                         return (
                           <AdMobNativeFeedAd
-                            key={`feed-ad-${item.id}-${idx}`}
+                            key={`feed-ad-${item.id}`}
                             ad={item}
                             onHideAd={(id) => {
                               adMobService.hideAd(id);
@@ -3420,7 +3433,7 @@ export default function App() {
                       const post = item as Post;
                       return (
                         <FeedPostCard
-                          key={`feed-post-${post.id}-${idx}`}
+                          key={post.id}
                           post={post}
                           currentUser={currentUser}
                           onToggleLike={handleToggleLike}

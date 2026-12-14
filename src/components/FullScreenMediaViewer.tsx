@@ -33,7 +33,7 @@ import {
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
 import { isSuperAdmin } from '../constants/admin';
-import { resolvePlayableMediaUrl } from '../utils/persistentMediaStore';
+import { getActiveMediaBlobUrl, resolvePlayableMediaUrl } from '../utils/persistentMediaStore';
 import {
   pauseAllMedia,
   getGlobalReelsMuted,
@@ -102,14 +102,17 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   const [mediaErrors, setMediaErrors] = useState<Record<string, boolean>>({});
   const [resolvedMediaUrls, setResolvedMediaUrls] = useState<Record<string, string>>({});
 
+  const isUserPausedRef = useRef<boolean>(false);
+
   // Asynchronously resolve persistent media stream URLs from IndexedDB for any post/reel
   useEffect(() => {
     let isMounted = true;
     safePosts.forEach(async (p) => {
-      if (p.mediaUrl) {
+      const candidateUrl = p.downloadURL || p.mediaUrl || (p as any).videoUrl || '';
+      if (candidateUrl) {
         try {
-          const liveUrl = await resolvePlayableMediaUrl(p.id, p.mediaUrl);
-          if (isMounted && liveUrl && liveUrl !== p.mediaUrl) {
+          const liveUrl = await resolvePlayableMediaUrl(p.id, candidateUrl);
+          if (isMounted && liveUrl && liveUrl !== candidateUrl) {
             setResolvedMediaUrls((prev) => ({ ...prev, [p.id]: liveUrl }));
           }
         } catch {
@@ -133,15 +136,24 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
 
   // Stop all media when unmounting or when external pause event is received
   useEffect(() => {
-    const handlePauseAll = () => {
-      Object.values(videoRefs.current).forEach((vid) => {
-        if (vid) {
+    const handlePauseAll = (e?: Event) => {
+      const customEvent = e as CustomEvent<{ excludeElement?: HTMLMediaElement | null }> | undefined;
+      const excludeElement = customEvent?.detail?.excludeElement;
+
+      let pausedActive = false;
+      Object.entries(videoRefs.current).forEach(([idxStr, vid]) => {
+        if (vid && vid !== excludeElement) {
           try {
             vid.pause();
+            if (Number(idxStr) === activeIndex) {
+              pausedActive = true;
+            }
           } catch {}
         }
       });
-      setIsPlaying(false);
+      if (!excludeElement || pausedActive) {
+        setIsPlaying(false);
+      }
     };
 
     window.addEventListener('app:pause-all-media', handlePauseAll);
@@ -155,7 +167,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
       document.removeEventListener('visibilitychange', handleVisibility);
       handlePauseAll();
     };
-  }, []);
+  }, [activeIndex]);
 
   // Toggle sound and immediately ensure video playback without getting stuck
   const toggleSoundAndPlay = useCallback(() => {
@@ -201,6 +213,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   const goToNext = useCallback(() => {
     if (activeIndex < safePosts.length - 1 && !isTransitioningRef.current) {
       isTransitioningRef.current = true;
+      isUserPausedRef.current = false;
       setActiveIndex((prev) => prev + 1);
       setExpandedCaption(false);
       setVideoProgress(0);
@@ -213,6 +226,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   const goToPrev = useCallback(() => {
     if (activeIndex > 0 && !isTransitioningRef.current) {
       isTransitioningRef.current = true;
+      isUserPausedRef.current = false;
       setActiveIndex((prev) => prev - 1);
       setExpandedCaption(false);
       setVideoProgress(0);
@@ -224,10 +238,12 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
 
   // Video autoplay & state management whenever activeIndex changes
   useEffect(() => {
+    isUserPausedRef.current = false;
     Object.entries(videoRefs.current).forEach(([idxStr, vid]) => {
       const idx = Number(idxStr);
       if (!vid) return;
       if (idx === activeIndex) {
+        pauseAllMedia(vid);
         vid.defaultMuted = false;
         vid.muted = isMuted;
         vid.volume = 1.0;
@@ -236,7 +252,6 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
           playPromise
             .then(() => setIsPlaying(true))
             .catch(() => {
-              // If unmuted autoplay is blocked by browser policy, fallback to muted autoplay for this element ONLY
               vid.muted = true;
               vid.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
             });
@@ -246,7 +261,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
         vid.currentTime = 0;
       }
     });
-  }, [activeIndex, isMuted, resolvedMediaUrls]);
+  }, [activeIndex]);
 
   // Keep mute state synced
   useEffect(() => {
@@ -358,6 +373,8 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
       const vid = videoRefs.current[activeIndex];
       if (vid) {
         if (vid.paused) {
+          isUserPausedRef.current = false;
+          pauseAllMedia(vid);
           vid.play().then(() => {
             setIsPlaying(true);
             setShowPlayPauseIcon('play');
@@ -369,6 +386,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
             }).catch(() => {});
           });
         } else {
+          isUserPausedRef.current = true;
           vid.pause();
           setIsPlaying(false);
           setShowPlayPauseIcon('pause');
@@ -507,7 +525,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
 
           return (
             <div
-              key={`full-post-${post.id}-${index}`}
+              key={post.id}
               className={`absolute inset-0 w-full h-full flex items-center justify-center transition-all duration-350 ease-out ${transformClass}`}
             >
               {/* Subtle ambient colored blur background for photos and videos */}
@@ -522,7 +540,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                 onClick={handleMediaTap}
               >
                 {post.mediaType === 'video' ? (
-                  mediaErrors[post.id] || (!post.mediaUrl && !post.thumbnailUrl) ? (
+                  mediaErrors[post.id] || (!post.mediaUrl && !post.thumbnailUrl && !getActiveMediaBlobUrl(post.id) && !resolvedMediaUrls[post.id]) ? (
                     <div className="relative w-full h-full flex items-center justify-center">
                       <img
                         src={post.thumbnailUrl || createVideoFallbackDataUrl(post.caption)}
@@ -545,38 +563,29 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                   ) : (
                     <div className="relative w-full h-full flex items-center justify-center">
                         {(() => {
+                          const activeBlob = getActiveMediaBlobUrl(post.id);
                           const sources = [
+                            activeBlob,
+                            resolvedMediaUrls[post.id],
                             post.downloadURL,
                             post.mediaUrl,
                             (post as any).videoUrl,
-                            resolvedMediaUrls[post.id],
                           ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
                           const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-                          const permanentSrc = sources.find((s) =>
-                            s.startsWith('/api/media/') ||
+                          const httpsSrc = sources.find((s) =>
                             s.startsWith('https://') ||
                             s.startsWith('http://') ||
                             s.startsWith('data:video/')
                           );
+                          const serverSrc = sources.find((s) => s.startsWith('/api/media/'));
                           const blobSrc = sources.find((s) => s.startsWith('blob:'));
-                          const videoSrc = permanentSrc || blobSrc || (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) || 'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+                          const videoSrc = activeBlob || httpsSrc || serverSrc || blobSrc || (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) || 'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
                           return (
                             <video
                               ref={(el) => {
                                 videoRefs.current[index] = el;
-                                if (el && isCurrent) {
-                                  el.defaultMuted = isMuted;
-                                  el.muted = isMuted;
-                                  const p = el.play();
-                                  if (p !== undefined) {
-                                    p.then(() => setIsPlaying(true)).catch(() => {
-                                      el.muted = true;
-                                      el.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
-                                    });
-                                  }
-                                }
                               }}
                               src={videoSrc}
                               controls
@@ -584,18 +593,19 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                               playsInline
                               webkit-playsinline="true"
                               preload="auto"
-                              autoPlay
+                              autoPlay={isCurrent}
                               loop
-                              poster={post.thumbnailUrl || ''}
+                              poster={post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:') ? post.thumbnailUrl : ''}
                               muted={isMuted}
                               onCanPlay={(e) => {
-                                if (isCurrent) {
+                                if (isCurrent && !isUserPausedRef.current && e.currentTarget.paused) {
                                   const vid = e.currentTarget;
+                                  pauseAllMedia(vid);
                                   const p = vid.play();
                                   if (p !== undefined) {
                                     p.then(() => setIsPlaying(true)).catch(() => {
                                       vid.muted = true;
-                                      vid.play().catch(() => {});
+                                      vid.play().then(() => setIsPlaying(true)).catch(() => {});
                                     });
                                   }
                                 }
