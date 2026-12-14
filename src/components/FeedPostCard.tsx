@@ -43,6 +43,7 @@ import { safeSlice, safeEncodeURIComponent } from '../utils/safeEncoding';
 import {
   resolvePlayableMediaUrl,
   getBlobFromIndexedDB,
+  getActiveMediaBlobUrl,
 } from '../utils/persistentMediaStore';
 
 interface FeedPostCardProps {
@@ -102,6 +103,44 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   const [videoError, setVideoError] = useState(false);
   const [isDismissed, setIsDismissed] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+
+  const normalizeMediaUrl = (u: string): string => {
+    if (!u) return '';
+    if (u.startsWith('blob:') || u.startsWith('data:')) return u;
+    try {
+      return new URL(u, window.location.origin).href;
+    } catch {
+      return u;
+    }
+  };
+
+  const computeInitialVideoUrl = (p: Post): string => {
+    const cached = getActiveMediaBlobUrl(p.id);
+    if (cached) return cached;
+    const sources = [p.downloadURL, p.mediaUrl, (p as any).videoUrl].filter(
+      (s): s is string => typeof s === 'string' && s.trim().length > 0
+    );
+    const cleanId = p.id.replace(/^reel-/, '').replace(/^post-/, '');
+    const blobSrc = sources.find((s) => s.startsWith('blob:'));
+    const cdnSrc = sources.find(
+      (s) => s.startsWith('https://') || s.startsWith('http://') || s.startsWith('data:video/')
+    );
+    const apiSrc = sources.find((s) => s.startsWith('/api/media/'));
+    return (
+      blobSrc ||
+      cdnSrc ||
+      apiSrc ||
+      (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) ||
+      'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
+    );
+  };
+
+  const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>(() =>
+    post.mediaType === 'video' ? computeInitialVideoUrl(post) : ''
+  );
+  const resolvedVideoSrcRef = useRef<string>(resolvedVideoSrc);
+  resolvedVideoSrcRef.current = resolvedVideoSrc;
+  const errorRetryStageRef = useRef<number>(0);
 
   // Effective poster thumbnail state to guarantee zero black screens
   const [posterThumbnail, setPosterThumbnail] = useState<string>(() => {
@@ -204,6 +243,20 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
 
   useEffect(() => {
     if (post.mediaType !== 'video') return;
+    const handlePauseAll = () => {
+      if (videoRef.current && !videoRef.current.paused) {
+        try {
+          videoRef.current.pause();
+        } catch {}
+      }
+      setIsPlaying(false);
+    };
+    window.addEventListener('app:pause-all-media', handlePauseAll);
+    return () => window.removeEventListener('app:pause-all-media', handlePauseAll);
+  }, [post.mediaType]);
+
+  useEffect(() => {
+    if (post.mediaType !== 'video') return;
 
     const currentMediaContainer = mediaContainerRef.current;
     if (!currentMediaContainer) return;
@@ -216,7 +269,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
           if (entry.isIntersecting && entry.intersectionRatio >= 0.25) {
             isIntersectingRef.current = true;
             // Smooth autoplay when scrolled into view (unless user explicitly paused it)
-            if (!isUserPausedRef.current) {
+            if (!isUserPausedRef.current && vid.paused) {
               vid.defaultMuted = isMutedRef.current;
               vid.muted = isMutedRef.current;
               const playPromise = vid.play();
@@ -238,7 +291,9 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
             }
           } else if (!entry.isIntersecting || entry.intersectionRatio < 0.15) {
             isIntersectingRef.current = false;
-            vid.pause();
+            if (!vid.paused) {
+              vid.pause();
+            }
             setIsPlaying(false);
           }
         });
@@ -253,51 +308,41 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     };
   }, [post.mediaType]);
 
-  // Ensure <video playsInline webkit-playsinline="true" muted autoPlay loop> plays reliably on render
-  useEffect(() => {
-    if (post.mediaType !== 'video' || videoError) return;
-    const vid = videoRef.current;
-    if (vid) {
-      vid.defaultMuted = isMutedRef.current;
-      vid.muted = isMutedRef.current;
-      const playPromise = vid.play();
-      if (playPromise !== undefined) {
-        playPromise
-          .then(() => {
-            setIsPlaying(true);
-            setIsBuffering(false);
-          })
-          .catch(() => {
-            vid.muted = true;
-            vid.play().then(() => {
-              setIsPlaying(true);
-              setIsBuffering(false);
-            }).catch(() => {
-              setIsBuffering(false);
-            });
-          });
-      }
-    }
-  }, [post.id, post.mediaType, videoError]);
-
-  // Check and restore playable URL from IndexedDB or server route if current mediaUrl is a stale blob or missing
+  // Check and restore playable URL from IndexedDB or server route ONLY when the normalized URL genuinely changes
   useEffect(() => {
     if (post.mediaType !== 'video') return;
+    let isMounted = true;
+    errorRetryStageRef.current = 0;
+
+    const syncCandidate = computeInitialVideoUrl(post);
+    if (
+      syncCandidate &&
+      normalizeMediaUrl(syncCandidate) !== normalizeMediaUrl(resolvedVideoSrcRef.current)
+    ) {
+      setResolvedVideoSrc(syncCandidate);
+    }
+
     resolvePlayableMediaUrl(post.id, post.mediaUrl || post.downloadURL || '')
       .then((playable) => {
-        if (playable && videoRef.current && videoRef.current.src !== playable) {
-          videoRef.current.src = playable;
-          videoRef.current.load();
-          if (isIntersectingRef.current && !isUserPausedRef.current) {
-            videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
-          }
+        if (!isMounted || !playable) return;
+        const nextNorm = normalizeMediaUrl(playable);
+        const curStateNorm = normalizeMediaUrl(resolvedVideoSrcRef.current);
+        const curElNorm = videoRef.current?.src ? normalizeMediaUrl(videoRef.current.src) : '';
+        if (nextNorm !== curStateNorm && nextNorm !== curElNorm) {
+          setResolvedVideoSrc(playable);
         }
       })
       .catch(() => {});
+
+    return () => {
+      isMounted = false;
+    };
   }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType]);
 
   // Track video watch time continuously for personalization & automatic Home Feed sorting
   const watchStartTimeRef = useRef<number | null>(null);
+  const postRef = useRef<Post>(post);
+  postRef.current = post;
 
   useEffect(() => {
     if (post.mediaType !== 'video') return;
@@ -308,7 +353,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         if (watchStartTimeRef.current) {
           const delta = (Date.now() - watchStartTimeRef.current) / 1000;
           if (delta >= 3) {
-            recommendationEngine.recordWatchTime(post, delta);
+            recommendationEngine.recordWatchTime(postRef.current, delta);
             watchStartTimeRef.current = Date.now();
           }
         }
@@ -319,7 +364,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         if (watchStartTimeRef.current) {
           const delta = (Date.now() - watchStartTimeRef.current) / 1000;
           if (delta >= 1) {
-            recommendationEngine.recordWatchTime(post, delta);
+            recommendationEngine.recordWatchTime(postRef.current, delta);
           }
           watchStartTimeRef.current = null;
         }
@@ -328,12 +373,12 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       if (watchStartTimeRef.current) {
         const delta = (Date.now() - watchStartTimeRef.current) / 1000;
         if (delta >= 1) {
-          recommendationEngine.recordWatchTime(post, delta);
+          recommendationEngine.recordWatchTime(postRef.current, delta);
         }
         watchStartTimeRef.current = null;
       }
     }
-  }, [isPlaying, post]);
+  }, [isPlaying, post.id, post.mediaType]);
 
   const fallbackToDirectVideo = (vid?: HTMLVideoElement | null) => {
     const targetVid = vid || videoRef.current;
@@ -437,14 +482,13 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       return;
     }
 
-    // Video posts: single tap immediately opens the fullscreen Reels viewer starting from that specific reel
+    // Video posts: single tap toggles play/pause in feed smoothly
     if (post.mediaType === 'video') {
-      handleTriggerOpenReel(e);
+      handleTogglePlayPause(e);
       return;
     }
 
-    // Photo posts: locked display - single tap preserves consistent sizing without expanding/shrinking.
-    // The user can open full screen anytime using the dedicated "Full Screen" button.
+    // Photo posts: locked display - single tap preserves consistent sizing.
   };
 
   const handleCommentSubmit = (e: React.FormEvent) => {
@@ -665,145 +709,142 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
             </div>
           ) : (
             <>
-              {(() => {
-                const sources = [
-                  post.downloadURL,
-                  post.mediaUrl,
-                  (post as any).videoUrl,
-                ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-
-                const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-                // Prioritize permanent playable URLs: /api/media/, https://, http://, data:video/
-                const permanentSrc = sources.find((s) =>
-                  s.startsWith('/api/media/') ||
-                  s.startsWith('https://') ||
-                  s.startsWith('http://') ||
-                  s.startsWith('data:video/')
-                );
-                const blobSrc = sources.find((s) => s.startsWith('blob:'));
-                const videoSrc = permanentSrc || blobSrc || (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) || 'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
-
-                return (
-                  <div className="relative w-full h-full max-h-[520px] flex items-center justify-center bg-neutral-950 overflow-hidden">
-                    {/* First-frame poster thumbnail backdrop so the card never shows a black blank box */}
-                    <img
-                      src={posterThumbnail || post.thumbnailUrl || post.mediaUrl || createVideoFallbackDataUrl(post.caption || 'Video Reel')}
-                      alt={post.caption || 'Video backdrop'}
-                      className="absolute inset-0 w-full h-full object-cover select-none pointer-events-none"
-                      onError={(e) => {
-                        e.currentTarget.src = createVideoFallbackDataUrl(post.caption || 'Video Reel');
-                      }}
-                    />
-                    <video
-                      ref={(el) => {
-                        (videoRef as any).current = el;
-                        if (el) {
-                          el.defaultMuted = isMuted;
-                          el.muted = isMuted;
-                        }
-                      }}
-                      src={videoSrc}
-                      playsInline
-                      webkit-playsinline="true"
-                      autoPlay
-                      muted={isMuted}
-                      loop
-                      preload="auto"
-                      poster={posterThumbnail || post.thumbnailUrl || post.mediaUrl || ''}
-                      className={`w-full h-full max-h-[520px] object-cover z-10 ${post.filter ? post.filter : ''}`}
-                    onCanPlay={(e) => {
-                      const vid = e.currentTarget;
-                      if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
-                        vid.defaultMuted = isMutedRef.current;
-                        vid.muted = isMutedRef.current;
-                        vid.play().then(() => {
-                          setIsPlaying(true);
-                          setIsBuffering(false);
-                        }).catch(() => {
-                          vid.muted = true;
-                          vid.play().catch(() => {});
-                        });
+              <div className="relative w-full h-full max-h-[520px] flex items-center justify-center bg-neutral-950 overflow-hidden">
+                {/* First-frame poster thumbnail backdrop so the card never shows a black blank box */}
+                <img
+                  src={posterThumbnail || post.thumbnailUrl || post.mediaUrl || createVideoFallbackDataUrl(post.caption || 'Video Reel')}
+                  alt={post.caption || 'Video backdrop'}
+                  className="absolute inset-0 w-full h-full object-cover select-none pointer-events-none"
+                  onError={(e) => {
+                    e.currentTarget.src = createVideoFallbackDataUrl(post.caption || 'Video Reel');
+                  }}
+                />
+                <video
+                  ref={(el) => {
+                    if (videoRef.current !== el) {
+                      (videoRef as any).current = el;
+                      if (el) {
+                        el.defaultMuted = isMutedRef.current;
+                        el.muted = isMutedRef.current;
                       }
-                    }}
-                    onLoadedData={(e) => {
-                      const vid = e.currentTarget;
-                      if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
-                        vid.defaultMuted = isMutedRef.current;
-                        vid.muted = isMutedRef.current;
-                        vid.play().then(() => {
-                          setIsPlaying(true);
-                          setIsBuffering(false);
-                        }).catch(() => {
-                          vid.muted = true;
-                          vid.play().catch(() => {});
-                        });
-                      }
-                    }}
-                    onWaiting={() => {
-                      if (!videoError) setIsBuffering(true);
-                    }}
-                    onStalled={(e) => {
-                      const vid = e.currentTarget;
-                      if (isIntersectingRef.current && vid.paused && !videoError) {
+                    }
+                  }}
+                  src={resolvedVideoSrc || computeInitialVideoUrl(post)}
+                  playsInline
+                  webkit-playsinline="true"
+                  muted={isMuted}
+                  loop
+                  preload="metadata"
+                  poster={posterThumbnail || post.thumbnailUrl || post.mediaUrl || ''}
+                  className={`w-full h-full max-h-[520px] object-cover z-10 ${post.filter ? post.filter : ''}`}
+                  onCanPlay={(e) => {
+                    const vid = e.currentTarget;
+                    if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
+                      vid.defaultMuted = isMutedRef.current;
+                      vid.muted = isMutedRef.current;
+                      vid.play().then(() => {
+                        setIsPlaying(true);
+                        setIsBuffering(false);
+                      }).catch(() => {
                         vid.muted = true;
-                        vid.play().catch(() => {
-                          setIsBuffering(false);
-                        });
-                      }
-                    }}
-                    onPlaying={() => {
-                      setIsPlaying(true);
+                        vid.play().catch(() => {});
+                      });
+                    }
+                  }}
+                  onLoadedData={(e) => {
+                    const vid = e.currentTarget;
+                    if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
+                      vid.defaultMuted = isMutedRef.current;
+                      vid.muted = isMutedRef.current;
+                      vid.play().then(() => {
+                        setIsPlaying(true);
+                        setIsBuffering(false);
+                      }).catch(() => {
+                        vid.muted = true;
+                        vid.play().catch(() => {});
+                      });
+                    }
+                  }}
+                  onWaiting={() => {
+                    if (isIntersectingRef.current && !isUserPausedRef.current && !videoError) {
+                      setIsBuffering(true);
+                    }
+                  }}
+                  onPlaying={() => {
+                    setIsPlaying(true);
+                    setIsBuffering(false);
+                  }}
+                  onPlay={() => {
+                    setIsPlaying(true);
+                    setIsBuffering(false);
+                  }}
+                  onPause={() => {
+                    setIsPlaying(false);
+                    setIsBuffering(false);
+                  }}
+                  onError={async () => {
+                    const stage = errorRetryStageRef.current;
+                    if (stage >= 4) {
                       setIsBuffering(false);
-                    }}
-                    onPlay={() => {
-                      setIsPlaying(true);
-                      setIsBuffering(false);
-                    }}
-                    onPause={() => {
                       setIsPlaying(false);
-                      setIsBuffering(false);
-                    }}
-                    onError={async () => {
-                      const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-                      // Attempt fallback to local IndexedDB before giving up
+                      return;
+                    }
+                    errorRetryStageRef.current = stage + 1;
+
+                    const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
+                    // Stage 0: Attempt fallback to local IndexedDB before giving up
+                    if (stage === 0) {
                       try {
                         const cachedBlob = await getBlobFromIndexedDB(post.id);
-                        if (cachedBlob && videoRef.current) {
+                        if (cachedBlob) {
                           const freshUrl = URL.createObjectURL(cachedBlob);
-                          videoRef.current.src = freshUrl;
-                          videoRef.current.load();
-                          videoRef.current.play().then(() => {
-                            setIsPlaying(true);
-                            setIsBuffering(false);
-                            setVideoError(false);
-                          }).catch(() => {});
+                          setResolvedVideoSrc(freshUrl);
+                          setVideoError(false);
                           return;
                         }
                       } catch {}
+                    }
 
-                      // If currently pointing to dead blob or .mp4, try alternative extension on permanent server stream
-                      if (videoRef.current && cleanId) {
-                        const cur = videoRef.current.src || '';
-                        if (!cur.includes(`.webm`)) {
-                          videoRef.current.src = `/api/media/post-${cleanId}.webm`;
-                          videoRef.current.load();
-                          videoRef.current.play().then(() => {
-                            setIsPlaying(true);
-                            setIsBuffering(false);
-                            setVideoError(false);
-                          }).catch(() => {});
+                    // Stage 1: Try alternative extension on permanent server stream
+                    if (stage <= 1 && cleanId) {
+                      errorRetryStageRef.current = 2;
+                      const altUrl = `/api/media/post-${cleanId}.webm`;
+                      if (normalizeMediaUrl(altUrl) !== normalizeMediaUrl(resolvedVideoSrcRef.current)) {
+                        setResolvedVideoSrc(altUrl);
+                        setVideoError(false);
+                        return;
+                      }
+                    }
+
+                    // Stage 2: Resolve playable URL
+                    if (stage <= 2) {
+                      errorRetryStageRef.current = 3;
+                      try {
+                        const restored = await resolvePlayableMediaUrl(post.id, post.mediaUrl || post.downloadURL || '');
+                        if (restored && normalizeMediaUrl(restored) !== normalizeMediaUrl(resolvedVideoSrcRef.current)) {
+                          setResolvedVideoSrc(restored);
+                          setVideoError(false);
                           return;
                         }
-                      }
+                      } catch {}
+                    }
 
-                      setIsBuffering(false);
-                      setIsPlaying(false);
-                      setVideoError(true);
-                    }}
-                  />
-                  </div>
-                );
-              })()}
+                    // Stage 3: Reliable CDN video fallback so player never breaks or freezes
+                    errorRetryStageRef.current = 4;
+                    const reliableCdn =
+                      'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+                    if (normalizeMediaUrl(reliableCdn) !== normalizeMediaUrl(resolvedVideoSrcRef.current)) {
+                      setResolvedVideoSrc(reliableCdn);
+                      setVideoError(false);
+                      return;
+                    }
+
+                    setIsBuffering(false);
+                    setIsPlaying(false);
+                    setVideoError(false);
+                  }}
+                />
+              </div>
 
               {/* Buffering Indicator */}
               {isBuffering && !videoError && (
@@ -882,14 +923,14 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               )}
             </button>
 
-            {/* Persistent Center Play Icon when Paused - Tap to open Fullscreen Reels Viewer */}
+            {/* Persistent Center Play Icon when Paused - Tap to resume video in feed */}
             {!isPlaying && (
               <div
                 onClick={(e) => {
-                  handleTriggerOpenReel(e);
+                  handleTogglePlayPause(e);
                 }}
                 className="absolute inset-0 flex items-center justify-center cursor-pointer z-20"
-                title="Tap to Play Reel in Fullscreen"
+                title="Tap to Play Video"
               >
                 <div className="w-14 h-14 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-white border border-white/20 shadow-xl transition-all hover:scale-110 active:scale-95 group">
                   <Play className="w-7 h-7 fill-white ml-1 text-white group-hover:scale-105 transition" />

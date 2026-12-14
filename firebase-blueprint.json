@@ -93,6 +93,36 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "recipientUsername", "senderUsername", "type", "title"]
+    },
+    "AccountDeletionAudit": {
+      "title": "AccountDeletionAudit",
+      "description": "Google Play User Data policy compliance audit log",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string" },
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "email": { "type": "string" },
+        "status": { "type": "string" },
+        "requestedAt": { "type": "string" },
+        "purgedAt": { "type": "string" },
+        "policy": { "type": "string" }
+      },
+      "required": ["ticketId", "status"]
+    },
+    "AccountDeletionRequest": {
+      "title": "AccountDeletionRequest",
+      "description": "External deletion request log",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string" },
+        "identifier": { "type": "string" },
+        "reason": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "status": { "type": "string" },
+        "platform": { "type": "string" }
+      },
+      "required": ["ticketId", "identifier"]
     }
   },
   "firestore": {
@@ -111,6 +141,14 @@
     "/notifications/{notifId}": {
       "schema": "Notification",
       "description": "Stores user notifications for likes, follows, and live events"
+    },
+    "/account_deletion_audit/{auditId}": {
+      "schema": "AccountDeletionAudit",
+      "description": "Stores user account deletion audit trails"
+    },
+    "/account_deletion_requests/{reqId}": {
+      "schema": "AccountDeletionRequest",
+      "description": "Stores user deletion requests"
     }
   }
 }

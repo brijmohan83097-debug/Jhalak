@@ -79,8 +79,8 @@ export function getItemTimestamp(item: any): number {
     }
   }
 
-  // 3. String createdAt or createdAtIso or updatedAtIso
-  const dateStr = item.createdAtIso || item.updatedAtIso || (typeof item.createdAt === 'string' ? item.createdAt : null);
+  // 3. String createdAt or createdAtIso (never use updatedAtIso so likes/edits don't bump old posts above new ones)
+  const dateStr = item.createdAtIso || (typeof item.createdAt === 'string' ? item.createdAt : null);
   if (dateStr) {
     const parsed = new Date(dateStr).getTime();
     if (!isNaN(parsed) && parsed > 0) return parsed;
@@ -112,20 +112,21 @@ export function getItemTimestamp(item: any): number {
 }
 
 /**
- * Check if a post or reel was newly created by the user
+ * Check if a post or reel was newly created within the last 15 minutes
  */
 export function isNewlyCreated(item: {
   isUserCreated?: boolean;
   createdAt?: any;
+  createdAtIso?: string;
   timestamp?: string;
   id?: string;
 }): boolean {
-  if (item.isUserCreated) return true;
-  if (item.timestamp === 'Just now' || item.timestamp?.includes('seconds ago') || item.timestamp?.includes('m ago')) return true;
   const time = getItemTimestamp(item);
-  // Created within last 15 minutes
-  if (time > Date.now() - 15 * 60 * 1000) return true;
-  return false;
+  if (time > 0) {
+    return time > Date.now() - 15 * 60 * 1000;
+  }
+  if (item.timestamp === 'Just now' || item.timestamp?.includes('seconds ago')) return true;
+  return Boolean(item.isUserCreated);
 }
 
 const DEFAULT_AFFINITY: Record<ContentCategory, CategoryAffinity> = {
@@ -683,29 +684,12 @@ class RecommendationEngine {
 
   /**
    * Personalized Feed Ordering:
-   * 1. Always show newly created reels and posts at the very top (first item in the feed array via unshift / reverse chronological order).
-   * 2. If user interacts with or watches Bhojpuri / specific category reels, prioritize and recommend similar genre videos higher up in the feed.
+   * Strictly newest-first (latest timestamp on top), tie-broken by category affinity when timestamps match.
    */
   public sortPosts(posts: Post[], activeLanguage?: string): Post[] {
-    // 1. Separate newly created posts: MUST ALWAYS be at the very top (unshift / reverse chronological order)
-    const newlyCreated: Post[] = [];
-    const regularPosts: Post[] = [];
-
-    posts.forEach((p) => {
-      if (isNewlyCreated(p)) {
-        newlyCreated.push(p);
-      } else {
-        regularPosts.push(p);
-      }
-    });
-
-    // Reverse chronological order for newly created posts (newest first)
-    newlyCreated.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
-
-    // 2. Feed ordering: latest uploaded videos & posts on top, tiebroken by category affinity
-    const sortedRegular = [...regularPosts].sort((a, b) => {
+    return [...posts].sort((a, b) => {
       const timeDiff = getItemTimestamp(b) - getItemTimestamp(a);
-      if (Math.abs(timeDiff) > 60000) {
+      if (timeDiff !== 0) {
         return timeDiff;
       }
       const catA = inferCategory(a);
@@ -717,15 +701,11 @@ class RecommendationEngine {
       const scoreB = this.calculateScore(catB, b.id, b.likesCount, langB, b.mediaType === 'video');
       return scoreB - scoreA;
     });
-
-    // Newly created posts are ALWAYS at the very top (first items in feed array)
-    return [...newlyCreated, ...sortedRegular];
   }
 
   /**
-   * Personalized Reels Queue based on real-time watch time and affinity:
-   * 1. Always show newly created reels at the very top (first item in the queue array via unshift / reverse chronological order).
-   * 2. Show latest uploaded videos on top.
+   * Personalized Reels Queue:
+   * Strictly newest-first (latest uploaded videos on top), tie-broken by category affinity when timestamps match.
    */
   public getPersonalizedReelsQueue(
     reels: Reel[],
@@ -736,34 +716,15 @@ class RecommendationEngine {
 
     const unblocked = reels.filter((r) => !this.notInterestedIds.has(r.id));
 
-    // 1. Separate newly created reels so they are ALWAYS at the very top
-    const newlyCreated: Reel[] = [];
-    const regularReels: Reel[] = [];
-
-    unblocked.forEach((r) => {
-      if (isNewlyCreated(r)) {
-        newlyCreated.push(r);
-      } else {
-        regularReels.push(r);
-      }
-    });
-
-    // Reverse chronological order for newly created reels (newest first)
-    newlyCreated.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
-
-    // 2. Show latest uploaded videos on top (reverse chronological order)
-    const sortedRegular = [...regularReels].sort((a, b) => {
+    return [...unblocked].sort((a, b) => {
       const timeDiff = getItemTimestamp(b) - getItemTimestamp(a);
-      if (Math.abs(timeDiff) > 60000) {
+      if (timeDiff !== 0) {
         return timeDiff;
       }
       const sA = this.calculateScore(inferCategory(a), a.id, a.likesCount, inferLanguage(a), true);
       const sB = this.calculateScore(inferCategory(b), b.id, b.likesCount, inferLanguage(b), true);
       return sB - sA;
     });
-
-    // Always return newly created reels and latest uploaded videos at the very top
-    return [...newlyCreated, ...sortedRegular];
   }
 
   public getTopCategories(): { category: ContentCategory; score: number; watchTime: number }[] {

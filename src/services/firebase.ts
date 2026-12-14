@@ -129,25 +129,7 @@ const firebaseConfig = {
 
 // Initialize Firebase app singleton
 export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-
-const customDbId =
-  firebaseConfig.firestoreDatabaseId &&
-  firebaseConfig.firestoreDatabaseId !== '(default)' &&
-  firebaseConfig.firestoreDatabaseId !== 'default'
-    ? firebaseConfig.firestoreDatabaseId
-    : undefined;
-
-// Initialize Firestore with in-memory local cache only (memoryLocalCache)
-// Disables multi-tab persistent offline IndexedDB cache to prevent 'Storage quota exceeded' errors in the browser.
-export const db = (() => {
-  try {
-    return customDbId
-      ? initializeFirestore(app, { localCache: memoryLocalCache() }, customDbId)
-      : initializeFirestore(app, { localCache: memoryLocalCache() });
-  } catch {
-    return customDbId ? getFirestore(app, customDbId) : getFirestore(app);
-  }
-})();
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
 
 // Initialize Auth and Storage
 export const auth = getAuth(app);
@@ -227,23 +209,23 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Test Connection
+// Validate Connection to Firestore (Skill CRITICAL CONSTRAINT)
 export async function testConnection(): Promise<boolean> {
   try {
-    if (!db) return false;
-    // Perform a non-blocking limit(1) collection query
-    const colRef = collection(db, 'posts');
-    const q = query(colRef, limit(1));
-    await getDocs(q);
+    await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
-  } catch {
-    // Gracefully handle transient connection offline/unavailable states
-    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+    return false;
   }
 }
+testConnection();
 
 export interface FirebaseDiagnosticStatus {
   isConfigActive: boolean;
@@ -897,12 +879,12 @@ export function subscribeToFirestoreUsers(callback: (users: User[]) => void): ()
         });
         callback(users);
       },
-      (err) => {
-        console.warn('[Firestore] Users real-time listener notice:', err.message);
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, 'users');
       }
     );
-  } catch {
-    return () => {};
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, 'users');
   }
 }
 
@@ -911,6 +893,7 @@ export function subscribeToUserProfile(
   callback: (profile: Partial<User> | null) => void
 ): () => void {
   if (!userId) return () => {};
+  const pathForOnSnapshot = `users/${userId}`;
   try {
     const userRef = doc(db, 'users', userId);
     return onSnapshot(
@@ -922,12 +905,12 @@ export function subscribeToUserProfile(
           callback(null);
         }
       },
-      () => {
-        // Snapshot listener error handled silently
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
       }
     );
-  } catch {
-    return () => {};
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
   }
 }
 
@@ -1029,6 +1012,8 @@ export async function savePostToFirestore(post: Post): Promise<void> {
     const postRef = doc(db, 'posts', post.id);
     let existingComments: Comment[] = [];
     let existingLikedBy: string[] = [];
+    let existingCreatedAt: any = undefined;
+    let existingCreatedAtIso: string | undefined = undefined;
 
     try {
       const snap = await getDoc(postRef);
@@ -1036,6 +1021,8 @@ export async function savePostToFirestore(post: Post): Promise<void> {
         const d = snap.data();
         if (Array.isArray(d.comments)) existingComments = d.comments;
         if (Array.isArray(d.likedBy)) existingLikedBy = d.likedBy;
+        if (d.createdAt !== undefined) existingCreatedAt = d.createdAt;
+        if (typeof d.createdAtIso === 'string' && d.createdAtIso) existingCreatedAtIso = d.createdAtIso;
       }
     } catch {
       // safe fallback
@@ -1051,6 +1038,13 @@ export async function savePostToFirestore(post: Post): Promise<void> {
     const finalUserId = (fbAuthUser?.uid || post.userId || '').trim();
     const finalUserEmail = (fbAuthUser?.email || post.userEmail || '').trim().toLowerCase();
     const finalPrivacy = post.privacy || (post.isPrivate ? 'private' : 'public');
+    const resolvedCreatedAt = post.createdAt || existingCreatedAt || Date.now();
+    const resolvedCreatedAtIso =
+      post.createdAtIso ||
+      existingCreatedAtIso ||
+      (typeof resolvedCreatedAt === 'number' && !isNaN(resolvedCreatedAt)
+        ? new Date(resolvedCreatedAt).toISOString()
+        : new Date().toISOString());
 
     const rawData: Record<string, any> = {
       ...post,
@@ -1063,7 +1057,8 @@ export async function savePostToFirestore(post: Post): Promise<void> {
       commentsCount: mergedComments.length,
       likedBy: mergedLikedBy,
       likesCount: Math.max(post.likesCount || 0, mergedLikedBy.length),
-      createdAtIso: new Date().toISOString(),
+      createdAt: resolvedCreatedAt,
+      createdAtIso: resolvedCreatedAtIso,
       updatedAtIso: new Date().toISOString(),
     };
     const cleanData: Record<string, any> = {};
@@ -1199,12 +1194,12 @@ export function subscribeToFirestorePosts(callback: (posts: Post[]) => void) {
         uniquePosts.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
         callback(uniquePosts);
       },
-      () => {
-        // Realtime posts listener handled silently
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, path);
       }
     );
-  } catch {
-    return () => {};
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
   }
 }
 
@@ -1979,19 +1974,19 @@ export async function uploadMediaToStorage(
       safeFinish(url);
     };
 
-    // Stalling guard: If 0 bytes transferred after 5 seconds, switch to instant local persistence
+    // Stalling guard: If 0 bytes transferred after 15 seconds, switch to local persistence
     connectionTimeout = setTimeout(() => {
       if (!finished) {
         triggerFallback('Connection timeout: storage service unresponsive');
       }
-    }, 5000);
+    }, 15000);
 
-    // Total timeout guard: If upload takes longer than 5 seconds, switch to instant local persistence
+    // Total timeout guard: Allow 120s for video upload
     totalTimeout = setTimeout(() => {
       if (!finished) {
-        triggerFallback('Total timeout exceeded (5s safeguard): switching to instant local persistence');
+        triggerFallback('Total timeout exceeded (120s safeguard): switching to local persistence');
       }
-    }, 5000);
+    }, 120000);
 
     try {
       const fileRef = ref(storage, fileName);
@@ -2002,10 +1997,18 @@ export async function uploadMediaToStorage(
         'state_changed',
         (snapshot) => {
           if (finished) return;
-          if (snapshot.bytesTransferred > 0 && connectionTimeout) {
-            // Data is actively transferring, clear initial connection timeout
-            clearTimeout(connectionTimeout);
-            connectionTimeout = null;
+          if (snapshot.bytesTransferred > 0) {
+            if (connectionTimeout) {
+              clearTimeout(connectionTimeout);
+              connectionTimeout = null;
+            }
+            // Keep total timeout alive as long as bytes are actively flowing
+            if (totalTimeout) {
+              clearTimeout(totalTimeout);
+              totalTimeout = setTimeout(() => {
+                if (!finished) triggerFallback('Transfer stalled');
+              }, 60000);
+            }
           }
           if (snapshot.totalBytes > 0) {
             const rawPct = Math.round(
@@ -2099,13 +2102,11 @@ export function subscribeToFirestoreConversations(
         callback(convs);
       },
       (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, path);
-        } catch {}
+        handleFirestoreError(error, OperationType.GET, path);
       }
     );
-  } catch {
-    return () => {};
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
   }
 }
 
@@ -2149,9 +2150,7 @@ export async function sendFirestoreMessage(
       });
     }
   } catch (error) {
-    try {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    } catch {}
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 

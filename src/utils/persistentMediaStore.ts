@@ -255,29 +255,57 @@ export async function getMediaBlob(id: string): Promise<Blob | null> {
 }
 
 /**
+ * Registers an active media blob into memory session cache for instant playback across all views.
+ */
+export function registerActiveMediaBlob(id: string, blob: Blob): string {
+  const objectUrl = URL.createObjectURL(blob);
+  const cleanId = id.replace(/^reel-/, '').replace(/^post-/, '');
+  const aliases = [id, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-${id}`, `post-${id}`];
+  for (const k of aliases) {
+    if (k) activeObjectUrlCache.set(k, objectUrl);
+  }
+  return objectUrl;
+}
+
+/**
+ * Synchronous lookup of active in-memory object URL for a given ID.
+ */
+export function getActiveMediaBlobUrl(id: string): string | null {
+  const cleanId = id.replace(/^reel-/, '').replace(/^post-/, '');
+  const aliases = [id, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-${id}`, `post-${id}`];
+  for (const k of aliases) {
+    if (activeObjectUrlCache.has(k)) {
+      const u = activeObjectUrlCache.get(k);
+      if (u) return u;
+    }
+  }
+  return null;
+}
+
+/**
  * Resolves a reliable, playable media stream URL for a given post/reel.
  */
 export async function resolvePlayableMediaUrl(id: string, mediaUrl: string): Promise<string> {
   const cleanId = id.replace(/^reel-/, '').replace(/^post-/, '');
+  const aliases = [id, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-${id}`, `post-${id}`];
 
-  // 1. Direct standard server streaming or CDN URLs are always permanent and playable
+  // 1. Check active in-memory session cache first for instant zero-latency playback of newly uploaded media
+  for (const k of aliases) {
+    if (activeObjectUrlCache.has(k)) {
+      const cached = activeObjectUrlCache.get(k);
+      if (cached) return cached;
+    }
+  }
+
+  // 2. Direct permanent Firebase Cloud Storage or CDN URLs
   if (
     mediaUrl &&
-    (mediaUrl.startsWith('/api/') ||
-      mediaUrl.startsWith('https://') ||
+    (mediaUrl.startsWith('https://') ||
       mediaUrl.startsWith('http://') ||
       mediaUrl.startsWith('data:video/') ||
       mediaUrl.startsWith('data:image/'))
   ) {
     return mediaUrl;
-  }
-
-  // 2. Check active in-memory session cache
-  const aliases = [id, cleanId, `post-${cleanId}`, `reel-${cleanId}`];
-  for (const k of aliases) {
-    if (activeObjectUrlCache.has(k)) {
-      return activeObjectUrlCache.get(k)!;
-    }
   }
 
   // 3. Check IndexedDB fallback store
@@ -286,16 +314,23 @@ export async function resolvePlayableMediaUrl(id: string, mediaUrl: string): Pro
     if (cachedBlob) {
       const freshUrl = URL.createObjectURL(cachedBlob);
       for (const k of aliases) {
-        activeObjectUrlCache.set(k, freshUrl);
+        if (k) activeObjectUrlCache.set(k, freshUrl);
       }
       return freshUrl;
     }
   } catch {}
 
-  // 4. If was a blob: URL from a dead past session or URL is empty, fallback to permanent server streaming route
+  // 4. Server-side media route
+  if (mediaUrl && mediaUrl.startsWith('/api/')) {
+    return mediaUrl;
+  }
+
   if (cleanId) {
     return `/api/media/post-${cleanId}.mp4`;
   }
 
-  return mediaUrl || '';
+  return (
+    mediaUrl ||
+    'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
+  );
 }

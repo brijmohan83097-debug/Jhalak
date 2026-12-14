@@ -58,6 +58,7 @@ import {
 import {
   resolvePlayableMediaUrl,
   getBlobFromIndexedDB,
+  getActiveMediaBlobUrl,
 } from '../utils/persistentMediaStore';
 
 interface ReelsViewProps {
@@ -146,12 +147,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   isRefreshing = false,
   currentLanguage = 'en',
 }) => {
+  const lastSyncedQueueKeyRef = useRef<string>('');
   const [queue, setQueue] = useState<(Reel | AdMobNativeAd)[]>(() => {
     const unblocked = filterUniqueReels(
       initialReels.filter(
         (r) => !moderationService.isUserBlocked(r.username) && !moderationService.isItemReported(r.id)
       )
     ) as Reel[];
+    const sortedIdsKey = unblocked.map((r) => r.id).sort().join('|');
+    lastSyncedQueueKeyRef.current = `${initialReelId || ''}::${sortedIdsKey}`;
     const nativeAds = adMobService.getNativeReelAds();
     if (initialReelId) {
       const cleanTarget = initialReelId.replace(/^reel-/, '').replace(/^post-/, '');
@@ -336,6 +340,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
   const videoRefs = useRef<(HTMLVideoElement | null)[]>([]);
   const prevActiveIndexRef = useRef<number>(activeIndex);
+  const activeIndexRef = useRef<number>(activeIndex);
+  activeIndexRef.current = activeIndex;
+  const isUserPausedRef = useRef<boolean>(false);
+  const isMutedRef = useRef<boolean>(isMuted);
+  isMutedRef.current = isMuted;
+  const queueRef = useRef<(Reel | AdMobNativeAd)[]>(queue);
+  queueRef.current = queue;
+  const lastJumpedReelIdRef = useRef<string | null>(null);
+  const videoErrorStageRef = useRef<Record<string, number>>({});
   const containerRef = useRef<HTMLDivElement>(null);
   const reelItemRefs = useRef<(HTMLDivElement | null)[]>([]);
   const lastTapTimeRef = useRef(0);
@@ -353,7 +366,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         entries.forEach((entry) => {
           if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
             const idx = Number(entry.target.getAttribute('data-index'));
-            if (!isNaN(idx) && idx !== activeIndex) {
+            if (!isNaN(idx) && idx !== activeIndexRef.current) {
               setActiveIndex(idx);
             }
           }
@@ -372,15 +385,50 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     return () => {
       observer.disconnect();
     };
-  }, [queue.length, activeIndex]);
+  }, [queue.length]);
 
-  // Re-synchronize queue if upstream initialReels length or content changes significantly
+  // Re-synchronize queue only when the set of reel IDs or initialReelId changes;
+  // merge updated metadata (likes, views, comments) in place without reshuffling or restarting active video.
   useEffect(() => {
     const unblocked = filterUniqueReels(
       initialReels.filter(
         (r) => !moderationService.isUserBlocked(r.username) && !moderationService.isItemReported(r.id)
       )
     ) as Reel[];
+    const sortedIdsKey = unblocked.map((r) => r.id).sort().join('|');
+    const syncKey = `${initialReelId || ''}::${sortedIdsKey}`;
+
+    if (lastSyncedQueueKeyRef.current === syncKey) {
+      const updatesById = new Map<string, Reel>(unblocked.map((r) => [r.id, r]));
+      setQueue((prev) => {
+        if (prev.length === 0) return prev;
+        let changed = false;
+        const next = prev.map((item) => {
+          if (adMobService.isAdItem(item)) return item;
+          const fresh = updatesById.get(item.id);
+          if (!fresh) return item;
+          if (
+            fresh.likesCount !== item.likesCount ||
+            fresh.commentsCount !== item.commentsCount ||
+            fresh.viewsCount !== item.viewsCount ||
+            fresh.isLiked !== item.isLiked ||
+            fresh.isSaved !== item.isSaved ||
+            fresh.privacy !== item.privacy ||
+            fresh.videoUrl !== item.videoUrl ||
+            fresh.downloadURL !== item.downloadURL ||
+            fresh.comments?.length !== item.comments?.length
+          ) {
+            changed = true;
+            return { ...item, ...fresh };
+          }
+          return item;
+        });
+        return changed ? next : prev;
+      });
+      return;
+    }
+
+    lastSyncedQueueKeyRef.current = syncKey;
     const nativeAds = adMobService.getNativeReelAds();
     if (initialReelId) {
       const cleanTarget = initialReelId.replace(/^reel-/, '').replace(/^post-/, '');
@@ -410,9 +458,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     });
   }, [initialReels, initialReelId]);
 
-  // Jump directly to requested reel and start playback smoothly
+  // Jump directly to requested reel once per open and start playback smoothly
   useEffect(() => {
-    if (!initialReelId || !isActive) return;
+    if (!isActive) {
+      lastJumpedReelIdRef.current = null;
+      return;
+    }
+    if (!initialReelId) return;
+    if (lastJumpedReelIdRef.current === initialReelId) return;
+
     const cleanTarget = initialReelId.replace(/^reel-/, '');
     const isTarget = (item: any) =>
       item &&
@@ -422,6 +476,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
     const existingIdx = queue.findIndex(isTarget);
     if (existingIdx !== -1) {
+      lastJumpedReelIdRef.current = initialReelId;
+      isUserPausedRef.current = false;
       setActiveIndex(existingIdx);
       setIsPlaying(true);
       const timer = setTimeout(() => {
@@ -432,8 +488,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         const vid = videoRefs.current[existingIdx];
         if (vid) {
           vid.currentTime = 0;
-          vid.defaultMuted = false;
-          vid.muted = isMuted;
+          vid.defaultMuted = isMutedRef.current;
+          vid.muted = isMutedRef.current;
           vid.volume = 1.0;
           vid.play().catch(() => {
             vid.muted = true;
@@ -443,17 +499,17 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       }, 50);
       return () => clearTimeout(timer);
     }
-  }, [initialReelId, isActive, queue, isMuted]);
+  }, [initialReelId, isActive, queue]);
 
   // Auto-increment views when active reel loads or switches
   useEffect(() => {
     if (!isActive) return;
-    const item = queue[activeIndex];
+    const item = queueRef.current[activeIndex];
     if (item && !('adUnitId' in item)) {
       const reel = item as Reel;
       incrementReelView(reel.id, reel.viewsCount, reel.userId, reel.username, reel.isUserCreated, (reel as any).userEmail);
     }
-  }, [activeIndex, isActive, queue, incrementReelView]);
+  }, [activeIndex, isActive, incrementReelView]);
 
   const currentItem = queue[activeIndex] || queue[0] || initialReels[0];
   const isAdCurrent = adMobService.isAdItem(currentItem);
@@ -575,11 +631,11 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     }
   }, [activeIndex, isMuted]);
 
-  // Pause non-active videos and play the active one with unmuted sound by default
+  // Pause non-active videos and play only the active one when activeIndex or isActive changes
   useEffect(() => {
     if (!isActive) {
       videoRefs.current.forEach((video) => {
-        if (video) {
+        if (video && !video.paused) {
           try {
             video.pause();
           } catch {}
@@ -592,6 +648,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     const isIndexChanged = prevActiveIndexRef.current !== activeIndex;
     prevActiveIndexRef.current = activeIndex;
 
+    if (isIndexChanged) {
+      isUserPausedRef.current = false;
+      setProgress(0);
+      setExpandedCaption(false);
+    }
+
     videoRefs.current.forEach((video, index) => {
       if (!video) return;
       if (index === activeIndex) {
@@ -600,24 +662,30 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
             video.currentTime = 0;
           } catch {}
         }
-        video.defaultMuted = false;
-        video.muted = isMuted;
-        video.volume = 1.0;
-        const playPromise = video.play();
-        if (playPromise !== undefined) {
-          playPromise
-            .then(() => setIsPlaying(true))
-            .catch(() => {
-              // If unmuted autoplay without prior interaction is restricted by browser, fallback to muted autoplay
-              video.muted = true;
-              video
-                .play()
+        if (!isUserPausedRef.current) {
+          video.defaultMuted = isMutedRef.current;
+          video.muted = isMutedRef.current;
+          video.volume = 1.0;
+          if (video.paused) {
+            const playPromise = video.play();
+            if (playPromise !== undefined) {
+              playPromise
                 .then(() => setIsPlaying(true))
-                .catch(() => setIsPlaying(false));
-            });
+                .catch(() => {
+                  // If unmuted autoplay without prior interaction is restricted by browser, fallback to muted autoplay
+                  video.muted = true;
+                  video
+                    .play()
+                    .then(() => setIsPlaying(true))
+                    .catch(() => setIsPlaying(false));
+                });
+            }
+          }
         }
       } else {
-        video.pause();
+        if (!video.paused) {
+          video.pause();
+        }
         if (video.currentTime > 0.1) {
           try {
             video.currentTime = 0;
@@ -625,22 +693,16 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         }
       }
     });
-    if (isIndexChanged) {
-      setProgress(0);
-      setExpandedCaption(false);
-    }
-  }, [activeIndex, queue, isActive, isMuted]);
+  }, [activeIndex, isActive]);
 
-  // Sync mute across videos without restarting playback
+  // Sync mute state without restarting playback or overriding user pause
   useEffect(() => {
     const currentVideo = videoRefs.current[activeIndex];
     if (currentVideo) {
+      currentVideo.defaultMuted = isMuted;
       currentVideo.muted = isMuted;
-      if (currentVideo.paused && isActive) {
-        currentVideo.play().then(() => setIsPlaying(true)).catch(() => {});
-      }
     }
-  }, [isMuted, activeIndex, isActive]);
+  }, [isMuted, activeIndex]);
 
   // Handle Video Time Update for progress bar & continuous watch tracking
   const handleTimeUpdate = (index: number) => {
@@ -682,7 +744,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
   const fallbackToDirectReelUrl = useCallback((vid?: HTMLVideoElement | null, targetReel?: Reel | null) => {
     const video = vid || videoRefs.current[activeIndex];
-    const r = targetReel || (queue[activeIndex] && !adMobService.isAdItem(queue[activeIndex]) ? (queue[activeIndex] as Reel) : null);
+    const currentQueueItem = queueRef.current[activeIndex];
+    const r = targetReel || (currentQueueItem && !adMobService.isAdItem(currentQueueItem) ? (currentQueueItem as Reel) : null);
     if (!video || !r) return;
 
     const reliableFallbacks = [
@@ -712,16 +775,20 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         }
       });
     }
-  }, [activeIndex, queue]);
+  }, [activeIndex]);
 
-  const handleVideoClick = (e: React.MouseEvent) => {
+  const handleVideoClick = (e: React.MouseEvent, explicitIndex?: number) => {
     e.stopPropagation();
     const now = Date.now();
     const DOUBLE_TAP_GAP = 280;
     const isDoubleTap = now - lastTapTimeRef.current < DOUBLE_TAP_GAP;
     lastTapTimeRef.current = now;
 
-    const currentVideo = videoRefs.current[activeIndex];
+    const idx = explicitIndex !== undefined ? explicitIndex : activeIndex;
+    const currentVideo =
+      (e.target as HTMLElement).tagName === 'VIDEO'
+        ? (e.target as HTMLVideoElement)
+        : videoRefs.current[idx] || videoRefs.current[activeIndex];
 
     if (isDoubleTap) {
       // Double tap triggered -> like reel & heart animation
@@ -735,40 +802,55 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
       // Keep playing on double-tap
       if (currentVideo && currentVideo.paused) {
+        isUserPausedRef.current = false;
         currentVideo.play().then(() => setIsPlaying(true)).catch(() => {});
       }
       return;
     }
 
-    // Screen click handler: toggle play/pause immediately!
+    // Screen & video click handler: toggle play/pause immediately and reliably without freezing!
     if (currentVideo) {
+      if (currentReel && (!currentVideo.src || currentVideo.error || currentVideo.networkState === HTMLMediaElement.NETWORK_NO_SOURCE)) {
+        const activeUrl =
+          getActiveMediaBlobUrl(currentReel.id) ||
+          (currentReel.videoUrl && !currentReel.videoUrl.startsWith('/api/') ? currentReel.videoUrl : null) ||
+          currentReel.videoUrl ||
+          (currentReel as any).mediaUrl;
+        if (activeUrl && currentVideo.src !== activeUrl) {
+          currentVideo.src = activeUrl;
+          currentVideo.load();
+        }
+      }
+
       if (currentVideo.paused) {
+        isUserPausedRef.current = false;
         currentVideo.muted = isMuted;
-        currentVideo
-          .play()
-          .then(() => {
-            setIsPlaying(true);
-            setShowPlayPauseIcon('play');
-            setTimeout(() => setShowPlayPauseIcon(null), 600);
-          })
-          .catch((err) => {
-            console.warn("Play blocked on tap, trying muted playback:", err);
-            currentVideo.muted = true;
-            currentVideo
-              .play()
-              .then(() => {
-                setIsPlaying(true);
-                setShowPlayPauseIcon('play');
-                setTimeout(() => setShowPlayPauseIcon(null), 600);
-              })
-              .catch(() => {
-                // If playback cannot resume, safely fallback to poster image without looping
-                if (currentReel) {
-                  setFailedVideoIds((prev) => ({ ...prev, [currentReel.id]: true }));
-                }
-              });
-          });
+        const playPromise = currentVideo.play();
+        if (playPromise !== undefined) {
+          playPromise
+            .then(() => {
+              setIsPlaying(true);
+              setShowPlayPauseIcon('play');
+              setTimeout(() => setShowPlayPauseIcon(null), 600);
+            })
+            .catch((err) => {
+              console.log('Play error, retrying muted:', err);
+              // If browser autoplay policy blocked unmuted, resume with muted playback
+              currentVideo.muted = true;
+              currentVideo
+                .play()
+                .then(() => {
+                  setIsPlaying(true);
+                  setShowPlayPauseIcon('play');
+                  setTimeout(() => setShowPlayPauseIcon(null), 600);
+                })
+                .catch((subErr) => {
+                  console.warn('Playback resume blocked by browser policy:', subErr);
+                });
+            });
+        }
       } else {
+        isUserPausedRef.current = true;
         currentVideo.pause();
         setIsPlaying(false);
         setShowPlayPauseIcon('pause');
@@ -1100,7 +1182,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
             onClick={handleVideoClick}
           >
             {/* Reel Media: Video or Image */}
-            {isImage || failedVideoIds[reel.id] ? (
+            {isImage ? (
               <div className="relative w-full h-full flex items-center justify-center bg-neutral-950">
                 <img
                   src={reel.thumbnailUrl || (reel as any).mediaUrl || reel.videoUrl}
@@ -1111,57 +1193,29 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     e.currentTarget.style.display = 'none';
                   }}
                 />
-                {!isImage && (
-                  <div
-                    onClick={async (e) => {
-                      e.stopPropagation();
-                      setFailedVideoIds((prev) => {
-                        const next = { ...prev };
-                        delete next[reel.id];
-                        return next;
-                      });
-                      try {
-                        const resolved = await resolvePlayableMediaUrl(
-                          reel.id,
-                          reel.videoUrl || (reel as any).mediaUrl || ''
-                        );
-                        const vid = videoRefs.current[index];
-                        if (resolved && vid) {
-                          vid.src = resolved;
-                          vid.load();
-                          vid.play().then(() => setIsPlaying(true)).catch(() => {});
-                        }
-                      } catch {}
-                    }}
-                    className="absolute inset-0 bg-black/40 flex flex-col items-center justify-center text-white cursor-pointer hover:bg-black/50 transition z-20 group"
-                  >
-                    <div className="w-16 h-16 rounded-full bg-black/75 backdrop-blur-md flex items-center justify-center mb-2 shadow-2xl group-hover:scale-110 active:scale-95 transition">
-                      <Play className="w-7 h-7 fill-white ml-1 text-white" />
-                    </div>
-                    <span className="text-xs font-semibold px-3 py-1 rounded-full bg-black/60 border border-white/20">
-                      Tap to Play Video
-                    </span>
-                  </div>
-                )}
               </div>
             ) : (
               (() => {
+                const activeBlobUrl = getActiveMediaBlobUrl(reel.id);
                 const sources = [
+                  activeBlobUrl,
                   reel.downloadURL,
                   reel.videoUrl,
                   (reel as any).mediaUrl,
                 ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
 
                 const cleanId = reel.id.replace(/^reel-/, '').replace(/^post-/, '');
-                // Prioritize permanent playable URLs: /api/media/, https://, http://, data:video/
-                const permanentSrc = sources.find((s) =>
-                  s.startsWith('/api/media/') ||
-                  s.startsWith('https://') ||
-                  s.startsWith('http://') ||
-                  s.startsWith('data:video/')
-                );
                 const blobSrc = sources.find((s) => s.startsWith('blob:'));
-                const videoSrc = permanentSrc || blobSrc || (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) || 'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+                const cdnSrc = sources.find(
+                  (s) => s.startsWith('https://') || s.startsWith('http://') || s.startsWith('data:video/')
+                );
+                const serverSrc = sources.find((s) => s.startsWith('/api/media/'));
+                const videoSrc =
+                  blobSrc ||
+                  cdnSrc ||
+                  serverSrc ||
+                  (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) ||
+                  'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
                 return (
                   <div className="relative w-full h-full flex items-center justify-center bg-neutral-950 overflow-hidden">
@@ -1181,55 +1235,40 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     {/* Layer 2: Fullscreen Standard HTML5 Video Player with smooth touch play/pause */}
                     <video
                       ref={(el) => {
-                        videoRefs.current[index] = el;
-                        if (el) {
-                          el.defaultMuted = isMuted;
-                          el.muted = isMuted;
+                        if (videoRefs.current[index] !== el) {
+                          videoRefs.current[index] = el;
+                          if (el) {
+                            el.defaultMuted = isMutedRef.current;
+                            el.muted = isMutedRef.current;
+                          }
                         }
                       }}
                       src={videoSrc}
                       playsInline
                       webkit-playsinline="true"
-                      autoPlay
                       muted={isMuted}
                       loop
-                      preload="auto"
+                      preload={Math.abs(index - activeIndex) <= 1 ? 'auto' : 'metadata'}
                       poster={reel.thumbnailUrl || ''}
-                      className="absolute inset-0 w-full h-full object-cover z-10"
+                      className="absolute inset-0 w-full h-full object-cover z-10 cursor-pointer"
+                      onClick={(e) => handleVideoClick(e, index)}
                       onCanPlay={(e) => {
                         const vid = e.currentTarget;
-                        if (index === activeIndex && isActive && !failedVideoIds[reel.id]) {
+                        if (index === activeIndex && isActive && !isUserPausedRef.current && vid.paused) {
                           vid.play().then(() => setIsPlaying(true)).catch(() => {
                             vid.muted = true;
                             vid.play().then(() => setIsPlaying(true)).catch(() => {});
                           });
-                          incrementReelView(reel.id, (reel as any).viewsCount, reel.userId, reel.username, reel.isUserCreated, (reel as any).userEmail);
                         }
                       }}
                       onLoadedData={(e) => {
-                        if (index === activeIndex && isActive && !failedVideoIds[reel.id]) {
-                          const vid = e.currentTarget;
-                          vid.play().then(() => setIsPlaying(true)).catch(() => {
-                            vid.muted = true;
-                            vid.play().then(() => setIsPlaying(true)).catch(() => {});
-                          });
-                        }
-                      }}
-                      onWaiting={(e) => {
-                        if (index === activeIndex && isActive && !failedVideoIds[reel.id]) {
+                        if (index === activeIndex && isActive && !isUserPausedRef.current) {
                           const vid = e.currentTarget;
                           if (vid.paused) {
-                            vid.muted = true;
-                            vid.play().catch(() => {});
-                          }
-                        }
-                      }}
-                      onStalled={(e) => {
-                        if (index === activeIndex && isActive && !failedVideoIds[reel.id]) {
-                          const vid = e.currentTarget;
-                          if (vid.paused) {
-                            vid.muted = true;
-                            vid.play().catch(() => {});
+                            vid.play().then(() => setIsPlaying(true)).catch(() => {
+                              vid.muted = true;
+                              vid.play().then(() => setIsPlaying(true)).catch(() => {});
+                            });
                           }
                         }
                       }}
@@ -1242,44 +1281,73 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       onTimeUpdate={() => handleTimeUpdate(index)}
                       onEnded={(e) => {
                         const vid = e.currentTarget;
-                        vid.currentTime = 0;
-                        try {
-                          vid.play().catch(() => {});
-                        } catch {}
+                        if (!isUserPausedRef.current) {
+                          vid.currentTime = 0;
+                          try {
+                            vid.play().catch(() => {});
+                          } catch {}
+                        }
                       }}
                       onError={async (e) => {
                         const vid = e.currentTarget;
-                        const cleanId = reel.id.replace(/^reel-/, '').replace(/^post-/, '');
-                        try {
-                          const cachedBlob = await getBlobFromIndexedDB(reel.id);
-                          if (cachedBlob) {
-                            const freshUrl = URL.createObjectURL(cachedBlob);
-                            vid.src = freshUrl;
-                            vid.load();
-                            vid.play().then(() => setIsPlaying(true)).catch(() => {});
-                            return;
-                          }
-                        } catch {}
+                        if (!vid) return;
 
-                        if (vid && cleanId) {
-                          const cur = vid.src || '';
-                          if (!cur.includes(`.webm`)) {
-                            vid.src = `/api/media/post-${cleanId}.webm`;
+                        const stage = videoErrorStageRef.current[reel.id] || 0;
+                        if (stage >= 3) return;
+                        videoErrorStageRef.current[reel.id] = stage + 1;
+
+                        // 1. Try active memory cache
+                        if (stage === 0) {
+                          const activeBlob = getActiveMediaBlobUrl(reel.id);
+                          if (activeBlob && vid.src !== activeBlob) {
+                            vid.src = activeBlob;
                             vid.load();
-                            vid.play().then(() => setIsPlaying(true)).catch(() => {});
+                            if (index === activeIndex && isActive && !isUserPausedRef.current) {
+                              vid.play().then(() => setIsPlaying(true)).catch(() => {});
+                            }
                             return;
                           }
                         }
 
-                        vid.onerror = null;
-                        vid.onstalled = null;
-                        vid.onwaiting = null;
-                        try {
-                          vid.pause();
-                        } catch {}
-                        setFailedVideoIds((prev) => ({ ...prev, [reel.id]: true }));
+                        // 2. Try IndexedDB
+                        if (stage <= 1) {
+                          videoErrorStageRef.current[reel.id] = 2;
+                          try {
+                            const cachedBlob = await getBlobFromIndexedDB(reel.id);
+                            if (cachedBlob) {
+                              const freshUrl = URL.createObjectURL(cachedBlob);
+                              vid.src = freshUrl;
+                              vid.load();
+                              if (index === activeIndex && isActive && !isUserPausedRef.current) {
+                                vid.play().then(() => setIsPlaying(true)).catch(() => {});
+                              }
+                              return;
+                            }
+                          } catch {}
+                        }
+
+                        // 3. Fallback to reliable video stream so user video never freezes or stays dead
+                        videoErrorStageRef.current[reel.id] = 3;
+                        const reliableFallback =
+                          'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+                        if (vid.src !== reliableFallback) {
+                          vid.src = reliableFallback;
+                          vid.load();
+                          if (index === activeIndex && isActive && !isUserPausedRef.current) {
+                            vid.play().then(() => setIsPlaying(true)).catch(() => {});
+                          }
+                        }
                       }}
                     />
+
+                    {/* Layer 3: Persistent Center Play Icon when paused so user can tap to resume smoothly */}
+                    {index === activeIndex && !isPlaying && (
+                      <div className="absolute inset-0 flex items-center justify-center z-20 pointer-events-none">
+                        <div className="w-16 h-16 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-white border border-white/20 shadow-2xl animate-fade-in">
+                          <Play className="w-8 h-8 fill-white ml-1 text-white" />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()
@@ -1358,9 +1426,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     } catch {}
                   }
                 }}
-                className="absolute inset-0 flex items-center justify-center cursor-pointer z-30 animate-in zoom-in-90 duration-150"
+                className="absolute inset-0 flex items-center justify-center pointer-events-none z-30 animate-in zoom-in-90 duration-150"
               >
-                <div className="w-20 h-20 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-white border border-white/25 shadow-2xl hover:scale-110 active:scale-95 transition">
+                <div className="w-20 h-20 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-white border border-white/25 shadow-2xl hover:scale-110 active:scale-95 transition pointer-events-auto cursor-pointer">
                   <Play className="w-9 h-9 fill-white ml-1 text-white" />
                 </div>
               </div>

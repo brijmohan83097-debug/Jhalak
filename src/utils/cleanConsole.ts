@@ -53,7 +53,6 @@ if (typeof window !== 'undefined') {
     'audiolistener',
     'audiotrack',
     'getusermedia',
-    'permission denied',
     'abort',
   ];
 
@@ -61,7 +60,9 @@ if (typeof window !== 'undefined') {
     return args.some((arg) => {
       if (!arg) return false;
       const str = typeof arg === 'string' ? arg : arg?.message || String(arg);
+      if (str.includes('Firestore Error:')) return false;
       const lower = str.toLowerCase();
+      if (lower.includes('missing or insufficient permissions')) return false;
       return BENIGN_PATTERNS.some((pattern) => lower.includes(pattern));
     });
   };
@@ -77,12 +78,19 @@ if (typeof window !== 'undefined') {
   };
 
   window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason?.message || String(event.reason || '');
+    if (reason.includes('Firestore Error:')) {
+      return; // Do not suppress Firestore Error rejections
+    }
     event.preventDefault();
     event.stopImmediatePropagation();
   });
 
   window.addEventListener('error', (event) => {
     const msg = ((event.message || '') + ' ' + (event.error?.message || '') + ' ' + (event.error?.code || '')).toLowerCase();
+    if (msg.includes('firestore error:') || msg.includes('missing or insufficient permissions')) {
+      return; // Do not suppress Firestore Errors
+    }
     if (BENIGN_PATTERNS.some((p) => msg.includes(p))) {
       event.preventDefault();
       event.stopImmediatePropagation();

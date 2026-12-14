@@ -54,8 +54,9 @@ import {
 } from '../data/bhojpuriMusic';
 import { ReelsAudioSelector } from './ReelsAudioSelector';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
-import { saveBlobToIndexedDB } from '../utils/persistentMediaStore';
+import { saveBlobToIndexedDB, registerActiveMediaBlob } from '../utils/persistentMediaStore';
 import { createPhotoFallbackDataUrl } from '../utils/imageCompressor';
+import { uploadMediaToStorage, savePostToFirestore } from '../services/firebase';
 
 export type CameraMode = 'POST' | 'STORY' | 'REEL' | 'LIVE';
 
@@ -300,6 +301,84 @@ export interface CameraModalProps {
   onShowToast?: (msg: string) => void;
 }
 
+interface RecordingTimerAndRingProps {
+  isRecording: boolean;
+  maxRecordingSeconds: number;
+  onMaxDurationReached: () => void;
+}
+
+/**
+ * Isolated recording timer & progress ring so 1s ticks never re-render CameraModal
+ * or the live <video> / MediaRecorder pipeline during capture.
+ */
+const RecordingTimerAndRing: React.FC<RecordingTimerAndRingProps> = React.memo(
+  ({ isRecording, maxRecordingSeconds, onMaxDurationReached }) => {
+    const [seconds, setSeconds] = useState(0);
+    const onMaxRef = useRef(onMaxDurationReached);
+    onMaxRef.current = onMaxDurationReached;
+
+    useEffect(() => {
+      if (!isRecording) {
+        setSeconds(0);
+        return;
+      }
+
+      setSeconds(0);
+      const id = window.setInterval(() => {
+        setSeconds((prev) => (prev < maxRecordingSeconds ? prev + 1 : prev));
+      }, 1000);
+
+      return () => {
+        window.clearInterval(id);
+      };
+    }, [isRecording, maxRecordingSeconds]);
+
+    useEffect(() => {
+      if (isRecording && seconds >= maxRecordingSeconds) {
+        onMaxRef.current();
+      }
+    }, [isRecording, seconds, maxRecordingSeconds]);
+
+    if (!isRecording) return null;
+
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    const formatted = `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+    const dashOffset = 270 - (270 * seconds) / Math.max(1, maxRecordingSeconds);
+
+    return (
+      <>
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full bg-black/75 border border-red-500/40 text-white pointer-events-none">
+          <span className="w-2 h-2 rounded-full bg-red-500" />
+          <span className="font-mono text-xs font-bold tracking-wider">{formatted}</span>
+        </div>
+
+        <svg className="absolute w-[96px] h-[96px] -rotate-90 pointer-events-none">
+          <circle
+            cx="48"
+            cy="48"
+            r="43"
+            className="stroke-red-600/30"
+            strokeWidth="5"
+            fill="transparent"
+          />
+          <circle
+            cx="48"
+            cy="48"
+            r="43"
+            className="stroke-red-500"
+            strokeWidth="5"
+            strokeDasharray={270}
+            strokeDashoffset={dashOffset}
+            strokeLinecap="round"
+            fill="transparent"
+          />
+        </svg>
+      </>
+    );
+  }
+);
+
 export const CameraModal: React.FC<CameraModalProps> = ({
   initialMode = 'REEL',
   initialAudio,
@@ -355,7 +434,6 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
   // Recording state
   const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [maxRecordingSeconds, setMaxRecordingSeconds] = useState(30);
   const [isShutterPressed, setIsShutterPressed] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
@@ -441,6 +519,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const canvasRecordingAnimIdRef = useRef<number | null>(null);
   const canvasRecordingRvfcIdRef = useRef<number | null>(null);
   const isCanvasRecordingRef = useRef<boolean>(false);
+  const isRecordingRef = useRef<boolean>(false);
+  const justStoppedOnDownRef = useRef<boolean>(false);
+  const recordingStartTimeRef = useRef<number>(0);
+  const actualRecordedDurationRef = useRef<number>(15);
+  const cameraSizeRef = useRef<CameraSizeOption>(cameraSize);
+  cameraSizeRef.current = cameraSize;
+  const cameraInitSeqRef = useRef<number>(0);
+  const editorPlayingRef = useRef<boolean>(editorPlaying);
+  editorPlayingRef.current = editorPlaying;
+
+  // Pause any background feed/reels audio once when CameraModal mounts (never mid-recording)
+  useEffect(() => {
+    pauseAllMedia();
+  }, []);
 
   // Set default max recording length by mode
   useEffect(() => {
@@ -451,7 +543,18 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
   // Clean hardware resources
   const cleanupHardwareResources = useCallback(() => {
+    cameraInitSeqRef.current += 1;
+    isRecordingRef.current = false;
     isCanvasRecordingRef.current = false;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onerror = null;
+        mediaRecorderRef.current.stop();
+      } catch {}
+      mediaRecorderRef.current = null;
+    }
     if (canvasRecordingAnimIdRef.current !== null) {
       cancelAnimationFrame(canvasRecordingAnimIdRef.current);
       canvasRecordingAnimIdRef.current = null;
@@ -506,15 +609,16 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   }, []);
 
-  // Initialize Camera Stream adapted to current Camera Size (Free Size, 9:16, 1:1, etc.)
+  // Initialize Camera Stream (only re-initializes on front/back flip or mic toggle, not framing changes)
   const startCamera = useCallback(async (forcedSize?: CameraSizeOption) => {
-    const activeSize = forcedSize || cameraSize;
     if (isRetryingCameraRef.current) return;
     isRetryingCameraRef.current = true;
     setCameraLoading(true);
     setCameraError(null);
 
     cleanupHardwareResources();
+    const activeSize = forcedSize || cameraSizeRef.current;
+    const mySeq = ++cameraInitSeqRef.current;
 
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -523,29 +627,36 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
       let newStream: MediaStream | null = null;
 
-      // Tier 1: Optimized for activeSize (Free size uses unconstrained natural aspect ratio, steady 30 FPS)
+      // Tier 1: Safe 720p 30 FPS constraints with native audio clock (no forced sampleRate resampling)
       try {
+        const isPortraitViewport =
+          typeof window !== 'undefined' ? window.innerHeight >= window.innerWidth : true;
+
         const videoConstraints: MediaTrackConstraints = {
           facingMode: isFrontCamera ? 'user' : 'environment',
           frameRate: { ideal: 30, max: 30 },
         };
 
         if (activeSize === 'free') {
-          // Free size: unconstrained aspect ratio, highest natural sensor quality
-          videoConstraints.width = { ideal: 1920 };
-          videoConstraints.height = { ideal: 1080 };
+          if (isPortraitViewport) {
+            videoConstraints.width = { ideal: 720 };
+            videoConstraints.height = { ideal: 1280 };
+          } else {
+            videoConstraints.width = { ideal: 1280 };
+            videoConstraints.height = { ideal: 720 };
+          }
         } else if (activeSize === '9:16') {
           videoConstraints.width = { ideal: 720 };
           videoConstraints.height = { ideal: 1280 };
-          videoConstraints.aspectRatio = 9 / 16;
         } else if (activeSize === '1:1') {
-          videoConstraints.aspectRatio = 1;
+          videoConstraints.width = { ideal: 720 };
+          videoConstraints.height = { ideal: 720 };
         } else if (activeSize === '4:5') {
-          videoConstraints.aspectRatio = 4 / 5;
+          videoConstraints.width = { ideal: 720 };
+          videoConstraints.height = { ideal: 900 };
         } else if (activeSize === '16:9') {
           videoConstraints.width = { ideal: 1280 };
           videoConstraints.height = { ideal: 720 };
-          videoConstraints.aspectRatio = 16 / 9;
         }
 
         newStream = await navigator.mediaDevices.getUserMedia({
@@ -556,15 +667,18 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 echoCancellation: true,
                 noiseSuppression: true,
                 autoGainControl: true,
+                channelCount: { ideal: 1 },
               },
         });
       } catch (err1) {
         console.warn('Tier 1 constraint failed, trying flexible fallback...', err1);
         try {
-          // Tier 2: Flexible native camera with audio capped at 30 FPS
+          // Tier 2: Flexible native 720p camera with audio capped at 30 FPS
           newStream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: isFrontCamera ? 'user' : 'environment',
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
               frameRate: { ideal: 30, max: 30 },
             },
             audio: isMicMuted ? false : true,
@@ -591,6 +705,24 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       }
 
       if (newStream) {
+        // Discard stale stream if component unmounted, switched to editor, or newer camera init started
+        if (mySeq !== cameraInitSeqRef.current) {
+          newStream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {}
+          });
+          return;
+        }
+
+        // Hint video track for smooth motion encoding
+        const vTrack = newStream.getVideoTracks()[0];
+        if (vTrack && 'contentHint' in vTrack) {
+          try {
+            (vTrack as any).contentHint = 'motion';
+          } catch {}
+        }
+
         streamRef.current = newStream;
         setStream(newStream);
 
@@ -602,6 +734,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         }
       }
     } catch (err: any) {
+      if (mySeq !== cameraInitSeqRef.current) return;
       console.error('Camera Hardware Initialization Failed:', err);
       let errorMsg = 'Unable to access camera. Check device permissions or select a photo/video.';
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
@@ -618,7 +751,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       isRetryingCameraRef.current = false;
       setCameraLoading(false);
     }
-  }, [cameraSize, isFrontCamera, isMicMuted, cleanupHardwareResources]);
+  }, [isFrontCamera, isMicMuted, cleanupHardwareResources]);
 
   // Handle changing camera framing size
   const handleSelectCameraSize = (newSize: CameraSizeOption) => {
@@ -637,16 +770,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         };
         if (newSize === 'free') {
           constraints.aspectRatio = undefined;
-          constraints.width = { ideal: 1920 };
-          constraints.height = { ideal: 1080 };
+          constraints.width = { ideal: 720, max: 1280 };
+          constraints.height = { ideal: 1280, max: 1280 };
         } else if (newSize === '9:16') {
           constraints.aspectRatio = 9 / 16;
+          constraints.width = { ideal: 720 };
+          constraints.height = { ideal: 1280 };
         } else if (newSize === '1:1') {
           constraints.aspectRatio = 1;
         } else if (newSize === '4:5') {
           constraints.aspectRatio = 4 / 5;
         } else if (newSize === '16:9') {
           constraints.aspectRatio = 16 / 9;
+          constraints.width = { ideal: 1280 };
+          constraints.height = { ideal: 720 };
         }
         (track as any).applyConstraints(constraints).catch(() => {});
       }
@@ -909,12 +1046,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  // Select Cross-Browser Best Video MimeType (prioritize lightweight vp8,opus and mp4 over heavy vp9)
+  // Select Cross-Browser Best Video MimeType (prioritize hardware-friendly vp8/h264 over heavy vp9)
   const getSupportedMimeType = (): string => {
     const types = [
       'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=vp8',
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/webm;codecs=h264,opus',
+      'video/webm;codecs=vp8',
       'video/mp4;codecs=avc1,mp4a.40.2',
       'video/mp4',
       'video/webm',
@@ -928,24 +1066,68 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     return '';
   };
 
-  // Start Video Recording with MediaRecorder & Optimized 30 FPS Stream
+  // Stop Video Recording cleanly without blocking MediaRecorder flush
+  const stopRecording = useCallback(() => {
+    if (!isRecordingRef.current && (!mediaRecorderRef.current || mediaRecorderRef.current.state === 'inactive')) {
+      return;
+    }
+    isRecordingRef.current = false;
+    isCanvasRecordingRef.current = false;
+
+    if (canvasRecordingAnimIdRef.current !== null) {
+      cancelAnimationFrame(canvasRecordingAnimIdRef.current);
+      canvasRecordingAnimIdRef.current = null;
+    }
+    if (
+      canvasRecordingRvfcIdRef.current !== null &&
+      videoLiveRef.current &&
+      typeof (videoLiveRef.current as any).cancelVideoFrameCallback === 'function'
+    ) {
+      try {
+        (videoLiveRef.current as any).cancelVideoFrameCallback(canvasRecordingRvfcIdRef.current);
+      } catch {}
+      canvasRecordingRvfcIdRef.current = null;
+    }
+
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    setIsRecording(false);
+  }, []);
+
+  // Start Video Recording with safe 720p resolution, balanced bitrate, and smooth chunk handling
   const startRecording = () => {
-    if (isRecording || !stream) return;
-    pauseAllMedia(videoLiveRef.current);
+    if (isRecordingRef.current || isRecording || !stream) return;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') return;
 
     recordedChunksRef.current = [];
+    setIsEffectsDrawerOpen(false);
+    setShowSizeMenu(false);
+    setShowSpeedMenu(false);
 
     const mimeType = getSupportedMimeType();
     const vid = videoLiveRef.current;
     const hasFilter = Boolean(activeFilterPreset && activeFilterPreset.id !== 'normal');
-    const isFramedOrMirrored = isFrontCamera || cameraSize !== 'free';
+    const needsCustomAspectCrop =
+      cameraSize === '1:1' || cameraSize === '4:5' || cameraSize === '16:9';
 
     let recordingStream = stream;
+    let usingCanvasPipeline = false;
 
-    // Optimize canvas stream capture during recording to eliminate choppy/jumping frames and stutter
+    // Bypass 2D canvas re-encoding unless an active visual filter or custom crop (1:1, 4:5, 16:9) is needed.
+    // Recording directly from the camera MediaStream uses native hardware encoding at steady 30 FPS.
     if (
       vid &&
-      (hasFilter || isFramedOrMirrored) &&
+      (hasFilter || needsCustomAspectCrop) &&
       typeof HTMLCanvasElement !== 'undefined' &&
       'captureStream' in HTMLCanvasElement.prototype
     ) {
@@ -954,106 +1136,123 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         const vWidth = vid.videoWidth || 720;
         const vHeight = vid.videoHeight || 1280;
 
-        let targetWidth = 720;
-        let targetHeight = 1280;
+        // Lightweight 540p canvas resolution keeps per-frame draw under 3ms on mobile GPUs
+        let targetWidth = 540;
+        let targetHeight = 960;
 
         if (cameraSize === '1:1') {
-          targetWidth = 720;
-          targetHeight = 720;
+          targetWidth = 540;
+          targetHeight = 540;
         } else if (cameraSize === '4:5') {
-          targetWidth = 720;
-          targetHeight = 900;
+          targetWidth = 540;
+          targetHeight = 675;
         } else if (cameraSize === '16:9') {
-          targetWidth = 1280;
-          targetHeight = 720;
+          targetWidth = 960;
+          targetHeight = 540;
         } else if (cameraSize === 'free' && vWidth && vHeight) {
-          targetWidth = Math.min(vWidth, 1280);
-          targetHeight = Math.min(vHeight, 1280);
+          const maxEdge = 720;
+          const scale = Math.min(1, maxEdge / Math.max(vWidth, vHeight));
+          targetWidth = Math.max(2, Math.round((vWidth * scale) / 2) * 2);
+          targetHeight = Math.max(2, Math.round((vHeight * scale) / 2) * 2);
         }
 
         offCanvas.width = targetWidth;
         offCanvas.height = targetHeight;
 
-        // Context with alpha: false and desynchronized: true for GPU hardware acceleration without stutter
-        const ctx = offCanvas.getContext('2d', { alpha: false, desynchronized: true });
+        const ctx = offCanvas.getContext('2d', {
+          alpha: false,
+          desynchronized: true,
+          willReadFrequently: false,
+        });
+
         if (ctx) {
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'medium';
+          ctx.imageSmoothingQuality = 'low';
 
-          // Explicitly cap stream capture to stable 30 FPS
-          const canvasStream = (offCanvas as any).captureStream(30);
-          if (canvasStream && canvasStream.getVideoTracks().length > 0) {
-            const vTrack = canvasStream.getVideoTracks()[0];
-            if (vTrack && vTrack.applyConstraints) {
-              vTrack.applyConstraints({ frameRate: { ideal: 30, max: 30 } }).catch(() => {});
+          // Use manual captureStream(0) + requestFrame() when supported for 1:1 lockstep frame timing
+          let canvasStream: MediaStream = (offCanvas as any).captureStream(0);
+          let vTrack = canvasStream?.getVideoTracks()?.[0] as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+          const useManualRequestFrame = Boolean(vTrack && typeof vTrack.requestFrame === 'function');
+          if (!useManualRequestFrame) {
+            if (canvasStream) {
+              canvasStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+            }
+            canvasStream = (offCanvas as any).captureStream(30);
+            vTrack = canvasStream?.getVideoTracks()?.[0];
+          }
+
+          if (canvasStream && vTrack) {
+            if ('contentHint' in vTrack) {
+              try {
+                (vTrack as any).contentHint = 'motion';
+              } catch {}
             }
 
             const combinedTracks: MediaStreamTrack[] = [vTrack];
-            // Forward live microphone audio tracks
             if (stream.getAudioTracks().length > 0) {
               stream.getAudioTracks().forEach((at) => combinedTracks.push(at));
             }
             canvasRecordingStreamRef.current = canvasStream;
             recordingStream = new MediaStream(combinedTracks);
+            usingCanvasPipeline = true;
+
+            if (isFrontCamera) {
+              ctx.setTransform(-1, 0, 0, 1, targetWidth, 0);
+            } else {
+              ctx.setTransform(1, 0, 0, 1, 0, 0);
+            }
+            ctx.filter = activeFilterPreset?.canvasFilter || 'none';
+
+            let cachedW = 0;
+            let cachedH = 0;
+            let sx = 0;
+            let sy = 0;
+            let sWidth = targetWidth;
+            let sHeight = targetHeight;
+            const targetRatio = targetWidth / targetHeight;
 
             isCanvasRecordingRef.current = true;
             let lastDrawTime = 0;
-            const FRAME_INTERVAL = 1000 / 30; // 33.33ms = stable 30 FPS
+            const MIN_FRAME_INTERVAL_MS = 22;
 
             const drawCanvasFrame = () => {
               if (!isCanvasRecordingRef.current || !vid) return;
-
               try {
-                const curW = vid.videoWidth || targetWidth;
-                const curH = vid.videoHeight || targetHeight;
+                const curW = vid.videoWidth;
+                const curH = vid.videoHeight;
+                if (!curW || !curH) return;
 
-                // Reset transform
-                ctx.setTransform(1, 0, 0, 1, 0, 0);
-
-                // Background
-                ctx.fillStyle = '#000000';
-                ctx.fillRect(0, 0, targetWidth, targetHeight);
-
-                // Mirror front camera
-                if (isFrontCamera) {
-                  ctx.translate(targetWidth, 0);
-                  ctx.scale(-1, 1);
-                }
-
-                // Filter
-                if (activeFilterPreset && activeFilterPreset.canvasFilter) {
-                  ctx.filter = activeFilterPreset.canvasFilter;
-                } else {
-                  ctx.filter = 'none';
-                }
-
-                // Aspect crop
-                const targetRatio = targetWidth / targetHeight;
-                const videoRatio = curW / curH;
-
-                let sWidth = curW;
-                let sHeight = curH;
-                let sx = 0;
-                let sy = 0;
-
-                if (videoRatio > targetRatio) {
-                  sWidth = curH * targetRatio;
-                  sx = (curW - sWidth) / 2;
-                } else {
-                  sHeight = curW / targetRatio;
-                  sy = (curH - sHeight) / 2;
+                if (curW !== cachedW || curH !== cachedH) {
+                  cachedW = curW;
+                  cachedH = curH;
+                  const videoRatio = curW / curH;
+                  if (videoRatio > targetRatio) {
+                    sHeight = curH;
+                    sWidth = curH * targetRatio;
+                    sx = (curW - sWidth) / 2;
+                    sy = 0;
+                  } else {
+                    sWidth = curW;
+                    sHeight = curW / targetRatio;
+                    sx = 0;
+                    sy = (curH - sHeight) / 2;
+                  }
                 }
 
                 ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, targetWidth, targetHeight);
+                if (useManualRequestFrame && vTrack?.requestFrame) {
+                  vTrack.requestFrame();
+                }
               } catch {}
             };
 
-            // Use requestVideoFrameCallback throttled at 30 FPS to eliminate stutter, lag, and frame jumping
+            // Draw initial frame immediately so first frame is never blank
+            drawCanvasFrame();
+
             if (typeof (vid as any).requestVideoFrameCallback === 'function') {
               const onVideoFrame = (nowTime: DOMHighResTimeStamp) => {
                 if (!isCanvasRecordingRef.current) return;
-                // Throttled strictly to 30 FPS so 60 FPS hardware sensors don't cause frame tearing or dropped frames
-                if (nowTime - lastDrawTime >= FRAME_INTERVAL - 4) {
+                if (nowTime - lastDrawTime >= MIN_FRAME_INTERVAL_MS) {
                   drawCanvasFrame();
                   lastDrawTime = nowTime;
                 }
@@ -1061,10 +1260,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               };
               canvasRecordingRvfcIdRef.current = (vid as any).requestVideoFrameCallback(onVideoFrame);
             } else {
-              // High performance throttled RAF loop locked at steady 30 FPS
               const onRaf = (nowTime: number) => {
                 if (!isCanvasRecordingRef.current) return;
-                if (nowTime - lastDrawTime >= FRAME_INTERVAL - 4) {
+                if (nowTime - lastDrawTime >= MIN_FRAME_INTERVAL_MS) {
                   drawCanvasFrame();
                   lastDrawTime = nowTime;
                 }
@@ -1077,20 +1275,24 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       } catch (err) {
         console.warn('Canvas stream setup fallback to direct camera stream:', err);
         recordingStream = stream;
+        usingCanvasPipeline = false;
       }
     }
 
     try {
-      // Ensure video track is capped to 30 FPS
       const vTrack = recordingStream.getVideoTracks()[0];
-      if (vTrack && vTrack.applyConstraints) {
-        vTrack.applyConstraints({ frameRate: { ideal: 30, max: 30 } }).catch(() => {});
+      if (vTrack && 'contentHint' in vTrack) {
+        try {
+          (vTrack as any).contentHint = 'motion';
+        } catch {}
       }
 
+      // Balanced bitrate: 1.5 Mbps for 720p native stream, 1.2 Mbps for 540p canvas stream
+      const targetVideoBps = usingCanvasPipeline ? 1200000 : 1500000;
       const options: MediaRecorderOptions = {
         ...(mimeType ? { mimeType } : {}),
-        videoBitsPerSecond: 2500000,
-        audioBitsPerSecond: 128000,
+        videoBitsPerSecond: targetVideoBps,
+        audioBitsPerSecond: 96000,
       };
 
       let recorder: MediaRecorder;
@@ -1107,8 +1309,23 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         }
       };
 
+      recorder.onerror = (ev) => {
+        console.error('MediaRecorder runtime error:', ev);
+        isRecordingRef.current = false;
+        isCanvasRecordingRef.current = false;
+        setIsRecording(false);
+        if (onShowToast) {
+          onShowToast('Recording interrupted. Please try again.');
+        }
+      };
+
       recorder.onstop = () => {
-        // Stop canvas recording tracks if any
+        isRecordingRef.current = false;
+        isCanvasRecordingRef.current = false;
+
+        // Capture thumbnail after MediaRecorder has stopped flushing so stop isn't delayed
+        captureThumbnailRef.current();
+
         if (canvasRecordingStreamRef.current) {
           canvasRecordingStreamRef.current.getTracks().forEach((t) => {
             try {
@@ -1118,8 +1335,26 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           canvasRecordingStreamRef.current = null;
         }
 
+        const chunks = recordedChunksRef.current;
+        recordedChunksRef.current = [];
+        mediaRecorderRef.current = null;
+
         const finalType = mimeType || recorder.mimeType || 'video/webm';
-        const blob = new Blob(recordedChunksRef.current, { type: finalType });
+        const blob = new Blob(chunks, { type: finalType });
+
+        if (blob.size === 0) {
+          setIsRecording(false);
+          if (onShowToast) {
+            onShowToast('Recording was too short. Hold or record a moment longer.');
+          }
+          return;
+        }
+
+        const elapsedSec = recordingStartTimeRef.current
+          ? Math.max(1, (Date.now() - recordingStartTimeRef.current) / 1000)
+          : 15;
+        actualRecordedDurationRef.current = elapsedSec;
+
         const videoUrl = URL.createObjectURL(blob);
         setRecordedVideoBlob(blob);
         setRecordedVideoUrl(videoUrl);
@@ -1127,60 +1362,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         setEditorPlaying(true);
       };
 
-      // 1000ms timeslice generates clean GOP keyframes at 30 FPS without stutter or frame jumping
-      recorder.start(1000);
-      mediaRecorderRef.current = recorder;
-      setIsRecording(true);
-      setRecordingSeconds(0);
+      // Start without small timeslice so MediaRecorder muxes continuously in its native background thread
+      // without periodic cluster-cut / JS IPC stutters, then flushes cleanly on stop().
+      recorder.start();
 
-      if (timerRef.current) clearInterval(timerRef.current);
-      timerRef.current = window.setInterval(() => {
-        setRecordingSeconds((prev) => {
-          if (prev >= maxRecordingSeconds - 1) {
-            stopRecording();
-            return maxRecordingSeconds;
-          }
-          return prev + 1;
-        });
-      }, 1000);
+      mediaRecorderRef.current = recorder;
+      recordingStartTimeRef.current = Date.now();
+      isRecordingRef.current = true;
+      setIsRecording(true);
     } catch (err) {
       console.error('Failed to start MediaRecorder:', err);
+      isRecordingRef.current = false;
+      setIsRecording(false);
     }
-  };
-
-  // Stop Video Recording
-  const stopRecording = () => {
-    // Stop canvas recording loop and clean up stream
-    isCanvasRecordingRef.current = false;
-    if (canvasRecordingAnimIdRef.current !== null) {
-      cancelAnimationFrame(canvasRecordingAnimIdRef.current);
-      canvasRecordingAnimIdRef.current = null;
-    }
-    if (
-      canvasRecordingRvfcIdRef.current !== null &&
-      videoLiveRef.current &&
-      typeof (videoLiveRef.current as any).cancelVideoFrameCallback === 'function'
-    ) {
-      try {
-        (videoLiveRef.current as any).cancelVideoFrameCallback(canvasRecordingRvfcIdRef.current);
-      } catch {}
-      canvasRecordingRvfcIdRef.current = null;
-    }
-
-    // Capture crisp thumbnail from live video feed before stopping stream
-    captureThumbnail();
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {
-        // ignore
-      }
-    }
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    setIsRecording(false);
   };
 
   // Capture canvas thumbnail from video stream
@@ -1227,6 +1421,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
+  const captureThumbnailRef = useRef(captureThumbnail);
+  captureThumbnailRef.current = captureThumbnail;
+
   // Shutter pointer handlers
   const handleShutterPointerDown = () => {
     setIsShutterPressed(true);
@@ -1249,9 +1446,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         captureHighResPhoto();
       }
     } else if (mode === 'REEL') {
-      if (isRecording) {
+      if (isRecordingRef.current || isRecording) {
+        justStoppedOnDownRef.current = true;
         stopRecording();
       } else {
+        justStoppedOnDownRef.current = false;
         pressHoldTimerRef.current = window.setTimeout(() => {
           startRecording();
         }, 220);
@@ -1266,7 +1465,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         clearTimeout(pressHoldTimerRef.current);
         pressHoldTimerRef.current = null;
       }
-      if (!isRecording && recordingSeconds === 0) {
+      if (justStoppedOnDownRef.current) {
+        justStoppedOnDownRef.current = false;
+        return;
+      }
+      if (!isRecordingRef.current) {
         startRecording();
       }
     }
@@ -1293,24 +1496,24 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setTrimStart(0);
     setTrimEnd(15);
     setEditorSpeed(1.0);
-    startCamera();
   };
 
   // Editor Video Loaded Metadata - Ensure instant playback without black frame
   const handleEditorVideoLoadedMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const vid = e.currentTarget;
     if (vid) {
-      const dur = vid.duration && isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 15;
+      const dur =
+        vid.duration && isFinite(vid.duration) && vid.duration > 0
+          ? vid.duration
+          : actualRecordedDurationRef.current || 15;
       setVideoDuration(dur);
       setTrimEnd(dur);
-      vid.currentTime = 0.001;
       vid.playbackRate = editorSpeed;
       const playPromise = vid.play();
       if (playPromise !== undefined) {
         playPromise
           .then(() => setEditorPlaying(true))
           .catch(() => {
-            // If browser blocks unmuted playback, mute and immediately play
             vid.muted = true;
             setEditorMuted(true);
             vid.play().then(() => setEditorPlaying(true)).catch(() => {});
@@ -1319,11 +1522,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  // Video Time Update (Enforce seamless Trim looping)
+  // Video Time Update (Enforce Trim looping only when trimmed; otherwise let native <video loop> run smoothly)
   const handleEditorVideoTimeUpdate = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const vid = e.currentTarget;
-    if (vid) {
-      setVideoCurrentTime(vid.currentTime);
+    if (!vid) return;
+    setVideoCurrentTime(vid.currentTime);
+    const isTrimmed = trimStart > 0.05 || trimEnd < videoDuration - 0.15;
+    if (isTrimmed) {
       if (vid.currentTime >= trimEnd || vid.ended) {
         vid.currentTime = trimStart;
         const playPromise = vid.play();
@@ -1438,12 +1643,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     const STANDARD_REEL_VIDEO_URL =
       'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
-    const permanentVideoUrl =
-      serverStreamUrl || recordedVideoUrl || STANDARD_REEL_VIDEO_URL;
+    const initialPlayableUrl = isVideo
+      ? recordedVideoUrl || serverStreamUrl || STANDARD_REEL_VIDEO_URL
+      : capturedPhotoUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800';
 
-    // Use persistent Base64 Data URL for captured photos so previews stay visible permanently on reload
-    const fallbackPhotoUrl = createPhotoFallbackDataUrl(postCaption || 'Jhalak Photo 📸');
-    const mediaUrl = isVideo ? permanentVideoUrl : (capturedPhotoUrl || fallbackPhotoUrl);
+    const mediaUrl = initialPlayableUrl;
     const author = currentUser || {
       id: 'current_user',
       username: 'bhojpuri_creator',
@@ -1455,48 +1659,63 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       followingCount: 0,
     };
 
-    // Save to local IndexedDB for immediate offline/reload playback
+    // Save to in-memory active cache & local IndexedDB for immediate offline/reload playback
     if (isVideo && recordedVideoBlob) {
+      registerActiveMediaBlob(newPostId, recordedVideoBlob);
+      registerActiveMediaBlob(`reel-${newPostId}`, recordedVideoBlob);
       saveBlobToIndexedDB(newPostId, recordedVideoBlob).catch(() => {});
+      saveBlobToIndexedDB(`reel-${newPostId}`, recordedVideoBlob).catch(() => {});
     } else if (!isVideo && capturedPhotoBlob) {
+      registerActiveMediaBlob(newPostId, capturedPhotoBlob);
       saveBlobToIndexedDB(newPostId, capturedPhotoBlob).catch(() => {});
     }
 
-    // Upload media to server for permanent disk hosting
+    // Detached background worker: upload to server disk and Firebase Cloud Storage
     if (isVideo && recordedVideoBlob) {
-      try {
-        const formData = new FormData();
-        formData.append('media', recordedVideoBlob, finalFilename);
-        formData.append('filename', finalFilename);
-        formData.append('postId', newPostId);
-        fetch(`/api/media/upload?postId=${newPostId}&filename=${finalFilename}`, {
-          method: 'POST',
-          headers: {
-            'X-Post-Id': newPostId,
-            'X-Filename': finalFilename,
-          },
-          body: formData,
-        })
-          .then((res) => res.json())
-          .then((data) => {
-            if (data?.url || data?.relativeUrl) {
-              const serverMediaUrl = data.relativeUrl || `/api/media/${finalFilename}`;
-              try {
-                const existingStr = localStorage.getItem('jhalak_uploaded_posts_v1');
-                if (existingStr) {
-                  const list: Post[] = JSON.parse(existingStr);
-                  const idx = list.findIndex((p) => p.id === newPostId);
-                  if (idx !== -1) {
-                    list[idx].mediaUrl = serverMediaUrl;
-                    list[idx].downloadURL = serverMediaUrl;
-                    localStorage.setItem('jhalak_uploaded_posts_v1', JSON.stringify(list));
-                  }
-                }
-              } catch {}
+      (async () => {
+        try {
+          const formData = new FormData();
+          formData.append('media', recordedVideoBlob, finalFilename);
+          formData.append('filename', finalFilename);
+          formData.append('postId', newPostId);
+          fetch(`/api/media/upload?postId=${newPostId}&filename=${finalFilename}`, {
+            method: 'POST',
+            headers: {
+              'X-Post-Id': newPostId,
+              'X-Filename': finalFilename,
+            },
+            body: formData,
+          }).catch(() => {});
+
+          // Upload to Firebase Cloud Storage for permanent CDN hosting
+          const cloudUrl = await uploadMediaToStorage(
+            recordedVideoBlob,
+            'reels',
+            undefined,
+            newPostId
+          );
+
+          if (cloudUrl && !cloudUrl.startsWith('blob:') && (cloudUrl.startsWith('http://') || cloudUrl.startsWith('https://'))) {
+            // Update Firestore post
+            savePostToFirestore({
+              ...newPost,
+              mediaUrl: cloudUrl,
+              downloadURL: cloudUrl,
+            }).catch(() => {});
+
+            // Update live state across Feed, Reels, Profile views
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('jhalak:media_url_updated', {
+                  detail: { postId: newPostId, mediaUrl: cloudUrl, downloadURL: cloudUrl },
+                })
+              );
             }
-          })
-          .catch(() => {});
-      } catch {}
+          }
+        } catch (err) {
+          console.warn('[CameraModal] Cloud storage background upload notice:', err);
+        }
+      })();
     } else if (!isVideo && capturedPhotoBlob) {
       try {
         const photoFilename = `${newPostId}.jpg`;
@@ -1556,6 +1775,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       audioArtist: isVideo ? selectedAudio?.artist || author.username : undefined,
       audioUrl: selectedAudio?.audioUrl,
       createdAt: now,
+      createdAtIso: new Date(now).toISOString(),
       isUserCreated: true,
     };
 
@@ -1567,8 +1787,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         username: author.username,
         userAvatar: author.avatar,
         isVerified: author.isVerified || false,
-        videoUrl: permanentVideoUrl,
-        downloadURL: permanentVideoUrl,
+        videoUrl: initialPlayableUrl,
+        downloadURL: serverStreamUrl,
         thumbnailUrl: effectiveThumbnail,
         caption: newPost.caption,
         category: selectedCategory,
@@ -1584,6 +1804,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         tags: newPost.tags,
         timestamp: 'Just now',
         createdAt: now,
+        createdAtIso: new Date(now).toISOString(),
         isUserCreated: true,
       };
     }
@@ -1771,28 +1992,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       {/* ======================================================== */}
       {!isEditing && (
         <>
-          {/* Live Camera Video Viewport (Supporting Free Size Full Sensor & Custom Aspect Ratios) */}
-          <div className="fixed inset-0 w-full h-full overflow-hidden bg-black z-0 pointer-events-none flex items-center justify-center">
-            {/* Ambient subtle backdrop for Free Size or non-cover modes so no raw black gaps */}
-            {cameraSize !== '9:16' && (
-              <div className="absolute inset-0 overflow-hidden pointer-events-none opacity-25 blur-3xl scale-110">
-                <video
-                  ref={(el) => {
-                    if (el && videoLiveRef.current && el.srcObject !== videoLiveRef.current.srcObject) {
-                      el.srcObject = videoLiveRef.current.srcObject;
-                    }
-                  }}
-                  playsInline
-                  autoPlay
-                  muted
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            )}
-
+          {/* Live Camera Video Viewport (Single hardware video element - zero duplicate blurred video decoder) */}
+          <div className="fixed inset-0 w-full h-full overflow-hidden bg-neutral-950 z-0 pointer-events-none flex items-center justify-center">
             {/* Video Viewport Frame */}
             <div
-              className={`relative flex items-center justify-center transition-all duration-300 ${
+              className={`relative flex items-center justify-center ${
                 cameraSize === 'free'
                   ? 'w-full h-full max-w-full max-h-full'
                   : cameraSize === '9:16'
@@ -1815,9 +2019,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   width: '100%',
                   height: '100%',
                   objectFit: cameraSize === 'free' ? 'contain' : 'cover',
-                  transform: isFrontCamera ? 'scaleX(-1)' : 'none',
+                  transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
+                  willChange: isRecording ? 'transform' : 'auto',
                 }}
-                className={`w-full h-full transition-opacity duration-200 ${
+                className={`w-full h-full ${
                   isFlipping ? 'opacity-50' : 'opacity-100'
                 } ${activeFilterPreset.cssClass}`}
               />
@@ -1905,54 +2110,58 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             </div>
           )}
 
-          {/* OVERLAY 1: Clean Top Bar (Keep ONLY 'X' and Flashlight - All badges removed) */}
-          <div className="fixed top-0 inset-x-0 z-30 flex items-center justify-between p-4 pt-safe pointer-events-auto">
-            {/* Close camera button ('X') */}
-            <button
-              type="button"
-              id="close-camera-modal-btn"
-              onClick={onClose}
-              aria-label="Close camera"
-              className="p-2.5 rounded-full bg-black/40 hover:bg-black/70 backdrop-blur-md text-white transition active:scale-95 border border-white/10 cursor-pointer shadow-lg"
-              title="Close Camera"
-            >
-              <X className="w-6 h-6" />
-            </button>
+          {/* OVERLAY 1: Clean Top Bar (Hidden during recording to minimize UI/GPU overhead) */}
+          {!isRecording && (
+            <div className="fixed top-0 inset-x-0 z-30 flex items-center justify-between p-4 pt-safe pointer-events-auto">
+              {/* Close camera button ('X') */}
+              <button
+                type="button"
+                id="close-camera-modal-btn"
+                onClick={onClose}
+                aria-label="Close camera"
+                className="p-2.5 rounded-full bg-black/50 hover:bg-black/75 text-white transition active:scale-95 border border-white/10 cursor-pointer shadow-lg"
+                title="Close Camera"
+              >
+                <X className="w-6 h-6" />
+              </button>
 
-            {/* Flashlight button */}
-            <button
-              type="button"
-              id="camera-flash-toggle-btn"
-              onClick={toggleFlash}
-              aria-label={isFlashOn ? 'Turn off flash' : 'Turn on flash'}
-              className={`p-2.5 rounded-full backdrop-blur-md border transition active:scale-95 cursor-pointer shadow-lg ${
-                isFlashOn
-                  ? 'bg-amber-400 text-black border-amber-300'
-                  : 'bg-black/40 text-white border-white/10 hover:bg-black/70'
-              }`}
-              title={isFlashOn ? 'Turn off flash' : 'Turn on flash'}
-            >
-              {isFlashOn ? <Zap className="w-6 h-6 fill-black" /> : <ZapOff className="w-6 h-6" />}
-            </button>
-          </div>
+              {/* Flashlight button */}
+              <button
+                type="button"
+                id="camera-flash-toggle-btn"
+                onClick={toggleFlash}
+                aria-label={isFlashOn ? 'Turn off flash' : 'Turn on flash'}
+                className={`p-2.5 rounded-full border transition active:scale-95 cursor-pointer shadow-lg ${
+                  isFlashOn
+                    ? 'bg-amber-400 text-black border-amber-300'
+                    : 'bg-black/50 text-white border-white/10 hover:bg-black/75'
+                }`}
+                title={isFlashOn ? 'Turn off flash' : 'Turn on flash'}
+              >
+                {isFlashOn ? <Zap className="w-6 h-6 fill-black" /> : <ZapOff className="w-6 h-6" />}
+              </button>
+            </div>
+          )}
 
-          {/* OVERLAY 2: Left Side Clean Toolbar (Keep only Effects button) */}
-          <div className="fixed left-3 sm:left-5 top-20 z-30 flex flex-col items-center gap-3 pointer-events-auto">
-            {/* Effects Drawer Button (Live Filters: Trending & Appearance) */}
-            <button
-              type="button"
-              id="camera-effects-drawer-btn"
-              onClick={() => setIsEffectsDrawerOpen((prev) => !prev)}
-              className={`w-10 h-10 rounded-full backdrop-blur-md border flex items-center justify-center transition active:scale-90 shadow-xl cursor-pointer ${
-                isEffectsDrawerOpen || selectedFilter !== 'normal'
-                  ? 'bg-gradient-to-tr from-amber-400 via-rose-500 to-purple-600 border-rose-300 text-white ring-2 ring-rose-400/50 shadow-rose-500/30'
-                  : 'bg-black/45 hover:bg-black/75 border-white/20 text-white'
-              }`}
-              title="Effects (Trending & Appearance Filters)"
-            >
-              <Sparkles className="w-5 h-5 text-amber-300 animate-pulse" />
-            </button>
-          </div>
+          {/* OVERLAY 2: Left Side Clean Toolbar (Hidden during recording) */}
+          {!isRecording && (
+            <div className="fixed left-3 sm:left-5 top-20 z-30 flex flex-col items-center gap-3 pointer-events-auto">
+              {/* Effects Drawer Button (Live Filters: Trending & Appearance) */}
+              <button
+                type="button"
+                id="camera-effects-drawer-btn"
+                onClick={() => setIsEffectsDrawerOpen((prev) => !prev)}
+                className={`w-10 h-10 rounded-full border flex items-center justify-center transition active:scale-90 shadow-xl cursor-pointer ${
+                  isEffectsDrawerOpen || selectedFilter !== 'normal'
+                    ? 'bg-gradient-to-tr from-amber-400 via-rose-500 to-purple-600 border-rose-300 text-white ring-2 ring-rose-400/50 shadow-rose-500/30'
+                    : 'bg-black/55 hover:bg-black/80 border-white/20 text-white'
+                }`}
+                title="Effects (Trending & Appearance Filters)"
+              >
+                <Sparkles className="w-5 h-5 text-amber-300" />
+              </button>
+            </div>
+          )}
 
           {/* EFFECTS DRAWER (Live Filters: Trending & Appearance) */}
           {isEffectsDrawerOpen && (
@@ -2093,7 +2302,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           )}
 
           {/* OVERLAY 3: Transparent Bottom Controls (Shutter, Gallery, Flip & Tabs) */}
-          <div className="fixed bottom-0 inset-x-0 z-30 flex flex-col items-center pb-safe pb-6 pt-12 px-4 bg-gradient-to-t from-black/85 via-black/35 to-transparent pointer-events-auto">
+          <div className={`fixed bottom-0 inset-x-0 z-30 flex flex-col items-center pb-safe pb-6 pt-12 px-4 pointer-events-auto ${isRecording ? '' : 'bg-gradient-to-t from-black/85 via-black/35 to-transparent'}`}>
             {/* Shutter Dock Row: [Gallery (Bottom-Left) | Big White Round Record Button (Center) | Camera Flip (Bottom-Right)] */}
             <div className="w-full max-w-sm flex items-center justify-between px-6 mb-3">
               {/* Bottom-Left: Gallery Thumbnail Picker */}
@@ -2102,7 +2311,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 id="camera-gallery-picker-btn"
                 onClick={() => fileFallbackInputRef.current?.click()}
                 disabled={isRecording}
-                className="w-12 h-12 rounded-xl bg-neutral-900/80 border border-white/30 flex items-center justify-center text-white hover:bg-neutral-800 transition active:scale-90 shadow-xl overflow-hidden cursor-pointer"
+                className={`w-12 h-12 rounded-xl bg-neutral-900/80 border border-white/30 flex items-center justify-center text-white hover:bg-neutral-800 transition active:scale-90 shadow-xl overflow-hidden cursor-pointer ${
+                  isRecording ? 'opacity-0 pointer-events-none' : ''
+                }`}
                 title="Choose from Gallery"
               >
                 <ImageIcon className="w-6 h-6 text-white/90" />
@@ -2125,30 +2336,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 </button>
               ) : (
                 <div className="relative flex items-center justify-center">
-                  {/* Circular Recording Progress Ring */}
-                  {isRecording && (
-                    <svg className="absolute w-[96px] h-[96px] -rotate-90 pointer-events-none">
-                      <circle
-                        cx="48"
-                        cy="48"
-                        r="43"
-                        className="stroke-red-600/30"
-                        strokeWidth="5"
-                        fill="transparent"
-                      />
-                      <circle
-                        cx="48"
-                        cy="48"
-                        r="43"
-                        className="stroke-red-500 transition-all duration-300 ease-linear"
-                        strokeWidth="5"
-                        strokeDasharray={270}
-                        strokeDashoffset={270 - (270 * recordingSeconds) / maxRecordingSeconds}
-                        strokeLinecap="round"
-                        fill="transparent"
-                      />
-                    </svg>
-                  )}
+                  {/* Isolated Recording Timer & Circular Progress Ring */}
+                  <RecordingTimerAndRing
+                    isRecording={isRecording}
+                    maxRecordingSeconds={maxRecordingSeconds}
+                    onMaxDurationReached={stopRecording}
+                  />
 
                   <button
                     type="button"
@@ -2156,7 +2349,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                     onPointerDown={handleShutterPointerDown}
                     onPointerUp={handleShutterPointerUp}
                     onPointerLeave={() => {
-                      if (isShutterPressed) handleShutterPointerUp();
+                      setIsShutterPressed(false);
+                      if (pressHoldTimerRef.current) {
+                        clearTimeout(pressHoldTimerRef.current);
+                        pressHoldTimerRef.current = null;
+                      }
                     }}
                     aria-label={
                       isRecording
@@ -2180,12 +2377,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
                     {/* Bada Safed Gol Inner White Button */}
                     <div
-                      className={`transition-all duration-200 flex items-center justify-center ${
+                      className={`flex items-center justify-center ${
                         isRecording
-                          ? 'w-8 h-8 rounded-lg bg-red-500 animate-pulse'
+                          ? 'w-8 h-8 rounded-lg bg-red-500'
                           : isShutterPressed
-                          ? 'w-[62px] h-[62px] rounded-full bg-white scale-90'
-                          : 'w-[70px] h-[70px] rounded-full bg-white hover:bg-neutral-100 shadow-inner'
+                          ? 'w-[62px] h-[62px] rounded-full bg-white scale-90 transition-all duration-150'
+                          : 'w-[70px] h-[70px] rounded-full bg-white hover:bg-neutral-100 shadow-inner transition-all duration-150'
                       }`}
                     >
                       {mode === 'REEL' && !isRecording && (
@@ -2204,7 +2401,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 id="camera-flip-btn"
                 onClick={handleFlipCamera}
                 disabled={isRecording}
-                className="w-12 h-12 rounded-full bg-black/45 hover:bg-black/75 border border-white/30 flex items-center justify-center text-white backdrop-blur-md shadow-xl transition active:scale-90 cursor-pointer"
+                className={`w-12 h-12 rounded-full bg-black/55 hover:bg-black/80 border border-white/30 flex items-center justify-center text-white shadow-xl transition active:scale-90 cursor-pointer ${
+                  isRecording ? 'opacity-0 pointer-events-none' : ''
+                }`}
                 title="Flip Camera (Front/Back)"
               >
                 <RefreshCw
@@ -2215,42 +2414,44 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               </button>
             </div>
 
-            {/* Sabse Neeche Menu: POST | REEL | LIVE (REEL bold white dikhe) */}
-            <div
-              ref={modesScrollRef}
-              className="w-full flex items-center justify-center gap-5 sm:gap-7 overflow-x-auto no-scrollbar py-2 px-6 cursor-pointer"
-            >
-              {(['POST', 'REEL', 'LIVE'] as const).map((m, idx, arr) => {
-                const isActive = mode === m;
-                const isReel = m === 'REEL';
-                return (
-                  <React.Fragment key={m}>
-                    <button
-                      type="button"
-                      data-mode={m}
-                      onClick={() => {
-                        if (!isRecording) setMode(m);
-                      }}
-                      className={`relative px-2 py-1 transition-all duration-200 flex flex-col items-center cursor-pointer ${
-                        isActive
-                          ? 'text-white font-black scale-110 drop-shadow-md'
-                          : isReel
-                          ? 'text-white font-black opacity-95'
-                          : 'text-white/50 hover:text-white/80 font-bold'
-                      } text-xs tracking-widest`}
-                    >
-                      <span className={isReel ? 'font-black tracking-widest' : ''}>{m}</span>
-                      {isActive && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-white mt-1 shadow-xs" />
+            {/* Sabse Neeche Menu: POST | REEL | LIVE (Hidden during recording to reduce layout/paint load) */}
+            {!isRecording && (
+              <div
+                ref={modesScrollRef}
+                className="w-full flex items-center justify-center gap-5 sm:gap-7 overflow-x-auto no-scrollbar py-2 px-6 cursor-pointer"
+              >
+                {(['POST', 'REEL', 'LIVE'] as const).map((m, idx, arr) => {
+                  const isActive = mode === m;
+                  const isReel = m === 'REEL';
+                  return (
+                    <React.Fragment key={m}>
+                      <button
+                        type="button"
+                        data-mode={m}
+                        onClick={() => {
+                          if (!isRecording) setMode(m);
+                        }}
+                        className={`relative px-2 py-1 transition-all duration-200 flex flex-col items-center cursor-pointer ${
+                          isActive
+                            ? 'text-white font-black scale-110 drop-shadow-md'
+                            : isReel
+                            ? 'text-white font-black opacity-95'
+                            : 'text-white/50 hover:text-white/80 font-bold'
+                        } text-xs tracking-widest`}
+                      >
+                        <span className={isReel ? 'font-black tracking-widest' : ''}>{m}</span>
+                        {isActive && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-white mt-1 shadow-xs" />
+                        )}
+                      </button>
+                      {idx < arr.length - 1 && (
+                        <span className="text-white/30 text-xs font-light select-none">|</span>
                       )}
-                    </button>
-                    {idx < arr.length - 1 && (
-                      <span className="text-white/30 text-xs font-light select-none">|</span>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </div>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </>
       )}
@@ -2269,27 +2470,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             className="absolute inset-0 w-full h-full overflow-hidden bg-black cursor-pointer flex items-center justify-center"
             onClick={toggleEditorPlayPause}
           >
-            {/* Ambient soft glow backdrop for Free Size or custom aspect ratio media */}
-            {cameraSize !== '9:16' && (recordedVideoUrl || capturedPhotoUrl) && (
-              <div className="absolute inset-0 overflow-hidden pointer-events-none opacity-25 blur-3xl scale-110">
-                {recordedVideoUrl ? (
-                  <video
-                    src={recordedVideoUrl}
-                    poster={videoThumbnail || undefined}
-                    preload="auto"
-                    autoPlay
-                    loop
-                    muted
-                    playsInline
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <img
-                    src={capturedPhotoUrl!}
-                    alt=""
-                    className="w-full h-full object-cover"
-                  />
-                )}
+            {/* Lightweight static thumbnail backdrop instead of decoding a second video */}
+            {cameraSize !== '9:16' && (videoThumbnail || capturedPhotoUrl) && (
+              <div className="absolute inset-0 overflow-hidden pointer-events-none opacity-25 blur-2xl scale-110">
+                <img
+                  src={capturedPhotoUrl || videoThumbnail!}
+                  alt=""
+                  className="w-full h-full object-cover"
+                />
               </div>
             )}
 
@@ -2306,27 +2494,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 loop
                 muted={editorMuted}
                 onLoadedMetadata={handleEditorVideoLoadedMetadata}
-                onLoadedData={(e) => {
-                  const vid = e.currentTarget;
-                  if (vid && vid.currentTime === 0) {
-                    vid.currentTime = 0.001;
-                  }
-                  vid.play().catch(() => {
-                    vid.muted = true;
-                    setEditorMuted(true);
-                    vid.play().catch(() => {});
-                  });
-                }}
-                onCanPlay={(e) => {
-                  const vid = e.currentTarget;
-                  if (vid && vid.paused && editorPlaying) {
-                    vid.play().catch(() => {
-                      vid.muted = true;
-                      setEditorMuted(true);
-                      vid.play().catch(() => {});
-                    });
-                  }
-                }}
+                onPlay={() => setEditorPlaying(true)}
+                onPause={() => setEditorPlaying(false)}
                 onTimeUpdate={handleEditorVideoTimeUpdate}
                 style={{
                   objectFit: cameraSize === 'free' ? 'contain' : cameraSize === '9:16' ? 'cover' : 'contain',

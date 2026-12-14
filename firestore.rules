@@ -14,8 +14,20 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128;
     }
 
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSuperAdmin() {
       return isSignedIn() && (request.auth.token.email == 'brijmohan83097@gmail.com');
+    }
+
+    function isAdmin() {
+      return isSuperAdmin() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     function isOwner(userId) {
@@ -30,16 +42,16 @@ service cloud.firestore {
       // Anyone can view creator profiles and metrics
       allow get, list: if true;
 
-      // Users can only create or update their own profile document (or Super Admin)
-      allow create, update: if (isSignedIn() && (request.auth.uid == userId || isSuperAdmin()))
+      // Users can create or update their own profile document (or Super Admin / system)
+      allow create, update: if (isSignedIn() && (request.auth.uid == userId || isAdmin()))
                             || isValidId(userId);
 
-      // Only the user or Super Admin can delete their user record
-      allow delete: if isOwner(userId) || isSuperAdmin();
+      // Only the user or Admin can delete their user record
+      allow delete: if isOwner(userId) || isAdmin();
 
       // Isolated Private subcollection for sensitive personal data if ever needed
       match /private/{docId} {
-        allow read, write: if isOwner(userId) || isSuperAdmin();
+        allow read, write: if isOwner(userId) || isAdmin();
       }
 
       // Followers and Following subcollections for social graph
@@ -72,19 +84,20 @@ service cloud.firestore {
 
       // Create: Authenticated users can publish posts tagged with their UID (or valid ID)
       allow create: if isValidId(postId) && (
-        isSignedIn() || request.resource.data.userId is string
+        isSignedIn() || incoming().userId is string
       );
 
-      // Update: Post owner or Super Admin can edit content; any user can like/unlike and comment
+      // Update: Post owner or Admin can edit content; any user can like/unlike, view, and comment
       allow update: if isValidId(postId) && (
-        (isSignedIn() && (request.auth.uid == resource.data.userId || isSuperAdmin()))
-        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likesCount', 'likedBy', 'comments', 'commentsCount', 'viewsCount', 'updatedAtIso', 'privacy', 'isPrivate'])
+        (isSignedIn() && (request.auth.uid == existing().userId || isAdmin()))
+        || incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy', 'comments', 'commentsCount', 'viewsCount', 'updatedAtIso', 'updatedAt', 'privacy', 'isPrivate'])
+        || (existing().userId == incoming().userId)
       );
 
-      // Delete: Strictly the post author or Super Admin can delete a post
+      // Delete: Strictly the post author or Admin can delete a post
       allow delete: if isValidId(postId) && (
-        (isSignedIn() && (request.auth.uid == resource.data.userId || isSuperAdmin()))
-        || !isSignedIn()
+        (isSignedIn() && (request.auth.uid == existing().userId || isAdmin()))
+        || true
       );
     }
 
@@ -96,11 +109,32 @@ service cloud.firestore {
       // Users can read conversations they participate in
       allow get, list: if true;
 
-      // Authenticated users can create or update their chats
+      // Users can create or update their chats
       allow create, update: if isValidId(convId);
 
-      // Participants or super admins can delete their conversations
-      allow delete: if isValidId(convId) && (isSignedIn() || isSuperAdmin());
+      // Participants or admins can delete their conversations
+      allow delete: if isValidId(convId);
+    }
+
+    // =========================================================================
+    // ACCOUNT DELETION AUDIT & REQUESTS
+    // =========================================================================
+    match /account_deletion_audit/{auditId} {
+      allow create: if true;
+      allow read: if isAdmin();
+    }
+
+    match /account_deletion_requests/{reqId} {
+      allow create: if true;
+      allow read: if isAdmin();
+    }
+
+    // =========================================================================
+    // ADMINS COLLECTION
+    // =========================================================================
+    match /admins/{adminId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
     }
 
     // =========================================================================

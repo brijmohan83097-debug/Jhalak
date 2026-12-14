@@ -68,7 +68,7 @@ import {
   verifyFirebaseConfig,
   FirebaseDiagnosticStatus,
 } from '../services/firebase';
-import { saveBlobToIndexedDB } from '../utils/persistentMediaStore';
+import { saveBlobToIndexedDB, registerActiveMediaBlob } from '../utils/persistentMediaStore';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 
 const blobToBase64 = (blob: Blob): Promise<string> => {
@@ -848,28 +848,30 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     const ext = isVideo ? (pendingUploadFile?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
     const serverStreamUrl = `/api/media/${postId}.${ext}`;
     
-    // For videos, always use the permanent server streaming URL so videos play reliably across sessions
-    let permanentMediaUrl = isVideo ? serverStreamUrl : ((selectedMediaUrl && !selectedMediaUrl.startsWith('blob:')) ? selectedMediaUrl : serverStreamUrl);
+    // For immediate playback, use selectedMediaUrl (live in-memory blob) or server stream
+    const initialPlayableUrl = selectedMediaUrl || serverStreamUrl;
 
     if (persistedThumbnail.startsWith('blob:') || !persistedThumbnail) {
       persistedThumbnail = thumbnailDataUrl || createVideoFallbackDataUrl(caption || 'Video Reel');
     }
 
-    // Immediately cache to local IndexedDB under both post and reel keys to guarantee instant offline/reload playback
+    // Immediately cache to local in-memory session cache & IndexedDB under both post and reel keys
     const fileToUpload = pendingUploadFile;
     if (fileToUpload) {
+      registerActiveMediaBlob(postId, fileToUpload);
+      registerActiveMediaBlob(`reel-${postId}`, fileToUpload);
       saveBlobToIndexedDB(postId, fileToUpload).catch(() => {});
       saveBlobToIndexedDB(`reel-${postId}`, fileToUpload).catch(() => {});
     }
 
-    // Direct and instant: save permanent URLs to newPost & newReel
+    // Direct and instant: save playable URLs to newPost & newReel
     try {
-      newPost.mediaUrl = permanentMediaUrl;
-      newPost.downloadURL = permanentMediaUrl;
+      newPost.mediaUrl = initialPlayableUrl;
+      newPost.downloadURL = serverStreamUrl;
       newPost.thumbnailUrl = persistedThumbnail;
       if (newReel) {
-        newReel.videoUrl = permanentMediaUrl;
-        newReel.downloadURL = permanentMediaUrl;
+        newReel.videoUrl = initialPlayableUrl;
+        newReel.downloadURL = serverStreamUrl;
         newReel.thumbnailUrl = persistedThumbnail;
       }
 
@@ -976,6 +978,15 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
               const updatedPost = { ...newPost, mediaUrl: cloudUrl, downloadURL: cloudUrl };
               savePostToFirestore(updatedPost).catch(() => {});
 
+              // Update live application state across Feed, Reels, Profile views
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('jhalak:media_url_updated', {
+                    detail: { postId, mediaUrl: cloudUrl, downloadURL: cloudUrl },
+                  })
+                );
+              }
+
               // Update localStorage caches
               try {
                 const raw = localStorage.getItem('jhalak_uploaded_posts_v1');
@@ -1008,11 +1019,11 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         })();
       }
     } catch (generalErr: any) {
-      newPost.mediaUrl = permanentMediaUrl;
-      newPost.downloadURL = permanentMediaUrl;
+      newPost.mediaUrl = initialPlayableUrl;
+      newPost.downloadURL = serverStreamUrl;
       if (newReel) {
-        newReel.videoUrl = permanentMediaUrl;
-        newReel.downloadURL = permanentMediaUrl;
+        newReel.videoUrl = initialPlayableUrl;
+        newReel.downloadURL = serverStreamUrl;
       }
       onPostCreated(newPost, newReel);
       onClose();

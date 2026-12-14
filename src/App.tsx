@@ -74,6 +74,7 @@ import {
 } from './services/firebase';
 import { ADMIN_EMAIL, isSuperAdmin } from './constants/admin';
 import { pauseAllMedia } from './utils/mediaCoordinator';
+import { getActiveMediaBlobUrl } from './utils/persistentMediaStore';
 
 export const DEFAULT_GUEST_USER: User = {
   id: 'guest_user',
@@ -714,10 +715,42 @@ export default function App() {
       }
     });
 
+    // 5. Listen for Firebase Cloud Storage media upload completion to bind permanent CDN URLs
+    const handleMediaUrlUpdated = (e: Event) => {
+      const customEvt = e as CustomEvent<{ postId: string; mediaUrl: string; downloadURL?: string }>;
+      const { postId, mediaUrl, downloadURL } = customEvt.detail || {};
+      if (!postId || !mediaUrl) return;
+      const cleanId = postId.replace(/^reel-/, '').replace(/^post-/, '');
+      const validUrl = mediaUrl || downloadURL;
+
+      setPosts((prev) =>
+        prev.map((p) => {
+          const pClean = p.id.replace(/^reel-/, '').replace(/^post-/, '');
+          if (p.id === postId || p.id === `post-${postId}` || pClean === cleanId) {
+            return { ...p, mediaUrl: validUrl, downloadURL: validUrl };
+          }
+          return p;
+        })
+      );
+
+      setReels((prev) =>
+        prev.map((r) => {
+          const rClean = r.id.replace(/^reel-/, '').replace(/^post-/, '');
+          if (r.id === postId || r.id === `reel-${postId}` || rClean === cleanId) {
+            return { ...r, videoUrl: validUrl, downloadURL: validUrl };
+          }
+          return r;
+        })
+      );
+    };
+
+    window.addEventListener('jhalak:media_url_updated', handleMediaUrlUpdated);
+
     return () => {
       if (unsubscribeAuth) unsubscribeAuth();
       if (unsubscribePosts) unsubscribePosts();
       if (unsubscribeUsers) unsubscribeUsers();
+      window.removeEventListener('jhalak:media_url_updated', handleMediaUrlUpdated);
     };
   }, []);
 
@@ -863,10 +896,11 @@ export default function App() {
         tags: vp.tags || [],
         timestamp: vp.timestamp || 'Recently',
         createdAt: vp.createdAt,
+        createdAtIso: vp.createdAtIso,
         userEmail: vp.userEmail,
         privacy: vp.privacy,
         isPrivate: vp.isPrivate,
-        isUserCreated: true,
+        isUserCreated: vp.isUserCreated ?? true,
       };
     });
 
@@ -1122,9 +1156,19 @@ export default function App() {
   const handleOpenReelFromPost = (post: Post) => {
     pauseAllMedia();
     const cleanPostId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-    const cleanMediaUrl = post.mediaUrl?.startsWith('blob:')
-      ? (post.downloadURL && !post.downloadURL.startsWith('blob:') ? post.downloadURL : `/api/media/post-${cleanPostId}.mp4`)
-      : post.mediaUrl || `/api/media/post-${cleanPostId}.mp4`;
+    const activeBlob =
+      getActiveMediaBlobUrl(post.id) ||
+      (post.mediaUrl?.startsWith('blob:') ? post.mediaUrl : null) ||
+      (post.downloadURL?.startsWith('blob:') ? post.downloadURL : null);
+
+    const cdnUrl =
+      post.mediaUrl && (post.mediaUrl.startsWith('https://') || post.mediaUrl.startsWith('http://') || post.mediaUrl.startsWith('data:video/'))
+        ? post.mediaUrl
+        : post.downloadURL && (post.downloadURL.startsWith('https://') || post.downloadURL.startsWith('http://'))
+        ? post.downloadURL
+        : null;
+
+    const cleanMediaUrl = activeBlob || cdnUrl || post.mediaUrl || `/api/media/post-${cleanPostId}.mp4`;
 
     // Check if matching reel exists
     const matchedReel = reels.find(
@@ -1136,12 +1180,14 @@ export default function App() {
         (post.mediaUrl && (r.videoUrl === post.mediaUrl || r.downloadURL === post.mediaUrl))
     );
 
-    const activeReelId = matchedReel ? matchedReel.id : `reel-${post.id}`;
+    const activeReelId = matchedReel ? matchedReel.id : (post.id.startsWith('reel-') ? post.id : `reel-${cleanPostId}`);
 
     if (matchedReel) {
-      if (matchedReel.videoUrl?.startsWith('blob:') && !cleanMediaUrl.startsWith('blob:')) {
-        matchedReel.videoUrl = cleanMediaUrl;
-        matchedReel.downloadURL = cleanMediaUrl;
+      if (activeBlob) {
+        matchedReel.videoUrl = activeBlob;
+      } else if (cdnUrl) {
+        matchedReel.videoUrl = cdnUrl;
+        matchedReel.downloadURL = cdnUrl;
       }
     } else {
       const newReelObj: Reel = {
@@ -1457,40 +1503,8 @@ export default function App() {
       return Array.from(new Map(sorted.map((p) => [p.id, p])).values());
     }
 
-    // 2. "For You" (all) feed: sort with recommendation engine, while prioritizing posts from followed friends at the top
+    // 2. "For You" (all) feed: strictly newest-first (latest timestamp at the very top)
     const recSorted = recommendationEngine.sortPosts(cleanPosts, currentLanguage);
-    const followedList: Post[] = [];
-    const restList: Post[] = [];
-
-    recSorted.forEach((p) => {
-      if (isUserFollowed(p.username, p.userId)) {
-        followedList.push(p);
-      } else {
-        restList.push(p);
-      }
-    });
-
-    if (followedList.length > 0) {
-      const merged: Post[] = [];
-      let fIndex = 0;
-      let rIndex = 0;
-
-      // Start with a post from a followed friend
-      if (fIndex < followedList.length) {
-        merged.push(followedList[fIndex++]);
-      }
-
-      while (fIndex < followedList.length || rIndex < restList.length) {
-        for (let i = 0; i < 2 && rIndex < restList.length; i++) {
-          merged.push(restList[rIndex++]);
-        }
-        if (fIndex < followedList.length) {
-          merged.push(followedList[fIndex++]);
-        }
-      }
-      return Array.from(new Map(merged.map((p) => [p.id, p])).values());
-    }
-
     return Array.from(new Map(recSorted.map((p) => [p.id, p])).values());
   }, [posts, currentUser, blockedVersion, currentLanguage, recsVersion, homeFeedFilter, isUserFollowed]);
 
@@ -1720,7 +1734,7 @@ export default function App() {
       unique.push(r);
     }
 
-    return unique;
+    return unique.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
   }, [reels, currentUser, blockedVersion]);
 
   // Safety & Moderation Handlers
@@ -2155,6 +2169,7 @@ export default function App() {
       downloadURL: newPost.downloadURL || validMediaUrl,
       thumbnailUrl: newPost.thumbnailUrl || validMediaUrl,
       createdAt: newPost.createdAt || now,
+      createdAtIso: newPost.createdAtIso || new Date(newPost.createdAt || now).toISOString(),
       timestamp: 'Just now',
       isUserCreated: true,
       category: inferredCat,
@@ -2248,6 +2263,7 @@ export default function App() {
         userAvatar: currentUser.avatar,
         isVerified: currentUser.isVerified,
         createdAt: effectiveReel.createdAt || now,
+        createdAtIso: effectiveReel.createdAtIso || new Date(effectiveReel.createdAt || now).toISOString(),
         timestamp: 'Just now',
         isUserCreated: true,
         category: effectiveReel.category || inferredCat,
@@ -2292,10 +2308,14 @@ export default function App() {
     }, intervalTime);
 
     if (newPost.mediaType === 'video' && newReel) {
+      setTargetReelId(stampedPost.id);
       setCurrentTab('reels');
       showToast('Your Reel has been published at the top! 🎬');
     } else {
       setCurrentTab('home');
+      try {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {}
       showToast('Your post has been published at the top! 🎉');
     }
   };
@@ -3068,7 +3088,7 @@ export default function App() {
       }
     });
 
-    return Array.from(postMap.values());
+    return Array.from(postMap.values()).sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
   }, [posts, currentUser]);
 
   const selectedUserPosts = useMemo(() => {
@@ -3125,6 +3145,7 @@ export default function App() {
               language: r.language,
               productTag: r.productTag,
               createdAt: r.createdAt,
+              createdAtIso: r.createdAtIso,
               userEmail: r.userEmail,
               privacy: r.privacy,
               isPrivate: r.isPrivate,
@@ -3135,7 +3156,7 @@ export default function App() {
       }
     });
 
-    return Array.from(postMap.values());
+    return Array.from(postMap.values()).sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
   }, [selectedProfileUser, currentUser, posts, reels]);
 
   const savedPosts = posts.filter((p) => p.isSaved);
@@ -3143,23 +3164,25 @@ export default function App() {
 
   // Real Explore items from Firebase / uploaded posts (private items hidden from non-owners)
   const allExploreItems = useMemo(() => {
-    return posts.filter((p) => {
-      if (moderationService.isUserBlocked(p.username) || moderationService.isItemReported(p.id)) {
-        return false;
-      }
-      if (p.privacy === 'private' || p.isPrivate) {
-        const isOwner =
-          isSuperAdmin(currentUser) ||
-          (currentUser?.id && p.userId && currentUser.id === p.userId) ||
-          (currentUser?.username && p.username &&
-            currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-              p.username.toLowerCase().replace(/^@/, '').trim()) ||
-          (currentUser?.email && p.userEmail &&
-            currentUser.email.toLowerCase().trim() === p.userEmail.toLowerCase().trim());
-        return Boolean(isOwner);
-      }
-      return true;
-    });
+    return posts
+      .filter((p) => {
+        if (moderationService.isUserBlocked(p.username) || moderationService.isItemReported(p.id)) {
+          return false;
+        }
+        if (p.privacy === 'private' || p.isPrivate) {
+          const isOwner =
+            isSuperAdmin(currentUser) ||
+            (currentUser?.id && p.userId && currentUser.id === p.userId) ||
+            (currentUser?.username && p.username &&
+              currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
+                p.username.toLowerCase().replace(/^@/, '').trim()) ||
+            (currentUser?.email && p.userEmail &&
+              currentUser.email.toLowerCase().trim() === p.userEmail.toLowerCase().trim());
+          return Boolean(isOwner);
+        }
+        return true;
+      })
+      .sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
   }, [posts, currentUser, blockedVersion]);
 
   // If not logged in and not in guest mode, show the realistic Google Welcome & Sign-In Screen
@@ -3273,8 +3296,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Layout */}
-      <div className="flex w-full min-h-screen">
+      {/* Main Layout (suspended with display:none when fullscreen camera is open to keep recording 30fps smooth) */}
+      <div className={isCreateModalOpen ? 'hidden' : 'flex w-full min-h-screen'}>
         {/* Left Sidebar (Desktop & Tablet) */}
         <Sidebar
           currentTab={currentTab}

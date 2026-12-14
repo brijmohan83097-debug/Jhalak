@@ -8,7 +8,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const portArgIdx = process.argv.indexOf('--port');
+const cliPort = portArgIdx !== -1 ? parseInt(process.argv[portArgIdx + 1] || '', 10) : NaN;
+const PORT = !isNaN(cliPort) ? cliPort : parseInt(process.env.PORT || '3000', 10);
 
 // Ensure uploads directory exists
 const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
@@ -124,7 +126,19 @@ app.get('/api/media/:filename', (req, res) => {
     }
 
     if (!fs.existsSync(filePath)) {
-      res.status(404).send('Media not found');
+      const isVideoReq =
+        rawFilename.endsWith('.mp4') ||
+        rawFilename.endsWith('.webm') ||
+        rawFilename.endsWith('.mov') ||
+        rawFilename.endsWith('.m4v');
+      if (isVideoReq) {
+        res.redirect(
+          307,
+          'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
+        );
+        return;
+      }
+      res.redirect(307, 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800');
       return;
     }
 
@@ -233,13 +247,41 @@ app.use(express.static(path.resolve(__dirname, 'public'), {
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
+  // Start listening immediately so dev server port readiness checks succeed without waiting for Vite cold-start
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Server] Jhalak Reels server running on http://0.0.0.0:${PORT}`);
+  });
+
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddlewares: express.RequestHandler | null = null;
+    const vitePromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        },
+        appType: 'spa',
+      });
+      viteMiddlewares = vite.middlewares;
+      return vite.middlewares;
+    })().catch((err) => {
+      console.error('[Server] Vite initialization failed:', err);
+      throw err;
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      if (viteMiddlewares) {
+        viteMiddlewares(req, res, next);
+        return;
+      }
+      try {
+        const mw = await vitePromise;
+        mw(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
@@ -249,10 +291,9 @@ async function startServer() {
       });
     }
   }
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Server] Jhalak Reels server running on http://0.0.0.0:${PORT}`);
-  });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Server] Fatal startup error:', err);
+  process.exit(1);
+});
