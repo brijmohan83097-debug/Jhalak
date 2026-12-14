@@ -79,13 +79,14 @@ export const GoLiveStudio: React.FC<GoLiveStudioProps> = ({
       try {
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           const stream = await navigator.mediaDevices.getUserMedia({
-            video: isFrontCamera
-              ? { facingMode: 'user', frameRate: { ideal: 30, max: 30 } }
-              : { facingMode: 'environment' },
+            video: {
+              facingMode: isFrontCamera ? 'user' : 'environment',
+              frameRate: { ideal: 30, max: 30 },
+            },
             audio: true,
           });
           const vTrack = stream.getVideoTracks()[0];
-          if (vTrack && isFrontCamera) {
+          if (vTrack) {
             try {
               const caps = typeof (vTrack as any).getCapabilities === 'function'
                 ? ((vTrack as any).getCapabilities() as any)
@@ -93,7 +94,11 @@ export const GoLiveStudio: React.FC<GoLiveStudioProps> = ({
               if (caps?.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
                 const resetZoom = 1 >= caps.zoom.min && 1 <= caps.zoom.max ? 1 : caps.zoom.min;
                 if (typeof (vTrack as any).applyConstraints === 'function') {
-                  await (vTrack as any).applyConstraints({ advanced: [{ zoom: resetZoom }] }).catch(() => {});
+                  try {
+                    await (vTrack as any).applyConstraints({ advanced: [{ zoom: resetZoom }] });
+                  } catch {
+                    await (vTrack as any).applyConstraints({ zoom: resetZoom } as any).catch(() => {});
+                  }
                 }
               }
             } catch {}

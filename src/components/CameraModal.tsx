@@ -720,38 +720,17 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
       let newStream: MediaStream | null = null;
 
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
-      const isPortraitViewport = vh >= vw;
-      const screenAspect = vw > 0 && vh > 0 ? vw / vh : 9 / 16;
-      const portraitOrViewportAspect = isPortraitViewport
-        ? Math.max(0.42, Math.min(0.75, screenAspect))
-        : Math.max(1.33, Math.min(2.2, screenAspect));
-
-      // Tier 1: Wide-angle native constraints for front camera; portrait-aware 720p for back camera
+      // Tier 1: Wide-angle native constraints for both front & back cameras in free/9:16 modes
       try {
         const videoConstraints: MediaTrackConstraints = {
           facingMode: isFrontCamera ? 'user' : 'environment',
           frameRate: { ideal: 30, max: 30 },
         };
 
-        if (isFrontCamera && (activeSize === 'free' || activeSize === '9:16')) {
-          // Avoid forced narrow aspectRatio or 720x1280 crop on front camera sensors so wide angle stays natural
+        if (activeSize === 'free' || activeSize === '9:16') {
+          // Avoid forced narrow aspectRatio or 720x1280 sensor crop so back & front cameras stay normal wide-angle
           videoConstraints.width = { max: 1280 };
           videoConstraints.height = { max: 1280 };
-        } else if (activeSize === 'free') {
-          videoConstraints.aspectRatio = { ideal: portraitOrViewportAspect };
-          if (isPortraitViewport) {
-            videoConstraints.width = { ideal: 720 };
-            videoConstraints.height = { ideal: 1280 };
-          } else {
-            videoConstraints.width = { ideal: 1280 };
-            videoConstraints.height = { ideal: 720 };
-          }
-        } else if (activeSize === '9:16') {
-          videoConstraints.aspectRatio = { ideal: 9 / 16 };
-          videoConstraints.width = { ideal: 720 };
-          videoConstraints.height = { ideal: 1280 };
         } else if (activeSize === '1:1') {
           videoConstraints.aspectRatio = { ideal: 1 };
           videoConstraints.width = { ideal: 720 };
@@ -780,36 +759,22 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       } catch (err1) {
         console.warn('Tier 1 constraint failed, trying flexible fallback...', err1);
         try {
-          // Tier 2: Flexible camera fallback without forcing front sensor crop
+          // Tier 2: Flexible wide-angle camera fallback without forcing sensor crop
           newStream = await navigator.mediaDevices.getUserMedia({
-            video: isFrontCamera
-              ? {
-                  facingMode: 'user',
-                  frameRate: { ideal: 30, max: 30 },
-                }
-              : {
-                  facingMode: 'environment',
-                  aspectRatio: { ideal: isPortraitViewport ? portraitOrViewportAspect : 16 / 9 },
-                  width: { ideal: isPortraitViewport ? 720 : 1280 },
-                  height: { ideal: isPortraitViewport ? 1280 : 720 },
-                  frameRate: { ideal: 30, max: 30 },
-                },
+            video: {
+              facingMode: isFrontCamera ? 'user' : 'environment',
+              frameRate: { ideal: 30, max: 30 },
+            },
             audio: isMicMuted ? false : true,
           });
         } catch (err2) {
           console.warn('Tier 2 failed, trying basic video...', err2);
           try {
             newStream = await navigator.mediaDevices.getUserMedia({
-              video: isFrontCamera
-                ? {
-                    facingMode: 'user',
-                    frameRate: { ideal: 30, max: 30 },
-                  }
-                : {
-                    facingMode: 'environment',
-                    aspectRatio: { ideal: isPortraitViewport ? 9 / 16 : 16 / 9 },
-                    frameRate: { ideal: 30, max: 30 },
-                  },
+              video: {
+                facingMode: isFrontCamera ? 'user' : 'environment',
+                frameRate: { ideal: 30, max: 30 },
+              },
               audio: false,
             });
           } catch (err3) {
@@ -834,7 +799,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           return;
         }
 
-        // Hint video track for smooth motion encoding & reset zoom (zoom: 1 if supported) for front camera
+        // Hint video track for smooth motion encoding & reset zoom (zoom: 1 or capabilities.zoom.min if supported)
         const vTrack = newStream.getVideoTracks()[0];
         if (vTrack && 'contentHint' in vTrack) {
           try {
@@ -842,7 +807,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           } catch {}
         }
 
-        if (vTrack && isFrontCamera) {
+        if (vTrack) {
           try {
             const caps = typeof (vTrack as any).getCapabilities === 'function'
               ? ((vTrack as any).getCapabilities() as any)
@@ -909,25 +874,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         const constraints: MediaTrackConstraints = {
           frameRate: { ideal: 30, max: 30 },
         };
-        if (isFrontCamera && (newSize === 'free' || newSize === '9:16')) {
+        if (newSize === 'free' || newSize === '9:16') {
           constraints.width = { max: 1280 };
           constraints.height = { max: 1280 };
-        } else if (newSize === 'free') {
-          const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-          const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
-          const isPortrait = vh >= vw;
-          const screenAspect = vw > 0 && vh > 0 ? vw / vh : 9 / 16;
-          constraints.aspectRatio = {
-            ideal: isPortrait
-              ? Math.max(0.42, Math.min(0.75, screenAspect))
-              : Math.max(1.33, Math.min(2.2, screenAspect)),
-          };
-          constraints.width = { ideal: isPortrait ? 720 : 1280 };
-          constraints.height = { ideal: isPortrait ? 1280 : 720 };
-        } else if (newSize === '9:16') {
-          constraints.aspectRatio = { ideal: 9 / 16 };
-          constraints.width = { ideal: 720 };
-          constraints.height = { ideal: 1280 };
         } else if (newSize === '1:1') {
           constraints.aspectRatio = { ideal: 1 };
         } else if (newSize === '4:5') {
