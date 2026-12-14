@@ -945,8 +945,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       let targetHeight = vHeight;
 
       if (cameraSize === 'free') {
-        targetWidth = Math.min(vWidth, 1080);
-        targetHeight = Math.min(vHeight, 1080);
+        const scale = Math.min(1, 1080 / Math.max(vWidth, vHeight));
+        targetWidth = Math.max(2, Math.round(vWidth * scale));
+        targetHeight = Math.max(2, Math.round(vHeight * scale));
       } else if (cameraSize === '1:1' || (mode === 'POST' && cameraSize === '9:16')) {
         targetWidth = 800;
         targetHeight = 800;
@@ -1960,7 +1961,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   return (
     <div
       id="instagram-camera-modal"
-      className="fixed inset-0 z-50 w-screen h-screen overflow-hidden bg-black select-none touch-none"
+      className="fixed inset-0 z-50 w-full h-[100dvh] overflow-hidden bg-black select-none touch-none"
       onTouchStart={isEditing ? undefined : handleTouchStart}
       onTouchEnd={isEditing ? undefined : handleTouchEnd}
     >
@@ -1988,24 +1989,22 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       )}
 
       {/* ======================================================== */}
-      {/* SECTION 1: TRUE FULLSCREEN LIVE CAMERA STREAM (100vw x 100vh) */}
+      {/* SECTION 1: TRUE FULLSCREEN LIVE CAMERA STREAM (100vw x 100dvh) */}
       {/* ======================================================== */}
       {!isEditing && (
         <>
-          {/* Live Camera Video Viewport (Single hardware video element - zero duplicate blurred video decoder) */}
-          <div className="fixed inset-0 w-full h-full overflow-hidden bg-neutral-950 z-0 pointer-events-none flex items-center justify-center">
+          {/* Live Camera Video Viewport (Single hardware video element - full height & width object-cover) */}
+          <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-black z-0 pointer-events-none flex items-center justify-center">
             {/* Video Viewport Frame */}
             <div
-              className={`relative flex items-center justify-center ${
-                cameraSize === 'free'
-                  ? 'w-full h-full max-w-full max-h-full'
-                  : cameraSize === '9:16'
+              className={`relative flex items-center justify-center overflow-hidden ${
+                cameraSize === 'free' || cameraSize === '9:16'
                   ? 'w-full h-full'
                   : cameraSize === '1:1'
-                  ? 'w-full max-w-[min(100vw,100vh)] aspect-square shadow-2xl'
+                  ? 'w-full max-w-[min(100vw,100dvh)] aspect-square shadow-2xl'
                   : cameraSize === '4:5'
-                  ? 'h-full max-h-screen aspect-[4/5] shadow-2xl'
-                  : 'w-full max-w-screen aspect-video shadow-2xl'
+                  ? 'h-full max-h-[100dvh] aspect-[4/5] shadow-2xl'
+                  : 'w-full max-w-full aspect-video shadow-2xl'
               }`}
             >
               <video
@@ -2018,11 +2017,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 style={{
                   width: '100%',
                   height: '100%',
-                  objectFit: cameraSize === 'free' ? 'contain' : 'cover',
+                  objectFit: 'cover',
                   transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
                   willChange: isRecording ? 'transform' : 'auto',
                 }}
-                className={`w-full h-full ${
+                className={`w-full h-full object-cover ${
                   isFlipping ? 'opacity-50' : 'opacity-100'
                 } ${activeFilterPreset.cssClass}`}
               />
@@ -2463,7 +2462,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         <div
           ref={editorViewportRef}
           onPointerUp={handleOverlayPointerUp}
-          className="relative w-full h-full flex flex-col justify-between overflow-hidden bg-black"
+          className="relative w-full h-[100dvh] flex flex-col justify-between overflow-hidden bg-black"
         >
           {/* MEDIA BACKGROUND LOOP */}
           <div
@@ -2471,7 +2470,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             onClick={toggleEditorPlayPause}
           >
             {/* Lightweight static thumbnail backdrop instead of decoding a second video */}
-            {cameraSize !== '9:16' && (videoThumbnail || capturedPhotoUrl) && (
+            {cameraSize !== 'free' && cameraSize !== '9:16' && (videoThumbnail || capturedPhotoUrl) && (
               <div className="absolute inset-0 overflow-hidden pointer-events-none opacity-25 blur-2xl scale-110">
                 <img
                   src={capturedPhotoUrl || videoThumbnail!}
@@ -2497,38 +2496,28 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 onPlay={() => setEditorPlaying(true)}
                 onPause={() => setEditorPlaying(false)}
                 onTimeUpdate={handleEditorVideoTimeUpdate}
-                style={{
-                  objectFit: cameraSize === 'free' ? 'contain' : cameraSize === '9:16' ? 'cover' : 'contain',
-                }}
-                className={`max-w-full max-h-full ${
-                  cameraSize === 'free'
-                    ? 'w-full h-full object-contain'
+                className={`${
+                  cameraSize === 'free' || cameraSize === '9:16'
+                    ? 'w-full h-full object-cover'
                     : cameraSize === '1:1'
-                    ? 'w-full max-w-[min(100vw,100vh)] aspect-square object-cover shadow-2xl'
+                    ? 'w-full max-w-[min(100vw,100dvh)] aspect-square object-cover shadow-2xl'
                     : cameraSize === '4:5'
-                    ? 'h-full max-h-screen aspect-[4/5] object-cover shadow-2xl'
-                    : cameraSize === '16:9'
-                    ? 'w-full max-w-screen aspect-video object-cover shadow-2xl'
-                    : 'w-full h-full object-cover'
+                    ? 'h-full max-h-[100dvh] aspect-[4/5] object-cover shadow-2xl'
+                    : 'w-full max-w-full aspect-video object-cover shadow-2xl'
                 } transition-all duration-200 ${activeFilterPreset.cssClass}`}
               />
             ) : capturedPhotoUrl ? (
               <img
                 src={capturedPhotoUrl}
                 alt="Captured review"
-                style={{
-                  objectFit: cameraSize === 'free' ? 'contain' : cameraSize === '9:16' ? 'cover' : 'contain',
-                }}
-                className={`max-w-full max-h-full ${
-                  cameraSize === 'free'
-                    ? 'w-full h-full object-contain'
+                className={`${
+                  cameraSize === 'free' || cameraSize === '9:16'
+                    ? 'w-full h-full object-cover'
                     : cameraSize === '1:1'
-                    ? 'w-full max-w-[min(100vw,100vh)] aspect-square object-cover shadow-2xl'
+                    ? 'w-full max-w-[min(100vw,100dvh)] aspect-square object-cover shadow-2xl'
                     : cameraSize === '4:5'
-                    ? 'h-full max-h-screen aspect-[4/5] object-cover shadow-2xl'
-                    : cameraSize === '16:9'
-                    ? 'w-full max-w-screen aspect-video object-cover shadow-2xl'
-                    : 'w-full h-full object-cover'
+                    ? 'h-full max-h-[100dvh] aspect-[4/5] object-cover shadow-2xl'
+                    : 'w-full max-w-full aspect-video object-cover shadow-2xl'
                 } ${activeFilterPreset.cssClass}`}
               />
             ) : null}
