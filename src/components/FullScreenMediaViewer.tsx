@@ -205,7 +205,12 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
       (currentUser?.username && currentPost?.username && (
         currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
         currentPost.username.toLowerCase().replace(/^@/, '').trim()
-      ))
+      )) ||
+      (currentUser?.email && currentPost?.userEmail && (
+        currentUser.email.toLowerCase().trim() === currentPost.userEmail.toLowerCase().trim()
+      )) ||
+      currentPost.userId === 'user-me' ||
+      currentPost.username === 'you'
     )
   );
 

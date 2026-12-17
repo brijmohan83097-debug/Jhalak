@@ -154,6 +154,19 @@ class ModerationService {
     return { isValid: true };
   }
 
+  private getCleanId(id: string): string {
+    return String(id || '').replace(/^(?:reel|post)-/i, '').trim();
+  }
+
+  private getIdVariants(id: string): string[] {
+    const raw = String(id || '').trim();
+    if (!raw) return [];
+    const clean = this.getCleanId(raw);
+    return Array.from(
+      new Set([raw, clean, `post-${clean}`, `reel-${clean}`, `reel-post-${clean}`].filter(Boolean))
+    );
+  }
+
   public isUserBlocked(username: string): boolean {
     if (!username) return false;
     const clean = username.toLowerCase().replace(/^@/, '').trim();
@@ -161,15 +174,21 @@ class ModerationService {
   }
 
   public isItemReported(id: string): boolean {
-    return this.reportedIds.has(id) || this.hiddenByModeration.has(id) || this.permanentlyDeletedIds.has(id);
+    if (!id) return false;
+    if (this.isPermanentlyDeleted(id)) return true;
+    const variants = this.getIdVariants(id);
+    return variants.some((v) => this.reportedIds.has(v) || this.hiddenByModeration.has(v));
   }
 
   public isItemHiddenByModeration(id: string): boolean {
-    return this.hiddenByModeration.has(id) || (this.reportCounts[id] || 0) >= 3;
+    if (!id) return false;
+    if (this.isPermanentlyDeleted(id)) return true;
+    const variants = this.getIdVariants(id);
+    return variants.some((v) => this.hiddenByModeration.has(v) || (this.reportCounts[v] || 0) >= 3);
   }
 
   public isItemPermanentlyDeleted(id: string): boolean {
-    return this.permanentlyDeletedIds.has(id);
+    return this.isPermanentlyDeleted(id);
   }
 
   public getReportCount(id: string): number {
@@ -224,7 +243,7 @@ class ModerationService {
 
     for (const record of this.reportsHistory) {
       // Don't show permanently deleted items
-      if (this.permanentlyDeletedIds.has(record.id)) continue;
+      if (this.isPermanentlyDeleted(record.id)) continue;
 
       const existing = map.get(record.id);
       const count = this.reportCounts[record.id] || 1;
@@ -267,32 +286,28 @@ class ModerationService {
   }
 
   /**
-   * Check if an item has been permanently deleted
+   * Check if an item has been permanently deleted across all prefix variants (post-, reel-, bare)
    */
   public isPermanentlyDeleted(id: string): boolean {
     if (!id) return false;
-    const rawId = id.replace(/^reel-/, '');
-    return (
-      this.permanentlyDeletedIds.has(id) ||
-      this.permanentlyDeletedIds.has(rawId) ||
-      this.permanentlyDeletedIds.has(`reel-${rawId}`)
-    );
+    const variants = this.getIdVariants(id);
+    return variants.some((v) => this.permanentlyDeletedIds.has(v));
   }
 
   /**
-   * Admin Action b: "Delete Post Permanently"
+   * Admin Action b / Owner Delete: "Delete Post Permanently"
    */
   public deletePostPermanently(id: string) {
     if (!id) return;
-    const rawId = id.replace(/^reel-/, '');
-    this.permanentlyDeletedIds.add(id);
-    this.permanentlyDeletedIds.add(rawId);
-    this.permanentlyDeletedIds.add(`reel-${rawId}`);
-    this.reportedIds.add(id);
-    this.hiddenByModeration.add(id);
-    this.reportsHistory = this.reportsHistory.filter((r) => r.id !== id && r.id !== rawId);
+    const variants = this.getIdVariants(id);
+    const variantSet = new Set(variants);
+    variants.forEach((v) => {
+      this.permanentlyDeletedIds.add(v);
+      this.reportedIds.add(v);
+      this.hiddenByModeration.add(v);
+    });
+    this.reportsHistory = this.reportsHistory.filter((r) => !variantSet.has(r.id));
     this.save();
-    this.notify();
   }
 
   /**

@@ -74,7 +74,18 @@ import {
 } from './services/firebase';
 import { ADMIN_EMAIL, isSuperAdmin } from './constants/admin';
 import { pauseAllMedia } from './utils/mediaCoordinator';
-import { getActiveMediaBlobUrl } from './utils/persistentMediaStore';
+import { getActiveMediaBlobUrl, deleteMediaFromIndexedDB } from './utils/persistentMediaStore';
+
+const getCanonicalMediaId = (id?: string): string =>
+  String(id || '').replace(/^(?:reel|post)-/i, '').trim();
+
+const isSameMediaId = (a?: string, b?: string): boolean => {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ca = getCanonicalMediaId(a);
+  const cb = getCanonicalMediaId(b);
+  return Boolean(ca && cb && ca === cb);
+};
 
 export const DEFAULT_GUEST_USER: User = {
   id: 'guest_user',
@@ -177,11 +188,13 @@ export default function App() {
   // Validator and permanent URL resolver that preserves all user-uploaded and Firestore posts & reels
   const isRealPost = (p: Post | any): boolean => {
     if (!p || !p.id) return false;
+    if (moderationService.isPermanentlyDeleted(String(p.id))) return false;
     return true;
   };
 
   const isRealReel = (r: Reel | any): boolean => {
     if (!r || !r.id) return false;
+    if (moderationService.isPermanentlyDeleted(String(r.id))) return false;
     return true;
   };
 
@@ -722,7 +735,8 @@ export default function App() {
       const customEvt = e as CustomEvent<{ postId: string; mediaUrl: string; downloadURL?: string }>;
       const { postId, mediaUrl, downloadURL } = customEvt.detail || {};
       if (!postId || !mediaUrl) return;
-      const cleanId = postId.replace(/^reel-/, '').replace(/^post-/, '');
+      if (moderationService.isPermanentlyDeleted(postId)) return;
+      const cleanId = getCanonicalMediaId(postId);
       const validUrl = mediaUrl || downloadURL;
 
       setPosts((prev) =>
@@ -847,8 +861,10 @@ export default function App() {
     });
 
     localUploads.forEach((up) => {
-      if (!postMap.has(up.id)) {
-        const cleanId = up.id.replace(/^reel-/, '');
+      if (!up || !up.id || moderationService.isPermanentlyDeleted(up.id)) return;
+      const cleanId = getCanonicalMediaId(up.id);
+      const alreadyExists = Array.from(postMap.values()).some((p) => isSameMediaId(p.id, up.id));
+      if (!alreadyExists) {
         const isLiked = userLikedSet.has(up.id) || userLikedSet.has(cleanId) || Boolean(up.isLiked);
         postMap.set(up.id, {
           ...up,
@@ -858,7 +874,9 @@ export default function App() {
       }
     });
 
-    const finalPosts = Array.from(new Map(Array.from(postMap.values()).map((p) => [p.id, p])).values());
+    const finalPosts = Array.from(new Map(Array.from(postMap.values()).map((p) => [p.id, p])).values()).filter(
+      (p) => !moderationService.isPermanentlyDeleted(p.id)
+    );
     finalPosts.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
     setPosts(finalPosts);
 
@@ -928,8 +946,8 @@ export default function App() {
       'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
     const addReelIfUnique = (r: Reel) => {
-      if (!r || !r.id) return;
-      const cleanId = String(r.id).replace(/^reel-/, '').replace(/^post-/, '').trim();
+      if (!r || !r.id || moderationService.isPermanentlyDeleted(r.id)) return;
+      const cleanId = getCanonicalMediaId(r.id);
       const rawId = String(r.id).trim();
       const vUrl = String(r.videoUrl || r.downloadURL || '').trim();
 
@@ -961,7 +979,9 @@ export default function App() {
     // Then add mapped video reels
     mappedReels.forEach(addReelIfUnique);
 
-    const finalReels = Array.from(new Set(reelMap.values()));
+    const finalReels = Array.from(new Set(reelMap.values())).filter(
+      (r) => !moderationService.isPermanentlyDeleted(r.id)
+    );
     finalReels.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
     setReels(finalReels);
   };
@@ -1094,11 +1114,12 @@ export default function App() {
     try {
       safeSetItem('ig_current_user', JSON.stringify(currentUser));
       if (currentUser.id) {
-        const postsToSync = currentUser.userPosts || currentUser.posts || [];
-        if (postsToSync.length > 0) {
-          safeSetItem(`ig_user_posts_${currentUser.id}`, JSON.stringify(postsToSync));
+        const postsToSync = (currentUser.userPosts || currentUser.posts || []).filter(
+          (p) => p && p.id && !moderationService.isPermanentlyDeleted(p.id)
+        );
+        safeSetItem(`ig_user_posts_${currentUser.id}`, JSON.stringify(postsToSync));
+        if (currentUser.username) {
           safeSetItem(`ig_user_posts_${currentUser.username}`, JSON.stringify(postsToSync));
-          safeSetItem('jhalak_uploaded_posts_v1', JSON.stringify(postsToSync));
         }
       }
     } catch {
@@ -1822,54 +1843,120 @@ export default function App() {
     showToast('Post reports reset. Post restored to public visibility. ✅');
   };
 
-  const handleAdminDeletePostPermanently = (id: string) => {
-    moderationService.deletePostPermanently(id);
-    deletePostFromFirestore(id).catch(() => {});
-    setPosts((prev) => prev.filter((p) => p.id !== id));
-    setReels((prev) => prev.filter((r) => r.id !== id));
-    setBlockedVersion((v) => v + 1);
-    showToast('Post permanently deleted from Firestore & Jhalak. 🗑️');
-  };
-
-  const handleDeletePost = (postId: string) => {
+  const purgeDeletedPostEverywhere = (postId: string, toastText: string) => {
     if (!postId) return;
+    const cleanId = getCanonicalMediaId(postId);
+    const idVariants = new Set(
+      [postId, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean)
+    );
+    const matchesTarget = (item: any) =>
+      Boolean(item && item.id && (idVariants.has(item.id) || isSameMediaId(item.id, postId)));
 
-    // 1. Immediately remove from active state synchronously
-    setPosts((prev) => prev.filter((p) => p.id !== postId));
-    setReels((prev) => prev.filter((r) => r.id !== postId));
+    // 1. Tombstone permanently across all ID variants first so listeners/memos never resurrect it
+    try {
+      moderationService.deletePostPermanently(postId);
+    } catch {}
+
+    // 2. Immediately remove from active feed & reels state synchronously
+    setPosts((prev) => prev.filter((p) => !matchesTarget(p)));
+    setReels((prev) => prev.filter((r) => !matchesTarget(r)));
     setBlockedVersion((v) => v + 1);
 
-    // 2. Clear from all possible localStorage stores
+    // 3. Clear from ALL localStorage post/reel/profile/comment/view caches
     try {
-      const targetUserId = currentUser?.id || '';
-      const targetUsername = currentUser?.username || '';
-      const keysToClean = [
-        `ig_user_posts_${targetUserId}`,
-        `ig_user_posts_${targetUsername}`,
-        'ig_user_posts_user-me',
-        'ig_user_posts_brijmohan',
-        'ig_user_posts_brijmohan83097',
+      const arrayKeys = new Set<string>([
         'jhalak_uploaded_posts_v1',
         'jhalak_uploaded_reels_v1',
         'ig_posts',
         'ig_feed_posts',
-      ];
-      keysToClean.forEach((k) => {
-        const stored = localStorage.getItem(k);
-        if (stored) {
-          try {
-            const parsed = JSON.parse(stored);
-            if (Array.isArray(parsed)) {
-              localStorage.setItem(k, JSON.stringify(parsed.filter((p: any) => p && p.id !== postId)));
-            }
-          } catch {}
+        'ig_reels',
+        'ig_explore_posts',
+        'ig_saved_posts',
+      ]);
+      const profileObjectKeys = new Set<string>(['ig_current_user']);
+
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key) continue;
+        if (key.startsWith('ig_user_posts_')) {
+          arrayKeys.add(key);
+        } else if (key.startsWith('ig_user_profile_')) {
+          profileObjectKeys.add(key);
         }
+      }
+
+      arrayKeys.forEach((k) => {
+        const stored = localStorage.getItem(k);
+        if (!stored) return;
+        try {
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed)) {
+            const filtered = parsed.filter((p: any) => p && !matchesTarget(p));
+            safeSetItem(k, JSON.stringify(filtered));
+          }
+        } catch {}
       });
+
+      profileObjectKeys.forEach((k) => {
+        const stored = localStorage.getItem(k);
+        if (!stored) return;
+        try {
+          const parsed = JSON.parse(stored);
+          if (parsed && typeof parsed === 'object') {
+            const nextPosts = Array.isArray(parsed.posts)
+              ? parsed.posts.filter((p: any) => p && !matchesTarget(p))
+              : parsed.posts;
+            const nextUserPosts = Array.isArray(parsed.userPosts)
+              ? parsed.userPosts.filter((p: any) => p && !matchesTarget(p))
+              : parsed.userPosts;
+            const countSource = Array.isArray(nextUserPosts)
+              ? nextUserPosts
+              : Array.isArray(nextPosts)
+              ? nextPosts
+              : [];
+            safeSetItem(
+              k,
+              JSON.stringify({
+                ...parsed,
+                posts: nextPosts,
+                userPosts: nextUserPosts,
+                postsCount: Array.isArray(nextUserPosts) || Array.isArray(nextPosts)
+                  ? Math.max(0, countSource.length)
+                  : parsed.postsCount,
+              })
+            );
+          }
+        } catch {}
+      });
+
+      idVariants.forEach((variant) => {
+        try {
+          localStorage.removeItem(`ig_comments_${variant}`);
+        } catch {}
+      });
+
+      const viewsRaw = localStorage.getItem('jhalak_reel_views_v1');
+      if (viewsRaw) {
+        try {
+          const viewsMap = JSON.parse(viewsRaw);
+          if (viewsMap && typeof viewsMap === 'object') {
+            idVariants.forEach((variant) => {
+              delete viewsMap[variant];
+            });
+            safeSetItem('jhalak_reel_views_v1', JSON.stringify(viewsMap));
+          }
+        } catch {}
+      }
     } catch {}
 
-    // 3. Immediately update currentUser posts and postsCount
+    // 4. Immediately update currentUser and selectedProfileUser posts & counts
     setCurrentUser((prev) => {
-      const updatedUserPosts = (prev.userPosts || prev.posts || []).filter((p) => p.id !== postId);
+      const baseList = Array.isArray(prev.userPosts)
+        ? prev.userPosts
+        : Array.isArray(prev.posts)
+        ? prev.posts
+        : [];
+      const updatedUserPosts = baseList.filter((p) => !matchesTarget(p));
       return {
         ...prev,
         postsCount: Math.max(0, updatedUserPosts.length),
@@ -1878,26 +1965,68 @@ export default function App() {
       };
     });
 
-    // 4. Immediately close any open full screen viewer or post detail modal
-    if (selectedPostDetail && selectedPostDetail.id === postId) {
+    setSelectedProfileUser((prev) => {
+      if (!prev) return prev;
+      const nextPosts = Array.isArray(prev.posts)
+        ? prev.posts.filter((p) => !matchesTarget(p))
+        : prev.posts;
+      const nextUserPosts = Array.isArray(prev.userPosts)
+        ? prev.userPosts.filter((p) => !matchesTarget(p))
+        : prev.userPosts;
+      const countSource = Array.isArray(nextUserPosts)
+        ? nextUserPosts
+        : Array.isArray(nextPosts)
+        ? nextPosts
+        : null;
+      return {
+        ...prev,
+        posts: nextPosts,
+        userPosts: nextUserPosts,
+        postsCount: countSource ? countSource.length : Math.max(0, (prev.postsCount || 0) - 1),
+      };
+    });
+
+    // 5. Immediately close or update any open full screen viewer or post detail modal
+    if (selectedPostDetail && matchesTarget(selectedPostDetail)) {
       setSelectedPostDetail(null);
     }
     if (fullScreenViewerState) {
-      setFullScreenViewerState(null);
+      const remainingViewerPosts = fullScreenViewerState.posts.filter((p) => !matchesTarget(p));
+      if (remainingViewerPosts.length === 0 || isSameMediaId(fullScreenViewerState.initialPostId, postId)) {
+        setFullScreenViewerState(null);
+      } else {
+        setFullScreenViewerState({
+          ...fullScreenViewerState,
+          posts: remainingViewerPosts,
+        });
+      }
     }
 
-    // 5. Update moderation service state
-    try {
-      moderationService.deletePostPermanently(postId);
-    } catch {}
+    // 6. Clean up IndexedDB blob cache & server uploaded media file
+    deleteMediaFromIndexedDB(postId).catch(() => {});
+    if (cleanId || postId) {
+      fetch(`/api/media/${encodeURIComponent(cleanId || postId)}`, { method: 'DELETE' }).catch(() => {});
+    }
 
-    // 6. Safe background Firestore permanent deletion
+    // 7. Permanent Cloud Firestore deletion + decrement user post count
     deletePostFromFirestore(postId).catch(() => {});
     if (currentUser?.id) {
       decrementUserPostsCount(currentUser.id).catch(() => {});
     }
 
-    showToast('Post removed successfully. 🗑️');
+    try {
+      window.dispatchEvent(new CustomEvent('jhalak:post_deleted', { detail: { postId, cleanId } }));
+    } catch {}
+
+    showToast(toastText);
+  };
+
+  const handleAdminDeletePostPermanently = (id: string) => {
+    purgeDeletedPostEverywhere(id, 'Post permanently deleted from Firestore & Jhalak. 🗑️');
+  };
+
+  const handleDeletePost = (postId: string) => {
+    purgeDeletedPostEverywhere(postId, 'Post removed successfully. 🗑️');
   };
 
   const handleUpdatePostPrivacy = async (postId: string, privacy: 'public' | 'private') => {
@@ -2312,30 +2441,7 @@ export default function App() {
       }
     }
 
-    // 1.5s top progress bar on post with green checkmark
-    setTopUploadBar({
-      progress: 20,
-      completed: false,
-      title: newReel ? 'Publishing Reel...' : 'Publishing Post...',
-    });
-    const DURATION = 1500;
-    const intervalTime = 30;
-    const startTime = Date.now();
-
-    const timer = setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      const progress = Math.min(100, Math.round((elapsed / DURATION) * 100));
-
-      if (elapsed >= DURATION) {
-        clearInterval(timer);
-        setTopUploadBar({ progress: 100, completed: true, title: 'Posted successfully!' });
-        setTimeout(() => {
-          setTopUploadBar(null);
-        }, 1200);
-      } else {
-        setTopUploadBar((prev) => (prev ? { ...prev, progress } : null));
-      }
-    }, intervalTime);
+    setTopUploadBar(null);
 
     if (newPost.mediaType === 'video' && newReel) {
       setTargetReelId(stampedPost.id);
@@ -3080,8 +3186,8 @@ export default function App() {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           parsed.forEach((p: Post) => {
-            if (p && p.id && isMatchingAppUser(p)) {
-              postMap.set(p.id, p);
+            if (p && p.id && !moderationService.isPermanentlyDeleted(p.id) && isMatchingAppUser(p)) {
+              postMap.set(getCanonicalMediaId(p.id) || p.id, p);
             }
           });
         }
@@ -3093,8 +3199,9 @@ export default function App() {
         const parsedAll = JSON.parse(rawAll);
         if (Array.isArray(parsedAll)) {
           parsedAll.forEach((p: Post) => {
-            if (p && p.id && isMatchingAppUser(p)) {
-              postMap.set(p.id, p);
+            if (p && p.id && !moderationService.isPermanentlyDeleted(p.id) && isMatchingAppUser(p)) {
+              const key = getCanonicalMediaId(p.id) || p.id;
+              if (!postMap.has(key)) postMap.set(key, p);
             }
           });
         }
@@ -3105,22 +3212,26 @@ export default function App() {
 
     // 2. Posts stored directly under current user profile
     (currentUser.userPosts || currentUser.posts || []).forEach((p) => {
-      if (p && p.id && isMatchingAppUser(p) && !postMap.has(p.id)) {
-        postMap.set(p.id, p);
+      if (p && p.id && !moderationService.isPermanentlyDeleted(p.id) && isMatchingAppUser(p)) {
+        const key = getCanonicalMediaId(p.id) || p.id;
+        if (!postMap.has(key)) {
+          postMap.set(key, p);
+        }
       }
     });
 
     // 3. Current active posts matching user ID or username
     posts.forEach((p) => {
-      if (isMatchingAppUser(p)) {
-        if (!postMap.has(p.id)) {
-          postMap.set(p.id, p);
+      if (p && p.id && !moderationService.isPermanentlyDeleted(p.id) && isMatchingAppUser(p)) {
+        const key = getCanonicalMediaId(p.id) || p.id;
+        if (!postMap.has(key)) {
+          postMap.set(key, p);
         }
       }
     });
 
     return Array.from(postMap.values()).sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
-  }, [posts, currentUser]);
+  }, [posts, currentUser, blockedVersion]);
 
   const selectedUserPosts = useMemo(() => {
     if (!selectedProfileUser) return [];
@@ -3135,22 +3246,25 @@ export default function App() {
     const postMap = new Map<string, Post>();
 
     posts.forEach((p) => {
+      if (!p || !p.id || moderationService.isPermanentlyDeleted(p.id)) return;
       const pUsername = (p.username || '').replace(/^@/, '').toLowerCase();
       const pUserId = (p.userId || '').toLowerCase();
       if ((pUsername && pUsername === targetUsername) || (targetId && pUserId === targetId)) {
         if (isViewingSelf || (p.privacy !== 'private' && !p.isPrivate)) {
-          postMap.set(p.id, p);
+          postMap.set(getCanonicalMediaId(p.id) || p.id, p);
         }
       }
     });
 
     reels.forEach((r) => {
+      if (!r || !r.id || moderationService.isPermanentlyDeleted(r.id)) return;
       const rUsername = (r.username || '').replace(/^@/, '').toLowerCase();
       const rUserId = (r.userId || '').toLowerCase();
       if ((rUsername && rUsername === targetUsername) || (targetId && rUserId === targetId)) {
         if (isViewingSelf || (r.privacy !== 'private' && !r.isPrivate)) {
-          if (!postMap.has(r.id)) {
-            postMap.set(r.id, {
+          const key = getCanonicalMediaId(r.id) || r.id;
+          if (!postMap.has(key)) {
+            postMap.set(key, {
               id: r.id,
               userId: r.userId,
               username: r.username,
@@ -3188,7 +3302,7 @@ export default function App() {
     });
 
     return Array.from(postMap.values()).sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
-  }, [selectedProfileUser, currentUser, posts, reels]);
+  }, [selectedProfileUser, currentUser, posts, reels, blockedVersion]);
 
   const savedPosts = posts.filter((p) => p.isSaved);
   const totalUnreadMessages = conversations.reduce((acc, c) => acc + c.unreadCount, 0);

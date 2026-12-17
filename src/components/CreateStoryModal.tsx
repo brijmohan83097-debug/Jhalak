@@ -14,15 +14,26 @@ import {
   Link2,
 } from 'lucide-react';
 import { SupportedLanguage, translations } from '../translations';
-import { User } from '../types';
+import { User, Post } from '../types';
 import { CameraModal } from './CameraModal';
 import { compressImage } from '../utils/imageCompressor';
 import {
   compressVideo,
   validateVideoFileSize,
+  validateVideoDuration,
   formatBytes,
+  formatDurationLabel,
   MAX_VIDEO_UPLOAD_SIZE_BYTES,
+  MAX_VIDEO_UPLOAD_DURATION_SEC,
 } from '../utils/videoCompressor';
+import {
+  StepUploadProgress,
+  runStepByStepMediaUpload,
+  isSupportedVideoFile,
+  isSupportedImageFile,
+  validateImageFile,
+} from '../utils/mediaUploadHelper';
+import { StepUploadProgressOverlay } from './StepUploadProgressOverlay';
 import {
   uploadMediaToStorage,
   verifyFirebaseConfig,
@@ -91,6 +102,10 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
     message: string;
     code?: string;
   } | null>(null);
+  const [isValidatingMedia, setIsValidatingMedia] = useState(false);
+  const [isUploadingStory, setIsUploadingStory] = useState(false);
+  const [uploadStepProgress, setUploadStepProgress] = useState<StepUploadProgress | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeObjectUrlRef = useRef<string | null>(null);
@@ -119,13 +134,34 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     setStorageWarning(null);
     setVideoAlert(null);
 
-    const isVideo = file.type.startsWith('video');
-    setMediaType(isVideo ? 'video' : 'image');
+    if (file.size === 0) {
+      setVideoAlert({
+        title: 'Invalid or Empty File',
+        message: 'Selected file is empty (0 bytes) and cannot be uploaded.',
+        details: 'Kripya ek valid photo ya <= 60s video select karein.',
+        type: 'error',
+      });
+      return;
+    }
+
+    const isVideo = isSupportedVideoFile(file);
+    const isImage = isSupportedImageFile(file);
+
+    if (!isVideo && !isImage) {
+      setVideoAlert({
+        title: 'Invalid File Type',
+        message: `"${file.name}" ek supported video ya image file nahi hai.`,
+        details: 'Supported formats: MP4, WebM, MOV (max 60s) ya JPG, PNG, WebP.',
+        type: 'error',
+      });
+      return;
+    }
 
     // Revoke any previous preview URL
     if (activeObjectUrlRef.current) {
@@ -136,7 +172,6 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
     }
 
     if (isVideo) {
-      // 1. Initial size validation against 100MB limit
       const validation = validateVideoFileSize(file, MAX_VIDEO_UPLOAD_SIZE_BYTES);
       if (!validation.valid) {
         setVideoAlert({
@@ -148,12 +183,41 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
         return;
       }
 
+      setIsValidatingMedia(true);
+      let durationCheck: Awaited<ReturnType<typeof validateVideoDuration>>;
+      try {
+        durationCheck = await validateVideoDuration(file, MAX_VIDEO_UPLOAD_DURATION_SEC);
+      } finally {
+        setIsValidatingMedia(false);
+      }
+
+      if (!durationCheck.valid) {
+        const isTooLong = durationCheck.reason === 'too_long';
+        const durLabel = durationCheck.duration > 0 ? formatDurationLabel(durationCheck.duration) : '';
+        setVideoAlert({
+          title: isTooLong ? 'Video 60 Seconds Se Zyada Lamba Hai' : 'Invalid / Corrupted Video File',
+          message:
+            durationCheck.error ||
+            (isTooLong
+              ? `Yeh video ${durLabel} ka hai. Story/Reels ke liye max limit 60 seconds hai.`
+              : 'Yeh video file corrupted hai ya browser mein decode nahi ho pa rahi.'),
+          details: isTooLong
+            ? 'Kripya 60 seconds se kam length ka video select karein.'
+            : 'Kripya ek valid MP4, WebM ya MOV video chunein.',
+          type: 'error',
+        });
+        setPendingFile(null);
+        setMediaUrl('');
+        return;
+      }
+
+      setMediaType('video');
       setPendingFile(file);
       const objUrl = URL.createObjectURL(file);
       activeObjectUrlRef.current = objUrl;
       setMediaUrl(objUrl);
 
-      // 2. Automatic client-side video compression to 720p with optimized bitrate
+      // Automatic client-side video compression to 720p with optimized bitrate
       const abortCtrl = new AbortController();
       compressionAbortRef.current = abortCtrl;
       setVideoCompression({
@@ -198,20 +262,27 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
           setMediaUrl('');
         } else {
           setPendingFile(file);
-          setVideoAlert({
-            title: 'Compression Notice',
-            message: `Using original video (${formatBytes(file.size)}): ${compErr?.message || 'Compression skipped'}. File is within the 100MB limit.`,
-            type: 'warning',
-          });
         }
       } finally {
         setVideoCompression(null);
         compressionAbortRef.current = null;
       }
     } else {
+      setIsValidatingMedia(true);
+      const imgCheck = await validateImageFile(file);
+      setIsValidatingMedia(false);
+      if (!imgCheck.valid) {
+        setVideoAlert({
+          title: 'Invalid Image File',
+          message: imgCheck.error || 'Selected image file is corrupted or unsupported.',
+          type: 'error',
+        });
+        return;
+      }
+
+      setMediaType('image');
       setPendingFile(file);
       try {
-        // Automatically compress image for fast upload
         const compressed = await compressImage(file, 1080, 1080, 0.75);
         setMediaUrl(compressed);
       } catch {
@@ -231,26 +302,98 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
     setUrlInput('');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mediaUrl) return;
+    if (!mediaUrl || isUploadingStory) return;
 
-    const finalMediaUrl = mediaUrl;
-
-    const addFn = onAddStory || onAddSlide;
-    if (addFn) {
-      addFn(finalMediaUrl, mediaType, caption.trim());
+    if (mediaType === 'video' && pendingFile) {
+      const recheck = await validateVideoDuration(pendingFile, MAX_VIDEO_UPLOAD_DURATION_SEC);
+      if (!recheck.valid) {
+        setVideoAlert({
+          title: recheck.reason === 'too_long' ? 'Video 60 Seconds Se Zyada Lamba Hai' : 'Invalid Video File',
+          message: recheck.error || 'Story video validation fail ho gayi.',
+          type: 'error',
+        });
+        return;
+      }
     }
 
-    // Optional non-blocking background upload (zero retry delay, doesn't block the UI)
-    if (pendingFile) {
-      uploadMediaToStorage(pendingFile, 'stories').catch(() => {});
-    }
+    setIsUploadingStory(true);
+    const abortCtrl = new AbortController();
+    uploadAbortRef.current = abortCtrl;
+    const storyId = `story-${Date.now()}`;
+    const ext = mediaType === 'video' ? (pendingFile?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
 
-    setMediaUrl('');
-    setCaption('');
-    setPendingFile(null);
-    onClose();
+    try {
+      const storyPostShell: Post = {
+        id: storyId,
+        userId: currentUser?.id || 'me',
+        username: currentUser?.username || 'creator',
+        userAvatar: currentUser?.avatar || '',
+        mediaUrl,
+        downloadURL: mediaUrl,
+        thumbnailUrl: mediaUrl,
+        mediaType,
+        caption: caption.trim() || 'Story',
+        tags: [],
+        likesCount: 0,
+        isLiked: false,
+        isSaved: false,
+        comments: [],
+        timestamp: 'Just now',
+        createdAt: Date.now(),
+      };
+
+      const result = await runStepByStepMediaUpload({
+        post: storyPostShell,
+        file: pendingFile,
+        isVideo: mediaType === 'video',
+        skipFirestoreSave: true,
+        uploadFolder: 'stories',
+        signal: abortCtrl.signal,
+        onProgress: (p) => setUploadStepProgress(p),
+      });
+
+      if (result.cancelled) {
+        setUploadStepProgress(null);
+        setIsUploadingStory(false);
+        return;
+      }
+
+      if (!result.success || result.error) {
+        setUploadStepProgress(null);
+        setIsUploadingStory(false);
+        setVideoAlert({
+          title: 'Story Upload Failed',
+          message: result.error || 'Story upload poora nahi ho saka.',
+          type: 'error',
+        });
+        return;
+      }
+
+      const finalMediaUrl = result.mediaUrl || mediaUrl;
+      const addFn = onAddStory || onAddSlide;
+      if (addFn) {
+        addFn(finalMediaUrl, mediaType, caption.trim());
+      }
+
+      setUploadStepProgress(null);
+      setIsUploadingStory(false);
+      setMediaUrl('');
+      setCaption('');
+      setPendingFile(null);
+      onClose();
+    } catch (err: any) {
+      setUploadStepProgress(null);
+      setIsUploadingStory(false);
+      setVideoAlert({
+        title: 'Story Upload Failed',
+        message: err?.message || 'Story upload poora nahi ho saka. Kripya dobara koshish karein.',
+        type: 'error',
+      });
+    } finally {
+      uploadAbortRef.current = null;
+    }
   };
 
   return (
@@ -302,6 +445,30 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
               </div>
             </div>
           </div>
+        )}
+
+        {/* Validation Spinner */}
+        {isValidatingMedia && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
+            <div className="bg-neutral-900 border border-white/15 rounded-2xl px-6 py-4 text-center text-white shadow-2xl">
+              <RefreshCw className="w-7 h-7 text-sky-400 animate-spin mx-auto mb-2" />
+              <p className="text-xs font-bold">Media check ho raha hai...</p>
+              <p className="text-[11px] text-neutral-400 mt-0.5">Format aur 60s duration verify ho rahi hai</p>
+            </div>
+          </div>
+        )}
+
+        {/* Step-by-step Story Upload Progress Overlay */}
+        {uploadStepProgress && (
+          <StepUploadProgressOverlay
+            progress={uploadStepProgress}
+            isVideo={mediaType === 'video'}
+            onCancel={() => {
+              if (uploadAbortRef.current) {
+                uploadAbortRef.current.abort();
+              }
+            }}
+          />
         )}
 
         {/* Automatic 720p Video Compression Progress Indicator */}
@@ -576,10 +743,11 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
             <div className="pt-2">
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 text-white font-semibold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2 cursor-pointer"
+                disabled={isUploadingStory}
+                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 disabled:opacity-60 text-white font-semibold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Sparkles className="w-4 h-4" />
-                <span>Share to Your Story</span>
+                <span>{isUploadingStory ? 'Uploading Step-by-Step...' : 'Share to Your Story'}</span>
               </button>
             </div>
           )}

@@ -1031,6 +1031,7 @@ export async function checkAndIncrementDailyUpload(
  * Save Post document to Firestore /posts/{postId}
  */
 export async function savePostToFirestore(post: Post): Promise<void> {
+  if (!post?.id || moderationService.isPermanentlyDeleted(post.id)) return;
   const path = `posts/${post.id}`;
   try {
     const postRef = doc(db, 'posts', post.id);
@@ -1162,9 +1163,13 @@ export async function loadUserPostsFromFirestore(
           : false;
 
         if (isMatch) {
+          const resolvedId = (raw.id && String(raw.id).trim().length > 0) ? String(raw.id) : docSnap.id;
+          if (moderationService.isPermanentlyDeleted(resolvedId) || moderationService.isPermanentlyDeleted(docSnap.id)) {
+            return;
+          }
           const d: Post = {
             ...(raw as any),
-            id: (raw.id && String(raw.id).trim().length > 0) ? String(raw.id) : docSnap.id,
+            id: resolvedId,
             comments: Array.isArray(raw.comments) ? raw.comments : [],
             likedBy: Array.isArray(raw.likedBy) ? raw.likedBy : [],
             privacy: raw.privacy || (raw.isPrivate ? 'private' : 'public'),
@@ -1200,9 +1205,13 @@ export function subscribeToFirestorePosts(callback: (posts: Post[]) => void) {
         snapshot.forEach((docSnap) => {
           const raw = docSnap.data();
           if (raw) {
+            const resolvedId = (raw.id && String(raw.id).trim().length > 0) ? String(raw.id) : docSnap.id;
+            if (moderationService.isPermanentlyDeleted(resolvedId) || moderationService.isPermanentlyDeleted(docSnap.id)) {
+              return;
+            }
             const d: Post = {
               ...(raw as any),
-              id: (raw.id && String(raw.id).trim().length > 0) ? String(raw.id) : docSnap.id,
+              id: resolvedId,
             };
             if (!Array.isArray(d.comments)) {
               d.comments = [];
@@ -1246,9 +1255,13 @@ export async function loadPostsFromFirestore(): Promise<Post[]> {
     snapshot.forEach((docSnap) => {
       const raw = docSnap.data();
       if (raw) {
+        const resolvedId = (raw.id && String(raw.id).trim().length > 0) ? String(raw.id) : docSnap.id;
+        if (moderationService.isPermanentlyDeleted(resolvedId) || moderationService.isPermanentlyDeleted(docSnap.id)) {
+          return;
+        }
         const d: Post = {
           ...(raw as any),
-          id: (raw.id && String(raw.id).trim().length > 0) ? String(raw.id) : docSnap.id,
+          id: resolvedId,
         };
         if (!Array.isArray(d.comments)) {
           d.comments = [];
@@ -1734,15 +1747,44 @@ export async function loadFollowingListFromFirestore(userId: string, username?: 
 }
 
 /**
- * Permanently delete post document from Firestore /posts/{postId}
+ * Permanently delete post document from Firestore /posts/{postId} across all ID prefix variants
  */
 export async function deletePostFromFirestore(postId: string): Promise<boolean> {
   if (!postId) return false;
-  const rawId = postId.replace(/^reel-/, '');
-  const candidateIds = Array.from(new Set([postId, rawId, `reel-${rawId}`]));
+  const raw = String(postId).trim();
+  const cleanId = raw.replace(/^(?:reel|post)-/i, '').trim();
+  const candidateIds = Array.from(
+    new Set([raw, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean))
+  );
   let anyDeleted = false;
+  const deletedDocPaths = new Set<string>();
 
+  // 1. Delete any Firestore documents whose `id` field matches any canonical variant (catches auto-IDs or mismatched prefixes)
+  try {
+    const postsCol = collection(db, 'posts');
+    const q = query(postsCol, where('id', 'in', candidateIds.slice(0, 10)));
+    const snap = await getDocs(q);
+    for (const docSnap of snap.docs) {
+      const path = `posts/${docSnap.id}`;
+      try {
+        await deleteDoc(docSnap.ref);
+        deletedDocPaths.add(docSnap.id);
+        anyDeleted = true;
+      } catch (error) {
+        try {
+          handleFirestoreError(error, OperationType.DELETE, path);
+        } catch {
+          // Handled silently
+        }
+      }
+    }
+  } catch {
+    // Fallback to direct doc ref deletions below
+  }
+
+  // 2. Delete direct document refs by candidate doc ID
   for (const id of candidateIds) {
+    if (deletedDocPaths.has(id)) continue;
     const path = `posts/${id}`;
     try {
       const postRef = doc(db, 'posts', id);

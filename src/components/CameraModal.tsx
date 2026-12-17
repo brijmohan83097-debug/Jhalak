@@ -58,8 +58,24 @@ import { CURATED_ROYALTY_FREE_TRACKS } from '../services/audioApiService';
 import { ReelsAudioSelector } from './ReelsAudioSelector';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 import { saveBlobToIndexedDB, registerActiveMediaBlob } from '../utils/persistentMediaStore';
-import { createPhotoFallbackDataUrl } from '../utils/imageCompressor';
+import { createPhotoFallbackDataUrl, generateVideoThumbnail } from '../utils/imageCompressor';
 import { uploadMediaToStorage, savePostToFirestore } from '../services/firebase';
+import {
+  MAX_VIDEO_UPLOAD_DURATION_SEC,
+  MAX_VIDEO_UPLOAD_SIZE_BYTES,
+  validateVideoDuration,
+  validateVideoFileSize,
+  formatBytes,
+  formatDurationLabel,
+} from '../utils/videoCompressor';
+import {
+  StepUploadProgress,
+  runStepByStepMediaUpload,
+  isSupportedVideoFile,
+  isSupportedImageFile,
+  validateImageFile,
+} from '../utils/mediaUploadHelper';
+import { StepUploadProgressOverlay } from './StepUploadProgressOverlay';
 
 export type CameraMode = 'POST' | 'STORY' | 'REEL' | 'LIVE';
 
@@ -589,6 +605,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   });
   const [alsoShareToFeed, setAlsoShareToFeed] = useState(true);
   const [isSharing, setIsSharing] = useState(false);
+  const [isValidatingMedia, setIsValidatingMedia] = useState(false);
+  const [mediaValidationError, setMediaValidationError] = useState<{
+    title: string;
+    message: string;
+    details?: string;
+  } | null>(null);
+  const [uploadStepProgress, setUploadStepProgress] = useState<StepUploadProgress | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   // Dragging overlay support
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
@@ -1840,13 +1864,38 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setStickerOverlays((prev) => prev.filter((item) => item.id !== id));
   };
 
-  // Final Publish Handler
-  const handleFinalPublish = () => {
+  // Final Publish Handler (Step-by-step upload & processing; never shows immediate "done")
+  const handleFinalPublish = async () => {
     if (isSharing) return;
-    setIsSharing(true);
 
     const now = Date.now();
     const isVideo = !!recordedVideoUrl;
+
+    // Enforce 60s max duration safeguard before starting upload
+    if (isVideo) {
+      const effectiveDur = Math.max(
+        0,
+        trimEnd > trimStart ? trimEnd - trimStart : actualRecordedDurationRef.current || videoDuration || 0
+      );
+      if (effectiveDur > MAX_VIDEO_UPLOAD_DURATION_SEC + 0.1) {
+        setMediaValidationError({
+          title: 'Video 60 Second Se Zyada Hai',
+          message: `Selected video (${formatDurationLabel(effectiveDur)}) 60 seconds limit se zyada hai.`,
+          details: 'Jhalak Reels par maximum 60 seconds tak ka video hi upload ho sakta hai. Kripya video ko 60s ke andar trim karein.',
+        });
+        return;
+      }
+      if (!recordedVideoBlob && !recordedVideoUrl) {
+        setMediaValidationError({
+          title: 'Invalid Video File',
+          message: 'Video file missing or unreadable hai. Kripya dobara valid video select karein.',
+        });
+        return;
+      }
+    }
+
+    setIsSharing(true);
+
     const newPostId = `post-cam-${now}`;
     const ext = recordedVideoBlob?.type?.includes('webm') ? 'webm' : 'mp4';
     const finalFilename = `${newPostId}.${ext}`;
@@ -1857,35 +1906,32 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
     const initialPlayableUrl = isVideo
       ? recordedVideoUrl || serverStreamUrl || STANDARD_REEL_VIDEO_URL
-      : capturedPhotoUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800';
+      : capturedPhotoUrl || createPhotoFallbackDataUrl(postCaption || 'Jhalak Post 📸');
 
     const mediaUrl = initialPlayableUrl;
     const author = currentUser || {
       id: 'current_user',
       username: 'bhojpuri_creator',
       name: 'Bhojpuri Creator',
-      avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150',
+      avatar: 'https://api.dicebear.com/7.x/initials/svg?seed=Creator',
       bio: '',
       postsCount: 0,
       followersCount: 0,
       followingCount: 0,
     };
 
-    // Save to in-memory active cache & local IndexedDB for immediate offline/reload playback
-    if (isVideo && recordedVideoBlob) {
-      registerActiveMediaBlob(newPostId, recordedVideoBlob);
-      registerActiveMediaBlob(`reel-${newPostId}`, recordedVideoBlob);
-      saveBlobToIndexedDB(newPostId, recordedVideoBlob).catch(() => {});
-      saveBlobToIndexedDB(`reel-${newPostId}`, recordedVideoBlob).catch(() => {});
-    } else if (!isVideo && capturedPhotoBlob) {
-      registerActiveMediaBlob(newPostId, capturedPhotoBlob);
-      saveBlobToIndexedDB(newPostId, capturedPhotoBlob).catch(() => {});
-    }
-
     // If STORY mode: directly add to stories
     if (mode === 'STORY' && onAddStory) {
+      if (isVideo && recordedVideoBlob) {
+        registerActiveMediaBlob(newPostId, recordedVideoBlob);
+        saveBlobToIndexedDB(newPostId, recordedVideoBlob).catch(() => {});
+      } else if (!isVideo && capturedPhotoBlob) {
+        registerActiveMediaBlob(newPostId, capturedPhotoBlob);
+        saveBlobToIndexedDB(newPostId, capturedPhotoBlob).catch(() => {});
+      }
       onAddStory(mediaUrl, isVideo ? 'video' : 'image', postCaption || 'Story moment 🌟');
       if (onShowToast) onShowToast('Story added successfully! 🌟');
+      setIsSharing(false);
       onClose();
       return;
     }
@@ -1894,7 +1940,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       ? `${selectedAudio.title} • ${selectedAudio.artist || 'Bhojpuri'}`
       : 'Original Audio';
 
-    const effectiveThumbnail = videoThumbnail || mediaUrl;
+    const effectiveThumbnail = videoThumbnail || (!isVideo ? mediaUrl : '');
 
     const newPost: Post = {
       id: newPostId,
@@ -1903,7 +1949,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       userAvatar: author.avatar,
       isVerified: author.isVerified || false,
       mediaUrl: mediaUrl,
-      downloadURL: mediaUrl,
+      downloadURL: serverStreamUrl,
       mediaType: isVideo ? 'video' : 'image',
       thumbnailUrl: effectiveThumbnail,
       caption:
@@ -1959,69 +2005,64 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       };
     }
 
-    // Detached background worker: upload to server disk and Firebase Cloud Storage
-    if (isVideo && recordedVideoBlob) {
-      (async () => {
-        try {
-          const formData = new FormData();
-          formData.append('media', recordedVideoBlob, finalFilename);
-          formData.append('filename', finalFilename);
-          formData.append('postId', newPostId);
-          fetch(`/api/media/upload?postId=${newPostId}&filename=${finalFilename}`, {
-            method: 'POST',
-            headers: {
-              'X-Post-Id': newPostId,
-              'X-Filename': finalFilename,
-            },
-            body: formData,
-          }).catch(() => {});
+    const abortController = new AbortController();
+    uploadAbortRef.current = abortController;
+    const uploadBlob = isVideo ? recordedVideoBlob : capturedPhotoBlob;
 
-          // Upload to Firebase Cloud Storage for permanent CDN hosting
-          const cloudUrl = await uploadMediaToStorage(
-            recordedVideoBlob,
-            'reels',
-            undefined,
-            newPostId
-          );
+    setUploadStepProgress({
+      step: 'validating',
+      percent: 5,
+      statusText: isVideo ? 'Preparing video upload...' : 'Preparing photo upload...',
+      subText: 'Starting step-by-step verification',
+      elapsedSec: 0,
+      remainingSec: null,
+      loadedBytes: 0,
+      totalBytes: uploadBlob?.size || 0,
+    });
 
-          if (cloudUrl && !cloudUrl.startsWith('blob:') && (cloudUrl.startsWith('http://') || cloudUrl.startsWith('https://'))) {
-            // Update Firestore post
-            savePostToFirestore({
-              ...newPost,
-              mediaUrl: cloudUrl,
-              downloadURL: cloudUrl,
-            }).catch(() => {});
+    const uploadResult = await runStepByStepMediaUpload({
+      post: newPost,
+      file: uploadBlob,
+      isVideo,
+      knownDurationSec: isVideo
+        ? actualRecordedDurationRef.current || videoDuration || undefined
+        : undefined,
+      onProgress: (prog) => setUploadStepProgress(prog),
+      signal: abortController.signal,
+    });
 
-            // Update live state across Feed, Reels, Profile views
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(
-                new CustomEvent('jhalak:media_url_updated', {
-                  detail: { postId: newPostId, mediaUrl: cloudUrl, downloadURL: cloudUrl },
-                })
-              );
-            }
-          }
-        } catch (err) {
-          console.warn('[CameraModal] Cloud storage background upload notice:', err);
-        }
-      })();
-    } else if (!isVideo && capturedPhotoBlob) {
-      try {
-        const photoFilename = `${newPostId}.jpg`;
-        const formData = new FormData();
-        formData.append('media', capturedPhotoBlob, photoFilename);
-        formData.append('filename', photoFilename);
-        formData.append('postId', newPostId);
-        fetch(`/api/media/upload?postId=${newPostId}&filename=${photoFilename}`, {
-          method: 'POST',
-          headers: {
-            'X-Post-Id': newPostId,
-            'X-Filename': photoFilename,
-          },
-          body: formData,
-        }).catch(() => {});
-      } catch {}
+    uploadAbortRef.current = null;
+
+    if (uploadResult.cancelled) {
+      setIsSharing(false);
+      setUploadStepProgress(null);
+      if (onShowToast) onShowToast('Upload cancelled.');
+      return;
     }
+
+    if (!uploadResult.success) {
+      setIsSharing(false);
+      setUploadStepProgress(null);
+      setMediaValidationError({
+        title: 'Video Upload Blocked',
+        message: uploadResult.error || 'Video upload complete nahi ho saka. Kripya valid video (<= 60s) select karein.',
+        details: 'Max duration: 60 seconds • Supported formats: MP4, MOV, WebM (max 100 MB).',
+      });
+      if (onShowToast) {
+        onShowToast(uploadResult.error || 'Upload blocked. Please check your video file.');
+      }
+      return;
+    }
+
+    newPost.mediaUrl = uploadResult.mediaUrl;
+    newPost.downloadURL = uploadResult.downloadURL;
+    if (newReel) {
+      newReel.videoUrl = uploadResult.mediaUrl;
+      newReel.downloadURL = uploadResult.downloadURL;
+    }
+
+    setUploadStepProgress(null);
+    setIsSharing(false);
 
     if (onPostCreated) {
       onPostCreated(newPost, newReel);
@@ -2035,42 +2076,134 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     } else if (isVideo && onCaptureVideo && recordedVideoBlob) {
       onCaptureVideo(
         recordedVideoBlob,
-        mediaUrl,
+        uploadResult.mediaUrl,
         videoThumbnail || undefined,
         effectiveAudio
       );
     } else if (!isVideo && onCapturePhoto && capturedPhotoBlob) {
-      onCapturePhoto(capturedPhotoBlob, mediaUrl, mediaUrl);
+      onCapturePhoto(capturedPhotoBlob, uploadResult.mediaUrl, uploadResult.mediaUrl);
     }
 
     onClose();
   };
 
-  // Gallery fallback picker
-  const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Gallery fallback picker with strict 60s duration & file validity checks
+  const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const isVideo = file.type.startsWith('video/');
-      if (isVideo) {
-        const url = URL.createObjectURL(file);
-        setRecordedVideoBlob(file);
-        setRecordedVideoUrl(url);
-        setEditorView('edit');
-      } else {
-        setCapturedPhotoBlob(file);
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = (reader.result as string) || URL.createObjectURL(file);
-          setCapturedPhotoUrl(dataUrl);
-          setEditorView('edit');
-        };
-        reader.onerror = () => {
-          setCapturedPhotoUrl(URL.createObjectURL(file));
-          setEditorView('edit');
-        };
-        reader.readAsDataURL(file);
-      }
+    e.target.value = '';
+    if (!file) return;
+
+    if (file.size <= 0) {
+      setMediaValidationError({
+        title: 'Invalid File Selected',
+        message: 'Selected file khali ya invalid hai. Kripya ek valid video (<= 60s) ya photo chunein.',
+      });
+      if (onShowToast) onShowToast('⚠️ Invalid or empty file selected.');
+      return;
     }
+
+    const isVideo = isSupportedVideoFile(file);
+    const isImage = !isVideo && isSupportedImageFile(file);
+
+    if (!isVideo && !isImage) {
+      setMediaValidationError({
+        title: 'Unsupported / Invalid File',
+        message: 'Yeh file format supported nahi hai. Sirf valid video (MP4, MOV, WebM) ya photo (JPG, PNG, WebP) select karein.',
+        details: 'Documents, audio-only files, ya corrupted files upload nahi kiye ja sakte.',
+      });
+      if (onShowToast) onShowToast('⚠️ Invalid file format. Please choose a valid video or photo.');
+      return;
+    }
+
+    if (isVideo) {
+      const sizeCheck = validateVideoFileSize(file, MAX_VIDEO_UPLOAD_SIZE_BYTES);
+      if (!sizeCheck.valid) {
+        setMediaValidationError({
+          title: 'Video Size Limit Exceeded (Max 100 MB)',
+          message: sizeCheck.error || `Selected video (${sizeCheck.sizeMB} MB) 100 MB limit se bada hai.`,
+          details: 'Kripya 100 MB se chhota aur 60 seconds tak ka video select karein.',
+        });
+        if (onShowToast) onShowToast(`⚠️ Video (${sizeCheck.sizeMB} MB) exceeds 100 MB limit.`);
+        return;
+      }
+
+      setIsValidatingMedia(true);
+      const durationCheck = await validateVideoDuration(file, MAX_VIDEO_UPLOAD_DURATION_SEC);
+      setIsValidatingMedia(false);
+
+      if (!durationCheck.valid) {
+        const isTooLong = durationCheck.reason === 'too_long';
+        const durLabel = durationCheck.duration > 0 ? formatDurationLabel(durationCheck.duration) : '';
+        setMediaValidationError({
+          title: isTooLong ? 'Video 60 Second Se Zyada Lamba Hai' : 'Invalid / Corrupted Video File',
+          message: isTooLong
+            ? `Aapka video ${durLabel} ka hai. Reels upload karne ke liye maximum 60 seconds ka video allowed hai.`
+            : durationCheck.error || 'Selected video file invalid ya corrupted hai aur play nahi ho sakti.',
+          details: isTooLong
+            ? 'Kripya 60 seconds ya usse kam length ka video select karein.'
+            : 'Kripya ek valid MP4, MOV, ya WebM video file chunein.',
+        });
+        if (onShowToast) {
+          onShowToast(
+            isTooLong
+              ? `⚠️ Video ${durLabel} ka hai — max 60s allowed!`
+              : '⚠️ Invalid ya corrupted video file!'
+          );
+        }
+        return;
+      }
+
+      const validDur = durationCheck.duration > 0 ? durationCheck.duration : 15;
+      actualRecordedDurationRef.current = validDur;
+      setVideoDuration(validDur);
+      setTrimStart(0);
+      setTrimEnd(Math.min(MAX_VIDEO_UPLOAD_DURATION_SEC, validDur));
+
+      const url = URL.createObjectURL(file);
+      setRecordedVideoBlob(file);
+      setRecordedVideoUrl(url);
+      setEditorView('edit');
+
+      generateVideoThumbnail(file, 640, 1140, 0.82)
+        .then((thumb) => {
+          if (thumb && !thumb.startsWith('data:image/svg')) {
+            setVideoThumbnail(thumb);
+          }
+        })
+        .catch(() => {});
+
+      if (onShowToast) {
+        onShowToast(`🎬 Video ready (${formatDurationLabel(validDur)} • ${formatBytes(file.size)})`);
+      }
+      return;
+    }
+
+    // Image validation
+    setIsValidatingMedia(true);
+    const imgCheck = await validateImageFile(file);
+    setIsValidatingMedia(false);
+
+    if (!imgCheck.valid) {
+      setMediaValidationError({
+        title: 'Invalid / Corrupted Image File',
+        message: imgCheck.error || 'Yeh photo file invalid hai. Kripya doosri valid photo select karein.',
+      });
+      if (onShowToast) onShowToast('⚠️ Invalid image file.');
+      return;
+    }
+
+    setCapturedPhotoBlob(file);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = (reader.result as string) || URL.createObjectURL(file);
+      setCapturedPhotoUrl(dataUrl);
+      setEditorView('edit');
+    };
+    reader.onerror = () => {
+      setCapturedPhotoUrl(URL.createObjectURL(file));
+      setEditorView('edit');
+    };
+    reader.readAsDataURL(file);
   };
 
   const trendingHashtags = [
@@ -3496,6 +3629,73 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           onSelectTrack={(track) => {
             setSelectedAudio(track);
             setIsAudioDrawerOpen(false);
+          }}
+        />
+      )}
+
+      {/* Video/Image Validation Checking Overlay */}
+      {isValidatingMedia && (
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-xs rounded-2xl bg-neutral-900 border border-white/15 p-5 text-center text-white shadow-2xl">
+            <RefreshCw className="w-7 h-7 text-rose-400 animate-spin mx-auto mb-3" />
+            <p className="text-sm font-bold">Checking Video...</p>
+            <p className="text-xs text-neutral-400 mt-1">
+              Verifying format & 60 seconds duration limit
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Clear Upload Block / Validation Error Modal */}
+      {mediaValidationError && (
+        <div
+          id="camera-media-validation-error"
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-in fade-in"
+          onClick={() => setMediaValidationError(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl bg-neutral-900 border border-rose-500/40 p-5 text-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3 mb-3">
+              <div className="w-10 h-10 rounded-full bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="flex-1">
+                <h3 className="text-sm font-bold text-rose-400">
+                  {mediaValidationError.title}
+                </h3>
+                <p className="text-xs text-neutral-200 mt-1 leading-relaxed">
+                  {mediaValidationError.message}
+                </p>
+                {mediaValidationError.details && (
+                  <p className="text-[11px] text-neutral-400 mt-2 bg-neutral-950/80 p-2.5 rounded-lg border border-white/10">
+                    {mediaValidationError.details}
+                  </p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              id="camera-validation-error-ok-btn"
+              onClick={() => setMediaValidationError(null)}
+              className="w-full mt-2 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition cursor-pointer"
+            >
+              Theek Hai / Select Another File
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Step-by-step Upload Progress Overlay */}
+      {uploadStepProgress && (
+        <StepUploadProgressOverlay
+          progress={uploadStepProgress}
+          isVideo={Boolean(recordedVideoUrl)}
+          onCancel={() => {
+            if (uploadAbortRef.current) {
+              uploadAbortRef.current.abort();
+            }
           }}
         />
       )}

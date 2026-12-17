@@ -67,6 +67,7 @@ import {
   resolvePlayableMediaUrl,
   getBlobFromIndexedDB,
   getActiveMediaBlobUrl,
+  deleteMediaFromIndexedDB,
 } from '../utils/persistentMediaStore';
 
 interface ReelsViewProps {
@@ -473,7 +474,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   useEffect(() => {
     const unblocked = filterUniqueReels(
       initialReels.filter(
-        (r) => !moderationService.isUserBlocked(r.username) && !moderationService.isItemReported(r.id)
+        (r) =>
+          !moderationService.isUserBlocked(r.username) &&
+          !moderationService.isItemReported(r.id) &&
+          !moderationService.isPermanentlyDeleted(r.id)
       )
     ) as Reel[];
     const sortedIdsKey = unblocked.map((r) => r.id).sort().join('|');
@@ -484,7 +488,13 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       setQueue((prev) => {
         if (prev.length === 0) return prev;
         let changed = false;
-        const next = prev.map((item) => {
+        const filteredPrev = prev.filter((item) => {
+          if (adMobService.isAdItem(item)) return true;
+          const keep = !moderationService.isPermanentlyDeleted(item.id) && !moderationService.isItemReported(item.id);
+          if (!keep) changed = true;
+          return keep;
+        });
+        const next = filteredPrev.map((item) => {
           if (adMobService.isAdItem(item)) return item;
           const fresh = updatesById.get(item.id);
           if (!fresh) return item;
@@ -538,6 +548,31 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       return filterUniqueReels(interleaved);
     });
   }, [initialReels, initialReelId]);
+
+  // Immediately strip deleted/blocked reels from queue whenever moderation state changes anywhere in app
+  useEffect(() => {
+    const syncModeration = () => {
+      setQueue((prev) => {
+        const next = prev.filter((item) => {
+          if (adMobService.isAdItem(item)) return true;
+          return (
+            !moderationService.isPermanentlyDeleted(item.id) &&
+            !moderationService.isItemReported(item.id) &&
+            !moderationService.isUserBlocked(item.username)
+          );
+        });
+        if (next.length === prev.length) return prev;
+        setActiveIndex((idx) => (next.length === 0 ? 0 : Math.min(idx, next.length - 1)));
+        return next;
+      });
+    };
+    const unsub = moderationService.subscribe(syncModeration);
+    window.addEventListener('jhalak:post_deleted', syncModeration);
+    return () => {
+      unsub();
+      window.removeEventListener('jhalak:post_deleted', syncModeration);
+    };
+  }, []);
 
   // Jump directly to requested reel once per open and start playback smoothly
   useEffect(() => {
@@ -614,25 +649,42 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       (currentUser?.username && currentReel?.username && (
         currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
         currentReel.username.toLowerCase().replace(/^@/, '').trim()
-      ))
+      )) ||
+      (currentUser?.email && (currentReel as any)?.userEmail && (
+        currentUser.email.toLowerCase().trim() ===
+        String((currentReel as any).userEmail).toLowerCase().trim()
+      )) ||
+      currentReel.userId === 'user-me' ||
+      currentReel.username === 'you'
     )
   );
 
   const handleDeleteCurrentReel = () => {
     if (!currentReel) return;
     const reelToDelete = currentReel;
+    const targetCleanId = String(reelToDelete.id || '').replace(/^(?:reel|post)-/i, '').trim();
     setShowOptionsMenu(false);
 
     if (videoRefs.current[activeIndex]) {
-      videoRefs.current[activeIndex]?.pause();
+      try {
+        videoRefs.current[activeIndex]?.pause();
+      } catch {}
     }
 
     moderationService.deletePostPermanently(reelToDelete.id);
+    deleteMediaFromIndexedDB(reelToDelete.id).catch(() => {});
 
     setQueue((prev) => {
-      const next = prev.filter((r) => r.id !== reelToDelete.id);
+      const next = prev.filter((r) => {
+        if (adMobService.isAdItem(r)) return true;
+        if (r.id === reelToDelete.id) return false;
+        const rClean = String(r.id || '').replace(/^(?:reel|post)-/i, '').trim();
+        return !(targetCleanId && rClean === targetCleanId);
+      });
       if (activeIndex >= next.length && next.length > 0) {
         setActiveIndex(Math.max(0, next.length - 1));
+      } else if (next.length === 0) {
+        setActiveIndex(0);
       }
       return next;
     });

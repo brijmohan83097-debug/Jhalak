@@ -71,7 +71,12 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
       (currentUser?.username && post?.username && (
         currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
         post.username.toLowerCase().replace(/^@/, '').trim()
-      ))
+      )) ||
+      (currentUser?.email && post?.userEmail && (
+        currentUser.email.toLowerCase().trim() === post.userEmail.toLowerCase().trim()
+      )) ||
+      post.userId === 'user-me' ||
+      post.username === 'you'
     )
   );
 

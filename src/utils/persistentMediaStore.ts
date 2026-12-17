@@ -283,6 +283,66 @@ export function getActiveMediaBlobUrl(id: string): string | null {
 }
 
 /**
+ * Deletes cached media blobs and in-memory object URLs across all ID prefix variants.
+ */
+export async function deleteMediaFromIndexedDB(id: string): Promise<void> {
+  if (!id) return;
+  const cleanId = String(id).replace(/^(?:reel|post)-/i, '').trim();
+  const aliases = Array.from(
+    new Set([id, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`, `reel-${id}`, `post-${id}`].filter(Boolean))
+  );
+
+  for (const key of aliases) {
+    const existingUrl = activeObjectUrlCache.get(key);
+    if (existingUrl && existingUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(existingUrl);
+      } catch {}
+    }
+    activeObjectUrlCache.delete(key);
+  }
+
+  if (typeof window === 'undefined' || !window.indexedDB) {
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    try {
+      const req = indexedDB.open(FALLBACK_DB_NAME, 1);
+      req.onupgradeneeded = (e: any) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(FALLBACK_STORE_NAME)) {
+          db.createObjectStore(FALLBACK_STORE_NAME);
+        }
+      };
+      req.onsuccess = (e: any) => {
+        try {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(FALLBACK_STORE_NAME)) {
+            resolve();
+            return;
+          }
+          const tx = db.transaction(FALLBACK_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(FALLBACK_STORE_NAME);
+          for (const key of aliases) {
+            try {
+              store.delete(key);
+            } catch {}
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      };
+      req.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
  * Resolves a reliable, playable media stream URL for a given post/reel.
  */
 export async function resolvePlayableMediaUrl(id: string, mediaUrl: string): Promise<string> {

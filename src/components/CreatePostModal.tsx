@@ -52,10 +52,19 @@ import {
   validateVideoFileSize,
   validateVideoDuration,
   formatBytes,
+  formatDurationLabel,
   MAX_VIDEO_UPLOAD_SIZE_BYTES,
   MAX_VIDEO_UPLOAD_SIZE_MB,
   MAX_VIDEO_UPLOAD_DURATION_SEC,
 } from '../utils/videoCompressor';
+import {
+  StepUploadProgress,
+  runStepByStepMediaUpload,
+  isSupportedVideoFile,
+  isSupportedImageFile,
+  validateImageFile,
+} from '../utils/mediaUploadHelper';
+import { StepUploadProgressOverlay } from './StepUploadProgressOverlay';
 import {
   UGCCommunityGuidelinesModal,
   hasUserConsentedToUGC,
@@ -227,7 +236,11 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     details?: string;
     type: 'error' | 'warning';
   } | null>(null);
+  const [isValidatingVideo, setIsValidatingVideo] = useState(false);
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [uploadStepProgress, setUploadStepProgress] = useState<StepUploadProgress | null>(null);
   const compressionAbortRef = useRef<AbortController | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const [storageWarning, setStorageWarning] = useState<{
     title: string;
     message: string;
@@ -471,7 +484,31 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   };
 
   const processSelectedVideo = async (file: File | Blob, customThumbnail?: string, customAudio?: string) => {
-    // 1. Initial size validation against 100MB limit (Instagram standard)
+    setVideoAlert(null);
+
+    if (!file || file.size === 0) {
+      setVideoAlert({
+        title: 'Invalid or Empty File',
+        message: 'Selected video file is empty or unreadable (0 bytes).',
+        details: 'Kripya ek valid MP4, WebM ya MOV video select karein.',
+        type: 'error',
+      });
+      if (onShowToast) onShowToast('⚠️ Invalid or empty video file!');
+      return;
+    }
+
+    if (file instanceof File && !isSupportedVideoFile(file)) {
+      setVideoAlert({
+        title: 'Unsupported Video Format',
+        message: `"${file.name}" ek valid supported video file nahi hai.`,
+        details: 'Supported formats: MP4, WebM, MOV, M4V, MKV (max 60 seconds, 100 MB).',
+        type: 'error',
+      });
+      if (onShowToast) onShowToast('⚠️ Unsupported video format selected!');
+      return;
+    }
+
+    // 1. Size validation against 100MB limit
     const validation = validateVideoFileSize(file, MAX_VIDEO_UPLOAD_SIZE_BYTES);
     if (!validation.valid) {
       setVideoAlert({
@@ -486,18 +523,53 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       return;
     }
 
-    // INSTANT PREVIEW: immediately display video preview in edit mode
-    setMediaType('video');
-    setStep('edit');
+    // 2. Strict video duration & readability validation BEFORE entering edit/upload flow
+    setIsValidatingVideo(true);
+    let durationCheck: Awaited<ReturnType<typeof validateVideoDuration>>;
+    try {
+      durationCheck = await validateVideoDuration(file, MAX_VIDEO_UPLOAD_DURATION_SEC);
+    } finally {
+      setIsValidatingVideo(false);
+    }
 
+    if (!durationCheck.valid) {
+      const isTooLong = durationCheck.reason === 'too_long';
+      const durLabel = durationCheck.duration > 0 ? formatDurationLabel(durationCheck.duration) : '';
+      setVideoAlert({
+        title: isTooLong ? 'Video 60 Seconds Se Zyada Lamba Hai' : 'Invalid / Corrupted Video File',
+        message:
+          durationCheck.error ||
+          (isTooLong
+            ? `Yeh video ${durLabel} ka hai. Maximum limit 60 seconds hai.`
+            : 'Yeh video file corrupted hai ya browser mein decode nahi ho pa rahi.'),
+        details: isTooLong
+          ? 'Jhalak Reels par sirf 60 second (1:00) tak ke videos upload kiye ja sakte hain. Kripya video trim karein ya chhota clip chunein.'
+          : 'Kripya ek valid MP4, WebM ya MOV video file select karein.',
+        type: 'error',
+      });
+      if (onShowToast) {
+        onShowToast(
+          isTooLong
+            ? `⛔ Video ${durLabel} ka hai — max limit 60s hai!`
+            : '⛔ Invalid ya corrupted video file!'
+        );
+      }
+      setPendingUploadFile(null);
+      setSelectedMediaUrl(null);
+      setStep('upload');
+      return;
+    }
+
+    setVideoDuration(durationCheck.duration);
     if (customAudio) {
       setSelectedAudio(customAudio);
     }
 
-    // Create immediate local object URL for instant preview
     const previewUrl = URL.createObjectURL(file);
     setSelectedMediaUrl(previewUrl);
     setPendingUploadFile(file);
+    setMediaType('video');
+    setStep('edit');
 
     // Auto-save canvas thumbnail immediately to guarantee zero black screen
     if (customThumbnail) {
@@ -517,34 +589,14 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         .catch(() => {});
     }
 
-    // 2. Video duration validation against 60 seconds limit
-    validateVideoDuration(file, MAX_VIDEO_UPLOAD_DURATION_SEC).then((durationCheck) => {
-      if (!durationCheck.valid) {
-        const durSec = Math.round(durationCheck.duration);
-        setVideoAlert({
-          title: 'Video Exceeds 60 Seconds Limit',
-          message: durationCheck.error || `Selected video is ${durSec}s long. Maximum allowed length is 60 seconds.`,
-          details: 'Video uploads and reels are limited to 60 seconds. Please trim your clip to 60 seconds or less.',
-          type: 'error',
-        });
-        if (onShowToast) {
-          onShowToast(`⚠️ Video is ${durSec}s long. Maximum allowed video length is 60 seconds.`);
-        }
-        setPendingUploadFile(null);
-        setSelectedMediaUrl('');
-        setStep('upload');
-      } else if (durationCheck.duration > 0) {
-        setVideoDuration(durationCheck.duration);
-        if (onShowToast) {
-          onShowToast(`🎬 Video ready (${Math.round(durationCheck.duration)}s • ${formatBytes(file.size)})`);
-        }
-      }
-    });
+    if (onShowToast && durationCheck.duration > 0) {
+      onShowToast(`🎬 Video ready (${formatDurationLabel(durationCheck.duration)} • ${formatBytes(file.size)})`);
+    }
   };
 
   const handleVideoRecorded = async (
     videoBlob: Blob,
-    videoUrl: string,
+    _videoUrl: string,
     thumbnail?: string,
     audioTitle?: string
   ) => {
@@ -552,9 +604,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     setShareAsReel(true);
     setIsCameraOpen(false);
     await processSelectedVideo(videoBlob, thumbnail, audioTitle);
-    if (onShowToast) {
-      onShowToast('🎬 Reel ready!');
-    }
   };
 
   const handlePhotoCaptured = async (photoBlob: Blob, photoUrl: string) => {
@@ -570,40 +619,83 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     }
   };
 
+  const processSelectedImage = async (file: File) => {
+    setVideoAlert(null);
+    setIsValidatingVideo(true);
+    const imgCheck = await validateImageFile(file);
+    setIsValidatingVideo(false);
+
+    if (!imgCheck.valid) {
+      setVideoAlert({
+        title: 'Invalid Image File',
+        message: imgCheck.error || 'Selected image is invalid or corrupted.',
+        details: 'Kripya ek valid JPG, PNG ya WebP image select karein (max 25 MB).',
+        type: 'error',
+      });
+      if (onShowToast) onShowToast('⚠️ Invalid or unsupported image file!');
+      return;
+    }
+
+    setMediaType('image');
+    setIsCompressingPhoto(true);
+    try {
+      const compressed = await compressImage(file, 800, 800, 0.72);
+      setSelectedMediaUrl(compressed);
+      setThumbnailDataUrl(compressed);
+      setPendingUploadFile(dataUrlToBlob(compressed));
+      setStep('edit');
+    } catch {
+      try {
+        const dataUrl = await fileToDataUrl(file);
+        setSelectedMediaUrl(dataUrl);
+        setThumbnailDataUrl(dataUrl);
+        setPendingUploadFile(dataUrlToBlob(dataUrl));
+        setStep('edit');
+      } catch {
+        const objectUrl = URL.createObjectURL(file);
+        setSelectedMediaUrl(objectUrl);
+        setThumbnailDataUrl(objectUrl);
+        setStep('edit');
+      }
+    } finally {
+      setIsCompressingPhoto(false);
+    }
+  };
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const isVideo = file.type.startsWith('video/');
+    e.target.value = '';
+    if (!file) return;
 
-      if (isVideo) {
-        await processSelectedVideo(file);
-      } else {
-        setMediaType('image');
-        setIsCompressingPhoto(true);
-        try {
-          // Aggressively compress/resize image to max 800px width/height and JPEG 0.72 quality (~40-90KB)
-          const compressed = await compressImage(file, 800, 800, 0.72);
-          setSelectedMediaUrl(compressed);
-          setThumbnailDataUrl(compressed);
-          setPendingUploadFile(dataUrlToBlob(compressed));
-          setStep('edit');
-        } catch {
-          try {
-            const dataUrl = await fileToDataUrl(file);
-            setSelectedMediaUrl(dataUrl);
-            setThumbnailDataUrl(dataUrl);
-            setPendingUploadFile(dataUrlToBlob(dataUrl));
-            setStep('edit');
-          } catch {
-            const objectUrl = URL.createObjectURL(file);
-            setSelectedMediaUrl(objectUrl);
-            setThumbnailDataUrl(objectUrl);
-            setStep('edit');
-          }
-        } finally {
-          setIsCompressingPhoto(false);
-        }
-      }
+    if (file.size === 0) {
+      setVideoAlert({
+        title: 'Empty File Selected',
+        message: 'Selected file is empty (0 bytes) and cannot be uploaded.',
+        details: 'Kripya ek valid photo ya video file select karein.',
+        type: 'error',
+      });
+      if (onShowToast) onShowToast('⚠️ Empty file blocked!');
+      return;
+    }
+
+    const isVideo = isSupportedVideoFile(file);
+    const isImage = isSupportedImageFile(file);
+
+    if (!isVideo && !isImage) {
+      setVideoAlert({
+        title: 'Invalid File Type',
+        message: `"${file.name}" ek supported video ya image file nahi hai.`,
+        details: 'Allowed formats: MP4, WebM, MOV (videos <= 60s) ya JPG, PNG, WebP (images).',
+        type: 'error',
+      });
+      if (onShowToast) onShowToast('⛔ Invalid file! Sirf video ya image select karein.');
+      return;
+    }
+
+    if (isVideo) {
+      await processSelectedVideo(file);
+    } else {
+      await processSelectedImage(file);
     }
   };
 
@@ -620,37 +712,35 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
-    if (file) {
-      const isVideo = file.type.startsWith('video/');
-      const isImage = file.type.startsWith('image/');
-      if (isVideo) {
-        await processSelectedVideo(file);
-      } else if (isImage) {
-        setMediaType('image');
-        setIsCompressingPhoto(true);
-        try {
-          const compressed = await compressImage(file, 800, 800, 0.72);
-          setSelectedMediaUrl(compressed);
-          setThumbnailDataUrl(compressed);
-          setPendingUploadFile(dataUrlToBlob(compressed));
-          setStep('edit');
-        } catch {
-          try {
-            const dataUrl = await fileToDataUrl(file);
-            setSelectedMediaUrl(dataUrl);
-            setThumbnailDataUrl(dataUrl);
-            setPendingUploadFile(dataUrlToBlob(dataUrl));
-            setStep('edit');
-          } catch {
-            const objectUrl = URL.createObjectURL(file);
-            setSelectedMediaUrl(objectUrl);
-            setThumbnailDataUrl(objectUrl);
-            setStep('edit');
-          }
-        } finally {
-          setIsCompressingPhoto(false);
-        }
-      }
+    if (!file) return;
+
+    if (file.size === 0) {
+      setVideoAlert({
+        title: 'Empty File Dropped',
+        message: 'Dropped file is empty (0 bytes) and cannot be uploaded.',
+        type: 'error',
+      });
+      return;
+    }
+
+    const isVideo = isSupportedVideoFile(file);
+    const isImage = isSupportedImageFile(file);
+
+    if (!isVideo && !isImage) {
+      setVideoAlert({
+        title: 'Invalid File Type',
+        message: `"${file.name}" ek valid video ya image file nahi hai.`,
+        details: 'Allowed formats: MP4, WebM, MOV (<= 60s) ya JPG, PNG, WebP.',
+        type: 'error',
+      });
+      if (onShowToast) onShowToast('⛔ Invalid file blocked!');
+      return;
+    }
+
+    if (isVideo) {
+      await processSelectedVideo(file);
+    } else {
+      await processSelectedImage(file);
     }
   };
 
@@ -673,7 +763,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     : selectedAudio;
 
   const handleShare = async () => {
-    if (!selectedMediaUrl) return;
+    if (!selectedMediaUrl || isPublishing) return;
 
     // Policy Compliance Check: Ensure creator consent has been granted
     if (!hasUserConsentedToUGC()) {
@@ -693,7 +783,35 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       return;
     }
 
+    // Final safety check on video duration <= 60s
+    if (mediaType === 'video') {
+      const knownDur = previewVideoRef.current?.duration || videoDuration;
+      if (Number.isFinite(knownDur) && knownDur > MAX_VIDEO_UPLOAD_DURATION_SEC + 0.1) {
+        setVideoAlert({
+          title: 'Video 60 Seconds Se Zyada Lamba Hai',
+          message: `Video length ${formatDurationLabel(knownDur)} hai. Maximum limit 60 seconds hai.`,
+          details: 'Upload block kar diya gaya hai. Kripya 60s se chhota video select karein.',
+          type: 'error',
+        });
+        return;
+      }
+      if (pendingUploadFile) {
+        const recheck = await validateVideoDuration(pendingUploadFile, MAX_VIDEO_UPLOAD_DURATION_SEC);
+        if (!recheck.valid) {
+          setVideoAlert({
+            title: recheck.reason === 'too_long' ? 'Video 60 Seconds Se Zyada Lamba Hai' : 'Invalid Video File',
+            message: recheck.error || 'Video validation fail ho gayi.',
+            type: 'error',
+          });
+          return;
+        }
+      }
+    }
+
     setModerationWarning(null);
+    setIsPublishing(true);
+    const abortController = new AbortController();
+    uploadAbortRef.current = abortController;
 
     const parsedTags = tagsInput
       .split(/[, #]+/)
@@ -752,9 +870,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       }
     }
 
-    if (!persistedThumbnail) {
+    if (!persistedThumbnail || persistedThumbnail.startsWith('blob:')) {
       persistedThumbnail =
-        thumbnailDataUrl ||
         (mediaType === 'image'
           ? selectedMediaUrl
           : createVideoFallbackDataUrl(caption || 'Video Reel'));
@@ -771,6 +888,12 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     const resolvedUserId = (fbAuth?.uid || currentUser.id || '').trim();
     const resolvedEmail = (fbAuth?.email || currentUser.email || '').trim().toLowerCase();
 
+    const isVideo = mediaType === 'video' || Boolean(pendingUploadFile && pendingUploadFile.type.includes('video'));
+    const ext = isVideo ? (pendingUploadFile?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
+    const serverStreamUrl = `/api/media/${postId}.${ext}`;
+    const initialPlayableUrl = selectedMediaUrl || serverStreamUrl;
+    const fileToUpload = pendingUploadFile;
+
     const newPost: Post = {
       id: postId,
       userId: resolvedUserId,
@@ -782,8 +905,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       userAvatar: currentUser.avatar,
       isVerified: currentUser.isVerified,
       location: location.trim() || undefined,
-      mediaUrl: selectedMediaUrl,
-      downloadURL: selectedMediaUrl,
+      mediaUrl: initialPlayableUrl,
+      downloadURL: serverStreamUrl,
       thumbnailUrl: persistedThumbnail,
       mediaType: mediaType === 'video' ? 'video' : 'image',
       caption: caption.trim() || (mediaType === 'video' ? 'New Reel' : 'No caption'),
@@ -818,8 +941,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         username: currentUser.username,
         userAvatar: currentUser.avatar,
         isVerified: currentUser.isVerified,
-        videoUrl: selectedMediaUrl,
-        downloadURL: selectedMediaUrl,
+        videoUrl: initialPlayableUrl,
+        downloadURL: serverStreamUrl,
         thumbnailUrl: persistedThumbnail,
         caption: caption.trim() || 'New Reel',
         category: parsedCategory,
@@ -843,47 +966,42 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       };
     }
 
-    // 1. Instant Permanent Persistence & Publish: Zero blocking popup, instant auto-close < 1s
-    const isVideo = mediaType === 'video' || (pendingUploadFile && pendingUploadFile.type.includes('video'));
-    const ext = isVideo ? (pendingUploadFile?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
-    const serverStreamUrl = `/api/media/${postId}.${ext}`;
-    
-    // For immediate playback, use selectedMediaUrl (live in-memory blob) or server stream
-    const initialPlayableUrl = selectedMediaUrl || serverStreamUrl;
-
-    if (persistedThumbnail.startsWith('blob:') || !persistedThumbnail) {
-      persistedThumbnail = thumbnailDataUrl || createVideoFallbackDataUrl(caption || 'Video Reel');
-    }
-
-    // Immediately cache to local in-memory session cache & IndexedDB under both post and reel keys
-    const fileToUpload = pendingUploadFile;
-    if (fileToUpload) {
-      registerActiveMediaBlob(postId, fileToUpload);
-      registerActiveMediaBlob(`reel-${postId}`, fileToUpload);
-      saveBlobToIndexedDB(postId, fileToUpload).catch(() => {});
-      saveBlobToIndexedDB(`reel-${postId}`, fileToUpload).catch(() => {});
-    }
-
-    // Direct and instant: save playable URLs to newPost & newReel
     try {
-      newPost.mediaUrl = initialPlayableUrl;
-      newPost.downloadURL = serverStreamUrl;
-      newPost.thumbnailUrl = persistedThumbnail;
-      if (newReel) {
-        newReel.videoUrl = initialPlayableUrl;
-        newReel.downloadURL = serverStreamUrl;
-        newReel.thumbnailUrl = persistedThumbnail;
+      const uploadResult = await runStepByStepMediaUpload({
+        post: newPost,
+        file: fileToUpload,
+        isVideo,
+        knownDurationSec: videoDuration || undefined,
+        onProgress: (p) => setUploadStepProgress(p),
+        signal: abortController.signal,
+      });
+
+      if (uploadResult.cancelled) {
+        setUploadStepProgress(null);
+        setIsPublishing(false);
+        if (onShowToast) onShowToast('Upload cancel kar diya gaya.');
+        return;
       }
 
-      // Save directly to Cloud Firestore right now (non-blocking)
-      try {
-        const firestorePost = { ...newPost };
-        savePostToFirestore(firestorePost).catch((firestoreErr: any) => {
-          console.warn('[Firestore] Notice during instant savePostToFirestore:', firestoreErr?.message);
+      if (!uploadResult.success || uploadResult.error) {
+        setUploadStepProgress(null);
+        setIsPublishing(false);
+        setVideoAlert({
+          title: 'Upload Failed',
+          message: uploadResult.error || 'Video upload poora nahi ho saka.',
+          type: 'error',
         });
-      } catch {}
+        return;
+      }
 
-      // Save to localStorage immediately so posts are NEVER lost or dropped on refresh
+      newPost.mediaUrl = uploadResult.mediaUrl;
+      newPost.downloadURL = uploadResult.downloadURL;
+      if (newReel) {
+        newReel.videoUrl = uploadResult.mediaUrl;
+        newReel.downloadURL = uploadResult.downloadURL;
+      }
+
+      // Persist to localStorage caches cleanly after step-by-step upload completion
       try {
         const existingStr = localStorage.getItem('jhalak_uploaded_posts_v1');
         const existingList: Post[] = existingStr ? JSON.parse(existingStr) : [];
@@ -904,132 +1022,29 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         localStorage.setItem(userPostsKey, JSON.stringify(updatedU));
       } catch {}
 
-      // Immediately trigger post creation and auto-close modal in under 1 second!
       onPostCreated(newPost, newReel);
+      setUploadStepProgress(null);
+      setIsPublishing(false);
       onClose();
 
-      // Dispatch global events to instantly refresh feed & profile views
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('jhalak:refresh_feed', { detail: { post: newPost, reel: newReel } }));
         window.dispatchEvent(new CustomEvent('jhalak:new_post_created', { detail: { post: newPost, reel: newReel } }));
       }
 
       if (onShowToast) {
-        onShowToast(newReel ? '🎬 Reel published & shared!' : '📸 Post shared to Cloud Feed!');
-      }
-
-      // Detached background worker: write to permanent server disk and upload to Firebase Cloud Storage
-      if (fileToUpload) {
-        (async () => {
-          try {
-            // A. Save to server streaming disk endpoint in background
-            const formData = new FormData();
-            formData.append('filename', `${postId}.${ext}`);
-            formData.append('postId', postId);
-            formData.append('media', fileToUpload, `${postId}.${ext}`);
-            fetch(`/api/media/upload?postId=${postId}&filename=${postId}.${ext}`, {
-              method: 'POST',
-              headers: {
-                'X-Post-Id': postId,
-                'X-Filename': `${postId}.${ext}`,
-              },
-              body: formData,
-            })
-              .then((res) => res.json())
-              .then((data) => {
-                const finalUrl = data?.relativeUrl || `/api/media/${postId}.${ext}`;
-                try {
-                  const raw = localStorage.getItem('jhalak_uploaded_posts_v1');
-                  if (raw) {
-                    const list = JSON.parse(raw);
-                    const idx = list.findIndex((p: any) => p.id === postId);
-                    if (idx !== -1) {
-                      list[idx].mediaUrl = finalUrl;
-                      list[idx].downloadURL = finalUrl;
-                      localStorage.setItem('jhalak_uploaded_posts_v1', JSON.stringify(list));
-                    }
-                  }
-                  if (newReel) {
-                    const rawR = localStorage.getItem('jhalak_uploaded_reels_v1');
-                    if (rawR) {
-                      const listR = JSON.parse(rawR);
-                      const idxR = listR.findIndex((r: any) => r.id === postId);
-                      if (idxR !== -1) {
-                        listR[idxR].videoUrl = finalUrl;
-                        listR[idxR].downloadURL = finalUrl;
-                        localStorage.setItem('jhalak_uploaded_reels_v1', JSON.stringify(listR));
-                      }
-                    }
-                  }
-                } catch {}
-              })
-              .catch(() => {});
-
-            // B. Upload to Firebase Cloud Storage in background
-            const cloudUrl = await uploadMediaToStorage(
-              fileToUpload,
-              isVideo ? 'reels' : 'photos',
-              undefined,
-              postId
-            );
-
-            if (cloudUrl && !cloudUrl.startsWith('blob:') && (cloudUrl.startsWith('http://') || cloudUrl.startsWith('https://'))) {
-              // Update Firestore post document with permanent download URL
-              const updatedPost = { ...newPost, mediaUrl: cloudUrl, downloadURL: cloudUrl };
-              savePostToFirestore(updatedPost).catch(() => {});
-
-              // Update live application state across Feed, Reels, Profile views
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(
-                  new CustomEvent('jhalak:media_url_updated', {
-                    detail: { postId, mediaUrl: cloudUrl, downloadURL: cloudUrl },
-                  })
-                );
-              }
-
-              // Update localStorage caches
-              try {
-                const raw = localStorage.getItem('jhalak_uploaded_posts_v1');
-                if (raw) {
-                  const list = JSON.parse(raw);
-                  const idx = list.findIndex((p: any) => p.id === postId);
-                  if (idx !== -1) {
-                    list[idx].mediaUrl = cloudUrl;
-                    list[idx].downloadURL = cloudUrl;
-                    localStorage.setItem('jhalak_uploaded_posts_v1', JSON.stringify(list));
-                  }
-                }
-                if (newReel) {
-                  const rawR = localStorage.getItem('jhalak_uploaded_reels_v1');
-                  if (rawR) {
-                    const listR = JSON.parse(rawR);
-                    const idxR = listR.findIndex((r: any) => r.id === postId);
-                    if (idxR !== -1) {
-                      listR[idxR].videoUrl = cloudUrl;
-                      listR[idxR].downloadURL = cloudUrl;
-                      localStorage.setItem('jhalak_uploaded_reels_v1', JSON.stringify(listR));
-                    }
-                  }
-                }
-              } catch {}
-            }
-          } catch (bgErr) {
-            console.warn('[CreatePostModal] Background media storage note:', bgErr);
-          }
-        })();
+        onShowToast(newReel ? '🎬 Reel upload complete & published!' : '📸 Post upload complete!');
       }
     } catch (generalErr: any) {
-      newPost.mediaUrl = initialPlayableUrl;
-      newPost.downloadURL = serverStreamUrl;
-      if (newReel) {
-        newReel.videoUrl = initialPlayableUrl;
-        newReel.downloadURL = serverStreamUrl;
-      }
-      onPostCreated(newPost, newReel);
-      onClose();
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('jhalak:refresh_feed', { detail: { post: newPost, reel: newReel } }));
-      }
+      setUploadStepProgress(null);
+      setIsPublishing(false);
+      setVideoAlert({
+        title: 'Upload Failed',
+        message: generalErr?.message || 'Video upload poora nahi ho saka. Kripya dobara koshish karein.',
+        type: 'error',
+      });
+    } finally {
+      uploadAbortRef.current = null;
     }
   };
 
@@ -1083,6 +1098,34 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
               </div>
             </div>
           </div>
+        )}
+
+        {/* Pre-edit Video Duration & File Validation Overlay */}
+        {isValidatingVideo && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
+            <div className="bg-neutral-900 border border-white/15 rounded-2xl px-6 py-5 flex flex-col items-center gap-3 text-white shadow-2xl">
+              <Loader2 className="w-8 h-8 text-sky-400 animate-spin" />
+              <div className="text-center">
+                <p className="text-sm font-bold">Video check ho raha hai...</p>
+                <p className="text-xs text-neutral-400 mt-0.5">
+                  Format, size aur 60s duration verify ki ja rahi hai
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Step-by-step Upload Progress Overlay */}
+        {uploadStepProgress && (
+          <StepUploadProgressOverlay
+            progress={uploadStepProgress}
+            isVideo={mediaType === 'video'}
+            onCancel={() => {
+              if (uploadAbortRef.current) {
+                uploadAbortRef.current.abort();
+              }
+            }}
+          />
         )}
 
         {/* Automatic 720p Video Compression Progress Indicator */}
@@ -1323,9 +1366,11 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
               <button
                 id="create-post-share-btn"
                 onClick={handleShare}
-                className="text-sm font-semibold text-sky-500 hover:text-sky-600 flex items-center gap-1"
+                disabled={isPublishing}
+                className="text-sm font-semibold text-sky-500 hover:text-sky-600 disabled:opacity-50 flex items-center gap-1 cursor-pointer"
               >
-                <Check className="w-4 h-4" /> Share
+                {isPublishing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                <span>{isPublishing ? 'Uploading...' : 'Share'}</span>
               </button>
             )}
           </div>
@@ -1550,7 +1595,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept={mediaType === 'video' ? 'video/*' : 'image/*'}
+                  accept={mediaType === 'video' ? 'video/mp4,video/webm,video/quicktime,video/*' : 'image/jpeg,image/png,image/webp,image/*'}
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -2307,11 +2352,20 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                   <button
                     id="create-post-publish-main-btn"
                     type="button"
+                    disabled={isPublishing}
                     onClick={handleShare}
-                    className="w-full py-3.5 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 text-white font-bold text-sm shadow-md transition active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full py-3.5 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 disabled:opacity-60 text-white font-bold text-sm shadow-md transition active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Check className="w-4 h-4 stroke-[2.5]" />
-                    <span>Share / Upload {mediaType === 'video' ? 'Reel' : 'Post'}</span>
+                    {isPublishing ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Check className="w-4 h-4 stroke-[2.5]" />
+                    )}
+                    <span>
+                      {isPublishing
+                        ? 'Uploading Step-by-Step...'
+                        : `Share / Upload ${mediaType === 'video' ? 'Reel' : 'Post'}`}
+                    </span>
                   </button>
                 </div>
               </div>

@@ -92,72 +92,222 @@ export function validateVideoFileSize(
 }
 
 /**
- * Validates whether a video file's duration is within constraints (max 60 seconds).
+ * Formats seconds as mm:ss (e.g. 75 -> "1m 15s (75s)")
+ */
+export function formatDurationLabel(totalSeconds: number): string {
+  const rounded = Math.max(0, Math.round(totalSeconds));
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return secs > 0 ? `${mins}m ${secs}s (${rounded}s)` : `${mins}m (${rounded}s)`;
+}
+
+/**
+ * Validates whether a selected file is a valid, playable video within the duration limit (max 60 seconds).
+ * Strictly rejects invalid/corrupted files, non-video files, and videos longer than 60s.
  */
 export function validateVideoDuration(
   file: File | Blob,
   maxDurationSec = MAX_VIDEO_UPLOAD_DURATION_SEC
-): Promise<{ valid: boolean; duration: number; error?: string }> {
+): Promise<{
+  valid: boolean;
+  duration: number;
+  error?: string;
+  reason?: 'invalid_file' | 'too_long' | 'empty';
+}> {
   return new Promise((resolve) => {
-    try {
-      const tempVideo = document.createElement('video');
-      tempVideo.preload = 'metadata';
-      const tempUrl = URL.createObjectURL(file);
-      tempVideo.src = tempUrl;
+    if (!file || file.size <= 0) {
+      resolve({
+        valid: false,
+        duration: 0,
+        reason: 'empty',
+        error: 'Selected file is empty or invalid. Please choose a valid video file.',
+      });
+      return;
+    }
 
-      const cleanup = () => {
+    if (file instanceof File) {
+      const mime = (file.type || '').toLowerCase();
+      const name = (file.name || '').toLowerCase();
+      const hasVideoExt = /\.(mp4|mov|webm|m4v|3gp|mkv|avi|ogv|mpeg|mpg)$/i.test(name);
+      const isVideoMime = mime.startsWith('video/');
+      if ((mime && !isVideoMime) || (!mime && !hasVideoExt)) {
+        resolve({
+          valid: false,
+          duration: 0,
+          reason: 'invalid_file',
+          error: 'Invalid file format. Please select a valid video file (MP4, MOV, or WebM).',
+        });
+        return;
+      }
+    }
+
+    let settled = false;
+    let tempUrl = '';
+    let tempVideo: HTMLVideoElement | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let trackCheckTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (trackCheckTimer) clearTimeout(trackCheckTimer);
+      if (tempVideo) {
+        tempVideo.onloadedmetadata = null;
+        tempVideo.onloadeddata = null;
+        tempVideo.oncanplay = null;
+        tempVideo.ontimeupdate = null;
+        tempVideo.onerror = null;
+        try {
+          tempVideo.pause();
+          tempVideo.removeAttribute('src');
+          tempVideo.load();
+        } catch {}
+        tempVideo = null;
+      }
+      if (tempUrl) {
         try {
           URL.revokeObjectURL(tempUrl);
         } catch {}
-        tempVideo.src = '';
-      };
+        tempUrl = '';
+      }
+    };
+
+    const finish = (result: {
+      valid: boolean;
+      duration: number;
+      error?: string;
+      reason?: 'invalid_file' | 'too_long' | 'empty';
+    }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const evaluateDuration = (rawDuration: number, vidEl: HTMLVideoElement) => {
+      if (!isFinite(rawDuration) || isNaN(rawDuration) || rawDuration <= 0) {
+        finish({
+          valid: false,
+          duration: 0,
+          reason: 'invalid_file',
+          error: 'Invalid or unreadable video file. Please choose another video.',
+        });
+        return;
+      }
+
+      if (vidEl.readyState >= 2 && vidEl.videoWidth === 0 && vidEl.videoHeight === 0) {
+        finish({
+          valid: false,
+          duration: rawDuration,
+          reason: 'invalid_file',
+          error: 'Selected file has no valid video stream. Please choose a valid video file.',
+        });
+        return;
+      }
+
+      if (rawDuration > maxDurationSec + 0.1) {
+        const durLabel = formatDurationLabel(rawDuration);
+        finish({
+          valid: false,
+          duration: rawDuration,
+          reason: 'too_long',
+          error: `Video duration (${durLabel}) exceeds the ${maxDurationSec}-second limit. Please choose or trim a video up to ${maxDurationSec} seconds.`,
+        });
+        return;
+      }
+
+      finish({ valid: true, duration: rawDuration });
+    };
+
+    try {
+      tempVideo = document.createElement('video');
+      tempVideo.preload = 'metadata';
+      tempVideo.muted = true;
+      tempVideo.playsInline = true;
+      tempUrl = URL.createObjectURL(file);
+      tempVideo.src = tempUrl;
+
+      let awaitingInfinitySeek = false;
 
       tempVideo.onloadedmetadata = () => {
-        const duration = tempVideo.duration;
-        cleanup();
-        if (duration && duration > maxDurationSec + 0.5) {
-          const durSec = Math.round(duration);
-          resolve({
-            valid: false,
-            duration,
-            error: `Video length (${durSec}s) exceeds the ${maxDurationSec}-second limit. Please trim your video to ${maxDurationSec} seconds or less.`,
-          });
-        } else {
-          resolve({ valid: true, duration: duration || 0 });
+        if (!tempVideo || settled) return;
+        const dur = tempVideo.duration;
+        if (dur === Infinity) {
+          // Some WebM files report Infinity until seeking near end
+          awaitingInfinitySeek = true;
+          try {
+            tempVideo.currentTime = 1e10;
+          } catch {
+            finish({
+              valid: false,
+              duration: 0,
+              reason: 'invalid_file',
+              error: 'Could not read video duration. Please select a standard MP4/MOV/WebM video.',
+            });
+          }
+          return;
+        }
+        if (dur > maxDurationSec + 0.1) {
+          evaluateDuration(dur, tempVideo);
+          return;
+        }
+        // Wait briefly for loadeddata so we also verify video track dimensions if available
+        trackCheckTimer = setTimeout(() => {
+          if (tempVideo && !settled) {
+            evaluateDuration(tempVideo.duration, tempVideo);
+          }
+        }, 450);
+      };
+
+      tempVideo.ontimeupdate = () => {
+        if (!tempVideo || settled || !awaitingInfinitySeek) return;
+        const dur = tempVideo.duration;
+        if (isFinite(dur) && dur > 0) {
+          awaitingInfinitySeek = false;
+          evaluateDuration(dur, tempVideo);
+        }
+      };
+
+      tempVideo.onloadeddata = () => {
+        if (!tempVideo || settled) return;
+        if (tempVideo.duration !== Infinity) {
+          evaluateDuration(tempVideo.duration, tempVideo);
         }
       };
 
       tempVideo.oncanplay = () => {
-        if (tempVideo.duration) {
-          const duration = tempVideo.duration;
-          cleanup();
-          if (duration > maxDurationSec + 0.5) {
-            const durSec = Math.round(duration);
-            resolve({
-              valid: false,
-              duration,
-              error: `Video length (${durSec}s) exceeds the ${maxDurationSec}-second limit. Please trim your video to ${maxDurationSec} seconds or less.`,
-            });
-          } else {
-            resolve({ valid: true, duration });
-          }
+        if (!tempVideo || settled) return;
+        if (tempVideo.duration !== Infinity) {
+          evaluateDuration(tempVideo.duration, tempVideo);
         }
       };
 
       tempVideo.onerror = () => {
-        cleanup();
-        // If metadata extraction fails in browser sandbox, proceed gracefully
-        resolve({ valid: true, duration: 0 });
+        finish({
+          valid: false,
+          duration: 0,
+          reason: 'invalid_file',
+          error: 'Invalid or corrupted video file. This file cannot be played or uploaded.',
+        });
       };
 
       tempVideo.load();
 
-      setTimeout(() => {
-        cleanup();
-        resolve({ valid: true, duration: 0 });
-      }, 5000);
+      timeoutId = setTimeout(() => {
+        finish({
+          valid: false,
+          duration: 0,
+          reason: 'invalid_file',
+          error: 'Could not verify video file or duration. Please select a valid MP4, MOV, or WebM video.',
+        });
+      }, 7000);
     } catch {
-      resolve({ valid: true, duration: 0 });
+      finish({
+        valid: false,
+        duration: 0,
+        reason: 'invalid_file',
+        error: 'Unable to process selected video file. Please try a different video.',
+      });
     }
   });
 }

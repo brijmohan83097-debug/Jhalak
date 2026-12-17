@@ -200,6 +200,39 @@ app.get('/api/media/:filename', (req, res) => {
   }
 });
 
+// API endpoint to delete locally uploaded media files when a post/reel is deleted
+app.delete('/api/media/:postId', (req, res) => {
+  try {
+    const rawId = path.basename(req.params.postId || '').replace(/\.[^/.]+$/, '');
+    const cleanId = rawId.replace(/^(?:reel|post)-/i, '').trim();
+    if (!cleanId && !rawId) {
+      res.json({ success: true, deletedCount: 0 });
+      return;
+    }
+
+    let deletedCount = 0;
+    if (fs.existsSync(UPLOADS_DIR)) {
+      const files = fs.readdirSync(UPLOADS_DIR);
+      const candidates = new Set([rawId, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean));
+      for (const file of files) {
+        const base = file.replace(/\.[^/.]+$/, '');
+        const baseClean = base.replace(/^(?:reel|post)-/i, '');
+        if (candidates.has(base) || (cleanId.length > 4 && baseClean === cleanId)) {
+          try {
+            fs.unlinkSync(path.resolve(UPLOADS_DIR, file));
+            deletedCount += 1;
+          } catch {}
+        }
+      }
+    }
+
+    res.json({ success: true, deletedCount });
+  } catch (err: any) {
+    console.error('[Server] Delete media error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to delete media' });
+  }
+});
+
 // Service Worker Route with Service-Worker-Allowed and no-cache headers
 app.get('/sw.js', (_req, res) => {
   const publicSw = path.resolve(__dirname, 'public', 'sw.js');

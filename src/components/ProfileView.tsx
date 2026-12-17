@@ -36,6 +36,7 @@ import {
   createVideoFallbackDataUrl,
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
+import { deleteMediaFromIndexedDB } from '../utils/persistentMediaStore';
 import { JhalakLogo } from './JhalakLogo';
 
 interface ProfileViewProps {
@@ -255,8 +256,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     const fetchUserPosts = () => {
       loadUserPostsFromFirestore(user.id, user.email, user.username)
         .then((posts) => {
-          if (isMounted && posts && posts.length > 0) {
-            setFirestoreUserPosts(posts);
+          if (isMounted && Array.isArray(posts)) {
+            setFirestoreUserPosts(posts.filter((p) => p && p.id && !moderationService.isPermanentlyDeleted(p.id)));
           }
         })
         .catch(() => {});
@@ -307,10 +308,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     if (!targetUserId) return [];
     const postMap = new Map<string, Post>();
 
+    const getCanonicalId = (id?: string) => String(id || '').replace(/^(?:reel|post)-/i, '').trim();
+
     const addIfMatching = (p: any) => {
       if (p && p.id && isMatchingUser(p) && !moderationService.isPermanentlyDeleted(p.id)) {
-        if (!postMap.has(p.id)) {
-          postMap.set(p.id, p);
+        const key = getCanonicalId(p.id) || p.id;
+        if (!postMap.has(key)) {
+          postMap.set(key, p);
         }
       }
     };
@@ -347,9 +351,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
     } catch {}
 
-    const allPosts = Array.from(postMap.values());
-    const uniquePosts = Array.from(new Map(allPosts.map((p) => [p.id, p])).values());
-    return uniquePosts;
+    return Array.from(postMap.values());
   }, [userPosts, user, currentUser, isOwnProfile, firestoreUserPosts]);
 
   const [deletedPostIds, setDeletedPostIds] = useState<string[]>([]);
@@ -357,57 +359,65 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   // Direct instant delete from Profile
   const handleDeleteDirect = (postId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    const rawId = postId.replace(/^reel-/, '');
+    const cleanId = String(postId || '').replace(/^(?:reel|post)-/i, '').trim();
+    const variants = Array.from(
+      new Set([postId, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean))
+    );
+    const matchesTarget = (item: any) => {
+      if (!item || !item.id) return false;
+      const itemClean = String(item.id).replace(/^(?:reel|post)-/i, '').trim();
+      return variants.includes(item.id) || (Boolean(cleanId) && itemClean === cleanId);
+    };
 
     // 1. Immediately hide from profile UI state with 0 latency
-    setDeletedPostIds((prev) => Array.from(new Set([...prev, postId, rawId, `reel-${rawId}`])));
+    setDeletedPostIds((prev) => Array.from(new Set([...prev, ...variants])));
+    setFirestoreUserPosts((prev) => prev.filter((p) => !matchesTarget(p)));
 
-    // 2. Mark as permanently deleted in moderation service
+    // 2. Mark as permanently deleted in moderation service & clear media blob cache
     try {
       moderationService.deletePostPermanently(postId);
     } catch {}
+    deleteMediaFromIndexedDB(postId).catch(() => {});
 
     // 3. Clear from all potential localStorage post stores
     try {
-      const targetUserId = user?.id || '';
-      const targetUsername = user?.username || '';
-      const keysToClean = [
-        `ig_user_posts_${targetUserId}`,
-        `ig_user_posts_${targetUsername}`,
-        'ig_user_posts_user-me',
-        'ig_user_posts_brijmohan',
-        'ig_user_posts_brijmohan83097',
+      const arrayKeys = new Set<string>([
         'jhalak_uploaded_posts_v1',
         'jhalak_uploaded_reels_v1',
         'ig_posts',
         'ig_feed_posts',
-      ];
-      keysToClean.forEach((k) => {
+        'ig_reels',
+      ]);
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('ig_user_posts_')) arrayKeys.add(k);
+      }
+      arrayKeys.forEach((k) => {
         const raw = localStorage.getItem(k);
         if (raw) {
           try {
             const list = JSON.parse(raw);
             if (Array.isArray(list)) {
-              localStorage.setItem(k, JSON.stringify(list.filter((x: any) => x && x.id !== postId && x.id !== rawId && x.id !== `reel-${rawId}`)));
+              safeSetItem(k, JSON.stringify(list.filter((x: any) => x && !matchesTarget(x))));
             }
           } catch {}
         }
       });
     } catch {}
 
-    // 4. Trigger parent delete handler
+    // 4. Trigger parent delete handler (which also deletes from Firestore & App state)
     if (onDeletePost) {
       onDeletePost(postId);
     }
   };
 
   const safeResolvedPosts = React.useMemo(() => {
-    const list = (Array.isArray(resolvedUserPosts) ? resolvedUserPosts : []).filter(
-      (p) =>
-        isMatchingUser(p) &&
-        !deletedPostIds.includes(p.id) &&
-        !moderationService.isPermanentlyDeleted(p.id)
-    );
+    const deletedSet = new Set(deletedPostIds);
+    const list = (Array.isArray(resolvedUserPosts) ? resolvedUserPosts : []).filter((p) => {
+      if (!isMatchingUser(p) || moderationService.isPermanentlyDeleted(p.id)) return false;
+      const cleanId = String(p.id).replace(/^(?:reel|post)-/i, '').trim();
+      return !deletedSet.has(p.id) && !(cleanId && deletedSet.has(cleanId));
+    });
     return Array.from(new Map(list.map((p) => [p.id, p])).values());
   }, [resolvedUserPosts, deletedPostIds, isMatchingUser]);
 
