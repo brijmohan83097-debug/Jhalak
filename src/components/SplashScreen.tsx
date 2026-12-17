@@ -92,14 +92,18 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
         {/* Uploaded Central Blue Jhalak Reels Artwork Badge */}
         <div className="relative mb-5 flex items-center justify-center">
           <div className="absolute -inset-4 rounded-3xl bg-gradient-to-tr from-amber-500/40 via-blue-500/30 to-emerald-500/40 blur-2xl animate-pulse" />
-          <div className="relative transform transition-transform duration-700 hover:scale-105 flex items-center justify-center">
+          <div className="relative transform transition-transform duration-700 hover:scale-105 flex items-center justify-center w-44 h-44 sm:w-48 sm:h-48 rounded-[22%] overflow-hidden shadow-2xl bg-[#09276E]">
             <img
-              src="/logo.png"
+              src="/assets/aistudio/1789529945278_1c51dda0.png"
               alt="Jhalak Reels: Made in India"
-              className="w-44 h-44 sm:w-48 sm:h-48 object-contain drop-shadow-2xl rounded-3xl"
+              className="w-full h-full object-cover scale-[1.37] origin-center"
               draggable={false}
               onError={(e) => {
-                e.currentTarget.src = '/assets/jhalak-tiranga-logo.png';
+                if (!e.currentTarget.dataset.fallbackApplied) {
+                  e.currentTarget.dataset.fallbackApplied = 'true';
+                  e.currentTarget.className = 'w-full h-full object-contain';
+                  e.currentTarget.src = '/logo.png';
+                }
               }}
             />
           </div>

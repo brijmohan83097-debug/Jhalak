@@ -2,12 +2,14 @@ export interface BhojpuriTrack {
   id: string;
   title: string;
   artist: string;
-  category: 'Pawan Singh' | 'Khesari Lal' | 'Shilpi Raj' | 'Folk & Dholak' | 'Trending' | 'Royalty-Free' | 'Pixabay Audio';
+  language?: 'Hindi' | 'Bhojpuri' | string;
+  category: 'Pawan Singh' | 'Khesari Lal' | 'Shilpi Raj' | 'Folk & Dholak' | 'Trending' | 'Royalty-Free' | 'Pixabay Audio' | 'Hindi' | 'Bhojpuri';
   duration: string;
   tags: string[];
   notes: number[]; // Frequencies for instant synthetic Web Audio preview
   tempo: number;
   audioUrl?: string;
+  coverUrl?: string;
   isRoyaltyFree?: boolean;
 }
 

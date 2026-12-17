@@ -9,10 +9,18 @@ import {
   ArrowLeft,
   Check,
   Eye,
+  Volume2,
 } from 'lucide-react';
 import { Reel } from '../types';
 import { BHOJPURI_MUSIC_LIBRARY } from '../data/bhojpuriMusic';
-import { CURATED_ROYALTY_FREE_TRACKS } from '../services/audioApiService';
+import {
+  HINDI_BHOJPURI_SAMPLE_TRACKS,
+  SampleAudioTrack,
+} from '../data/sampleAudioTracks';
+import {
+  CURATED_ROYALTY_FREE_TRACKS,
+  realAudioPlayer,
+} from '../services/audioApiService';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 
 interface AudioDetailSheetProps {
@@ -102,6 +110,8 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
   const [previewDuration, setPreviewDuration] = useState(30);
   const [coverImgFailed, setCoverImgFailed] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [languageFilter, setLanguageFilter] = useState<'All' | 'Hindi' | 'Bhojpuri'>('All');
+  const [playingSampleTrackId, setPlayingSampleTrackId] = useState<string | null>(null);
   const [isSavedAudio, setIsSavedAudio] = useState<boolean>(() => {
     try {
       const raw = localStorage.getItem(SAVED_AUDIO_STORAGE_KEY);
@@ -130,6 +140,23 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     }
   }, [audioStorageKey]);
 
+  // Subscribe to sample track audio player updates
+  useEffect(() => {
+    if (!isOpen) return;
+    realAudioPlayer.setListener((isPlaying, activeId) => {
+      setPlayingSampleTrackId(isPlaying ? activeId : null);
+    });
+    return () => {
+      realAudioPlayer.stop();
+    };
+  }, [isOpen]);
+
+  // Filtered Hindi & Bhojpuri sample tracks
+  const filteredSampleTracks = useMemo(() => {
+    if (languageFilter === 'All') return HINDI_BHOJPURI_SAMPLE_TRACKS;
+    return HINDI_BHOJPURI_SAMPLE_TRACKS.filter((t) => t.language === languageFilter);
+  }, [languageFilter]);
+
   // Match reels using this audio track
   const matchingReels = useMemo(() => {
     const targetNorm = normalizeAudioName(safeTitle);
@@ -143,7 +170,6 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
       );
     });
 
-    // Place the currently viewed reel first if present
     if (!currentReelId) return exactMatches;
     const currentItem = exactMatches.find((r) => r.id === currentReelId);
     if (!currentItem) return exactMatches;
@@ -157,9 +183,14 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     }, 0);
   }, [matchingReels, reelViewsMap]);
 
-  // Resolve playable preview source (direct audioUrl -> curated library -> Bhojpuri synth -> reel video audio)
+  // Resolve playable preview source (direct audioUrl -> sample/curated library -> Bhojpuri synth -> reel video audio)
   const resolvedPreview = useMemo(() => {
     const norm = normalizeAudioName(safeTitle);
+    const sampleMatch = HINDI_BHOJPURI_SAMPLE_TRACKS.find(
+      (t) =>
+        t.title.toLowerCase().includes(norm) ||
+        norm.includes(t.title.toLowerCase())
+    );
     const curatedMatch = CURATED_ROYALTY_FREE_TRACKS.find(
       (t) =>
         t.title.toLowerCase().includes(norm) ||
@@ -173,6 +204,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
 
     const directAudioUrl =
       audioUrl ||
+      sampleMatch?.audioUrl ||
       curatedMatch?.previewUrl ||
       bhojpuriMatch?.audioUrl ||
       matchingReels.find((r) => r.audioUrl)?.audioUrl ||
@@ -186,10 +218,11 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     return {
       url: directAudioUrl || reelVideoFallback,
       isDirectAudio: Boolean(directAudioUrl),
-      notes: bhojpuriMatch?.notes || [392, 440, 523, 587, 523, 440, 392, 330],
-      tempo: bhojpuriMatch?.tempo || 120,
+      notes: sampleMatch?.notes || bhojpuriMatch?.notes || [392, 440, 523, 587, 523, 440, 392, 330],
+      tempo: sampleMatch?.tempo || bhojpuriMatch?.tempo || 120,
       cover:
         audioCoverUrl ||
+        sampleMatch?.coverUrl ||
         curatedMatch?.coverUrl ||
         matchingReels[0]?.audioCover ||
         matchingReels[0]?.userAvatar ||
@@ -214,7 +247,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     }
   }, []);
 
-  const stopAllPreview = useCallback(() => {
+  const stopHeroPreview = useCallback(() => {
     stopSynthPreview();
     const el = mediaRef.current;
     if (el) {
@@ -226,6 +259,12 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     setIsPlayingPreview(false);
     setPreviewCurrentTime(0);
   }, [stopSynthPreview]);
+
+  const stopAllPreview = useCallback(() => {
+    stopHeroPreview();
+    realAudioPlayer.stop();
+    setPlayingSampleTrackId(null);
+  }, [stopHeroPreview]);
 
   const startSynthPreview = useCallback(() => {
     stopSynthPreview();
@@ -276,7 +315,6 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     pauseAllMedia();
     setPreviewCurrentTime(0);
 
-    // Attempt preview start cleanly
     const el = mediaRef.current;
     if (el && resolvedPreview.url) {
       el.currentTime = 0;
@@ -296,6 +334,10 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
   }, [isOpen, resolvedPreview.url, stopAllPreview]);
 
   const handleTogglePreview = useCallback(() => {
+    // Pause any sample song currently playing before toggling hero preview
+    realAudioPlayer.stop();
+    setPlayingSampleTrackId(null);
+
     const el = mediaRef.current;
     if (isPlayingPreview) {
       stopSynthPreview();
@@ -320,6 +362,20 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
       startSynthPreview();
     }
   }, [isPlayingPreview, resolvedPreview.url, startSynthPreview, stopSynthPreview]);
+
+  const handleToggleSampleTrack = useCallback(
+    (track: SampleAudioTrack) => {
+      // Pause top hero audio preview so two tracks never overlap
+      stopHeroPreview();
+      realAudioPlayer.playTrack({
+        id: track.id,
+        previewUrl: track.audioUrl,
+        notes: track.notes,
+        tempo: track.tempo,
+      });
+    },
+    [stopHeroPreview]
+  );
 
   const handleSeekPreview = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextTime = Number(e.target.value);
@@ -372,7 +428,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
       className="fixed inset-0 z-50 bg-neutral-950 text-white flex flex-col overflow-hidden select-none animate-in fade-in duration-200"
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Hidden Real Media Element for Audio/Video Track Preview */}
+      {/* Hidden Real Media Element for Hero Audio/Video Track Preview */}
       {resolvedPreview.url && (
         <video
           ref={mediaRef}
@@ -391,7 +447,6 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
             setPreviewCurrentTime(e.currentTarget.currentTime || 0);
           }}
           onError={() => {
-            // If direct media fails during active playback, fall back cleanly to Web Audio preview
             if (isPlayingPreview) {
               startSynthPreview();
             }
@@ -596,8 +651,8 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
             </div>
 
             {matchingReels.length === 0 ? (
-              <div className="rounded-2xl bg-neutral-900/60 border border-white/10 p-8 text-center">
-                <Music className="w-8 h-8 text-neutral-500 mx-auto mb-2" />
+              <div className="rounded-2xl bg-neutral-900/60 border border-white/10 p-6 text-center">
+                <Music className="w-7 h-7 text-neutral-500 mx-auto mb-2" />
                 <p className="text-sm font-medium text-neutral-300">
                   Be the first to create a reel with this audio
                 </p>
@@ -677,6 +732,113 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
                 })}
               </div>
             )}
+          </section>
+
+          {/* Hindi & Bhojpuri Sample Tracks List (Tap song to play/pause, Use audio to open Camera) */}
+          <section id="hindi-bhojpuri-tracks-section" className="space-y-3 pt-2 border-t border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm sm:text-base font-bold text-white">
+                  Hindi & Bhojpuri Tracks
+                </h2>
+                <p className="text-xs text-neutral-400">
+                  Tap song to play/pause • Tap Use audio for your Reel
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {(['All', 'Hindi', 'Bhojpuri'] as const).map((lang) => {
+                  const active = languageFilter === lang;
+                  return (
+                    <button
+                      key={lang}
+                      type="button"
+                      id={`audio-page-filter-${lang.toLowerCase()}`}
+                      onClick={() => setLanguageFilter(lang)}
+                      className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                        active
+                          ? 'bg-rose-500 text-white shadow-xs'
+                          : 'bg-white/10 text-neutral-300 hover:bg-white/20'
+                      }`}
+                    >
+                      {lang}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {filteredSampleTracks.map((track) => {
+                const isTrackPlaying = playingSampleTrackId === track.id;
+
+                return (
+                  <div
+                    key={track.id}
+                    id={`audio-page-sample-track-${track.id}`}
+                    onClick={() => handleToggleSampleTrack(track)}
+                    className={`flex items-center justify-between gap-3 p-2.5 sm:p-3 rounded-2xl border transition cursor-pointer ${
+                      isTrackPlaying
+                        ? 'bg-rose-500/15 border-rose-500/70'
+                        : 'bg-neutral-900/80 border-white/10 hover:bg-neutral-800/80'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-neutral-800 border border-white/15 flex-shrink-0">
+                        <img
+                          src={track.coverUrl}
+                          alt={track.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute inset-0 bg-black/40 flex items-center justify-center">
+                          {isTrackPlaying ? (
+                            <Pause className="w-4 h-4 fill-white text-white" />
+                          ) : (
+                            <Play className="w-4 h-4 fill-white text-white ml-0.5" />
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <h3 className="text-sm font-bold text-white truncate">
+                            {track.title}
+                          </h3>
+                          {isTrackPlaying && (
+                            <Volume2 className="w-3.5 h-3.5 text-rose-400 animate-pulse flex-shrink-0" />
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-xs text-neutral-400 truncate mt-0.5">
+                          <span className="truncate">{track.artist}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-amber-400 font-semibold flex-shrink-0">
+                            {track.language}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums flex-shrink-0">{track.duration}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      id={`audio-page-use-sample-${track.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        stopAllPreview();
+                        onUseAudio(track.title, track.artist, track.audioUrl, track.coverUrl);
+                        onClose();
+                      }}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-95 text-xs font-bold text-white flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer transition"
+                    >
+                      <Clapperboard className="w-3.5 h-3.5" />
+                      <span>Use audio</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </section>
         </div>
       </div>

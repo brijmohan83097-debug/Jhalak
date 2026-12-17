@@ -9,9 +9,8 @@ import {
   Disc,
   Flame,
   Volume2,
-  Sparkles,
   Loader2,
-  Radio,
+  Sparkles,
 } from 'lucide-react';
 import {
   RealAudioTrack,
@@ -35,28 +34,27 @@ export interface ReelsAudioSelectorProps {
 }
 
 const QUICK_SEARCH_CHIPS = [
-  'Royalty-Free',
-  'Pixabay Audio',
-  'Lofi Beats',
-  'Cinematic',
-  'Vlog Pop',
-  'Indian Flute',
-  'Bhojpuri Hits',
+  'Hindi',
+  'Bhojpuri',
   'Pawan Singh',
   'Khesari Lal',
+  'Shilpi Raj',
+  'Bollywood',
   'Dholak',
+  'Lofi',
+  'Cinematic',
 ];
 
 const AUDIO_CATEGORIES = [
   'All',
-  'Royalty-Free',
-  'Pixabay Audio',
+  'Hindi',
+  'Bhojpuri',
+  'Folk & Dholak',
   'Lofi Beats',
   'Vlog Pop',
-  'Folk & Dholak',
   'Cinematic',
   'Acoustic',
-  'Trending',
+  'Royalty-Free',
 ] as const;
 
 export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
@@ -66,8 +64,8 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
   selectedTrackId,
   currentTrackTitle,
   isInline = false,
-  title = '🎵 Add Music',
-  subtitle = 'Free Pixabay & Royalty-Free Songs (Licensed for Reels)',
+  title = 'Hindi & Bhojpuri Audio',
+  subtitle = 'Tap any song to play/pause preview • Tap Use audio for Reels',
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -101,11 +99,11 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
         const results = await searchRealAudioTracks(searchQuery, selectedCategory);
         setTracks(results);
       } catch {
-        // Silently keep catalog
+        // Keep current catalog on transient failure
       } finally {
         setIsLoading(false);
       }
-    }, 280);
+    }, 220);
 
     return () => {
       if (searchDebounceRef.current) {
@@ -117,31 +115,29 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
   const handleTogglePlay = (track: RealAudioTrack, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
 
-    if (previewingTrackId === track.id) {
-      realAudioPlayer.stop();
-    } else {
-      realAudioPlayer.playTrack({
-        id: track.id,
-        previewUrl: track.previewUrl,
-      });
-    }
+    realAudioPlayer.playTrack({
+      id: track.id,
+      previewUrl: track.previewUrl,
+      notes: track.notes,
+      tempo: track.tempo,
+    });
   };
 
   const handleSelect = (track: RealAudioTrack) => {
     realAudioPlayer.stop();
-    // Build unified track object compatible with both BhojpuriTrack and Reel audio
     const unified = {
       id: track.id,
       title: track.title,
       artist: track.artist,
+      language: track.language || (track.category === 'Bhojpuri' ? 'Bhojpuri' : 'Hindi'),
       category: track.category,
       duration: track.duration,
       audioUrl: track.previewUrl,
       coverUrl: track.coverUrl,
       isRoyaltyFree: true,
       tags: track.tags || ['royalty-free', 'music'],
-      notes: [440, 523, 659],
-      tempo: 124,
+      notes: track.notes || [392, 440, 523, 587],
+      tempo: track.tempo || 124,
     };
     onSelectTrack(unified);
     if (onClose) {
@@ -163,15 +159,12 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
       {/* Header */}
       <div className="flex items-center justify-between pb-2.5 border-b border-neutral-200/60 dark:border-neutral-800 flex-shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-rose-500 via-pink-500 to-amber-500 flex items-center justify-center text-white shadow-xs flex-shrink-0">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-rose-500 via-pink-500 to-amber-500 flex items-center justify-center text-white shadow-xs flex-shrink-0">
             <Music className="w-4 h-4" />
           </div>
           <div className="min-w-0">
-            <h3 className="text-sm sm:text-base font-bold text-neutral-900 dark:text-white flex items-center gap-1.5 truncate">
-              <span>{title}</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1 flex-shrink-0">
-                <Radio className="w-3 h-3 animate-pulse" /> Live Audio API
-              </span>
+            <h3 className="text-sm sm:text-base font-bold text-neutral-900 dark:text-white truncate">
+              {title}
             </h3>
             <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
               {subtitle}
@@ -187,7 +180,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
               realAudioPlayer.stop();
               onClose();
             }}
-            className="p-1.5 rounded-full text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition cursor-pointer"
+            className="min-w-[40px] min-h-[40px] rounded-full text-neutral-400 hover:text-neutral-900 dark:hover:text-white flex items-center justify-center transition cursor-pointer"
             title="Close audio selector"
           >
             <X className="w-5 h-5" />
@@ -209,7 +202,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search royalty-free songs, lofi, cinematic, pop, flute..."
+            placeholder="Search Hindi, Bhojpuri, Pawan Singh, Khesari Lal, Lofi..."
             className="w-full bg-transparent text-xs sm:text-sm text-neutral-900 dark:text-white placeholder-neutral-400 focus:outline-none font-medium"
           />
           {searchQuery && (
@@ -229,15 +222,20 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
       {/* Quick Search Chips */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1.5 mb-1 flex-shrink-0">
         <span className="text-[11px] font-semibold text-neutral-400 flex items-center gap-0.5 flex-shrink-0 mr-1">
-          <Flame className="w-3 h-3 text-rose-500" /> Hits:
+          <Flame className="w-3 h-3 text-rose-500" /> Trending:
         </span>
         {QUICK_SEARCH_CHIPS.map((chip) => (
           <button
             key={chip}
             type="button"
             onClick={() => {
-              setSearchQuery(chip);
-              setSelectedCategory('All');
+              if (chip === 'Hindi' || chip === 'Bhojpuri') {
+                setSearchQuery('');
+                setSelectedCategory(chip);
+              } else {
+                setSearchQuery(chip);
+                setSelectedCategory('All');
+              }
             }}
             className="px-2.5 py-0.5 rounded-lg text-[11px] font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-neutral-700 border border-neutral-200/60 dark:border-neutral-700/60 whitespace-nowrap transition cursor-pointer"
           >
@@ -246,7 +244,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
         ))}
       </div>
 
-      {/* Category Filter Pills */}
+      {/* Category Filter Tabs */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-2.5 mb-1.5 border-b border-neutral-200/50 dark:border-neutral-800/80 flex-shrink-0">
         {AUDIO_CATEGORIES.map((cat) => {
           const isSelected = selectedCategory === cat;
@@ -256,7 +254,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
               id={`audio-cat-${cat.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}
               type="button"
               onClick={() => setSelectedCategory(cat)}
-              className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition cursor-pointer flex items-center gap-1 ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer flex items-center gap-1 ${
                 isSelected
                   ? 'bg-rose-500 text-white shadow-xs'
                   : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700'
@@ -274,19 +272,19 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
           <div className="flex items-center gap-2 truncate">
             <Disc className="w-4 h-4 text-rose-500 animate-spin flex-shrink-0" />
             <span className="text-neutral-800 dark:text-neutral-200 truncate">
-              Attached Sound:{' '}
+              Selected audio:{' '}
               <strong className="text-rose-600 dark:text-rose-400">
                 {currentTrackTitle || 'Selected Soundtrack'}
               </strong>
             </span>
           </div>
-          <span className="text-[10px] uppercase font-bold text-rose-500 bg-rose-500/10 px-2 py-0.5 rounded-full flex-shrink-0">
-            Attached
+          <span className="text-[11px] font-semibold text-rose-500 flex-shrink-0">
+            Active
           </span>
         </div>
       )}
 
-      {/* Track List */}
+      {/* Track List — Tap song to play/pause, tap "Use audio" to select in Camera/Reel */}
       <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 min-h-[160px] max-h-[380px] sm:max-h-[440px]">
         {tracks.length === 0 && !isLoading ? (
           <div className="py-10 text-center text-xs text-neutral-400">
@@ -295,7 +293,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
               No songs found matching "{searchQuery}"
             </p>
             <p className="mt-1 text-neutral-500">
-              Try searching "lofi", "ambient", "bollywood", or "cinematic"
+              Try searching "Hindi", "Bhojpuri", "Pawan Singh", or "Lofi"
             </p>
             <button
               type="button"
@@ -303,7 +301,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                 setSearchQuery('');
                 setSelectedCategory('All');
               }}
-              className="mt-3 px-3 py-1 text-xs font-semibold text-rose-500 bg-rose-50 dark:bg-rose-950/40 rounded-lg hover:bg-rose-100 transition cursor-pointer"
+              className="mt-3 px-3 py-1.5 text-xs font-semibold text-rose-500 bg-rose-50 dark:bg-rose-950/40 rounded-lg hover:bg-rose-100 transition cursor-pointer"
             >
               Reset Filters
             </button>
@@ -315,46 +313,50 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
               selectedTrackId === track.id ||
               (currentTrackTitle &&
                 currentTrackTitle.toLowerCase().trim().includes(track.title.toLowerCase().trim()));
+            const displayLang = track.language || track.category;
 
             return (
               <div
                 key={track.id}
                 id={`audio-track-${track.id}`}
-                onClick={() => handleSelect(track)}
+                onClick={(e) => handleTogglePlay(track, e)}
                 className={`group flex items-center justify-between p-2 sm:p-2.5 rounded-xl border transition cursor-pointer ${
-                  isSelected
+                  isPlaying
+                    ? 'bg-rose-500/10 dark:bg-neutral-800 border-rose-500/60 ring-1 ring-rose-500/35'
+                    : isSelected
                     ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-500 shadow-xs'
-                    : isPlaying
-                    ? 'bg-rose-50/50 dark:bg-neutral-800 border-rose-400/60 ring-1 ring-rose-500/40'
                     : 'bg-white dark:bg-neutral-800/60 border-neutral-200/80 dark:border-neutral-700/60 hover:bg-neutral-100 dark:hover:bg-neutral-800'
                 }`}
               >
-                {/* Left: Play button + Artwork + Track info */}
+                {/* Left: Cover Artwork + Play/Pause overlay + Track info */}
                 <div className="flex items-center gap-2.5 min-w-0 pr-2">
                   <button
                     type="button"
                     onClick={(e) => handleTogglePlay(track, e)}
-                    className={`w-9 h-9 rounded-xl flex items-center justify-center transition active:scale-95 cursor-pointer flex-shrink-0 relative overflow-hidden ${
-                      isPlaying
-                        ? 'bg-rose-500 text-white shadow-md'
-                        : 'bg-neutral-100 dark:bg-neutral-700 text-neutral-800 dark:text-neutral-200 hover:bg-rose-500 hover:text-white'
-                    }`}
-                    title={isPlaying ? 'Pause song' : 'Play song stream'}
-                    aria-label={isPlaying ? 'Pause' : 'Play preview'}
+                    className="relative w-11 h-11 rounded-xl overflow-hidden flex-shrink-0 border border-neutral-200/60 dark:border-neutral-700 cursor-pointer group/cover"
+                    title={isPlaying ? 'Pause song' : 'Play song preview'}
+                    aria-label={isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
                   >
-                    {isPlaying ? (
-                      <Pause className="w-4 h-4 fill-white" />
-                    ) : (
-                      <Play className="w-4 h-4 fill-current ml-0.5" />
-                    )}
+                    <img
+                      src={track.coverUrl}
+                      alt={track.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    <span
+                      className={`absolute inset-0 flex items-center justify-center transition ${
+                        isPlaying
+                          ? 'bg-black/50 text-white'
+                          : 'bg-black/35 group-hover/cover:bg-black/55 text-white'
+                      }`}
+                    >
+                      {isPlaying ? (
+                        <Pause className="w-4 h-4 fill-white" />
+                      ) : (
+                        <Play className="w-4 h-4 fill-white ml-0.5" />
+                      )}
+                    </span>
                   </button>
-
-                  {/* Artwork cover image */}
-                  <img
-                    src={track.coverUrl}
-                    alt={track.title}
-                    className="w-9 h-9 rounded-lg object-cover flex-shrink-0 border border-neutral-200/60 dark:border-neutral-700"
-                  />
 
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
@@ -362,46 +364,43 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                         {track.title}
                       </h4>
                       {isPlaying && (
-                        <span className="flex items-center gap-0.5 text-rose-500">
-                          <Volume2 className="w-3 h-3 animate-bounce" />
-                        </span>
+                        <Volume2 className="w-3.5 h-3.5 text-rose-500 animate-pulse flex-shrink-0" />
                       )}
                     </div>
-                    <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                    <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
                       <span className="truncate">{track.artist}</span>
-                      <span>•</span>
-                      <span className="text-rose-500 font-semibold">{track.category}</span>
-                      <span className="text-[9px] px-1 py-0.2 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-                        Royalty-Free
+                      <span aria-hidden="true">·</span>
+                      <span className="text-rose-500 font-semibold flex-shrink-0">
+                        {displayLang}
                       </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums flex-shrink-0">{track.duration}</span>
                     </div>
                   </div>
                 </div>
 
-                {/* Right: Duration + Use Audio Button */}
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  <span className="text-[10px] font-medium text-neutral-400 hidden sm:inline">
-                    {track.duration}
-                  </span>
+                {/* Right: Use Audio Button */}
+                <div className="flex items-center flex-shrink-0">
                   <button
                     type="button"
+                    id={`use-audio-track-${track.id}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleSelect(track);
                     }}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition active:scale-95 cursor-pointer flex items-center gap-1 ${
+                    className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold transition active:scale-95 cursor-pointer flex items-center gap-1 whitespace-nowrap ${
                       isSelected
                         ? 'bg-rose-500 text-white shadow-xs'
-                        : 'bg-neutral-100 dark:bg-white/10 hover:bg-rose-500 hover:text-white text-neutral-800 dark:text-white'
+                        : 'bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 text-white hover:opacity-95'
                     }`}
                   >
                     {isSelected ? (
                       <>
                         <Check className="w-3.5 h-3.5" />
-                        <span>Attached</span>
+                        <span>Selected</span>
                       </>
                     ) : (
-                      <span>Use Track</span>
+                      <span>Use audio</span>
                     )}
                   </button>
                 </div>
@@ -414,9 +413,9 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
       {/* Footer Info */}
       <div className="mt-2 pt-2 border-t border-neutral-200/60 dark:border-neutral-800/80 flex items-center justify-between text-[11px] text-neutral-400 flex-shrink-0">
         <span className="flex items-center gap-1">
-          <Sparkles className="w-3 h-3 text-amber-500" /> Real streaming audio previews
+          <Sparkles className="w-3 h-3 text-amber-500" /> Tap song to play/pause
         </span>
-        <span>{tracks.length} royalty-free songs</span>
+        <span className="tabular-nums">{tracks.length} tracks</span>
       </div>
     </div>
   );

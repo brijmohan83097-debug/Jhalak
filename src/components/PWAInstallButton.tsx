@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Download, Smartphone, X, Check } from 'lucide-react';
+import { Download, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { JhalakLogo } from './JhalakLogo';
 
 interface PWAInstallButtonProps {
   className?: string;
@@ -85,9 +86,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
             <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-neutral-900 p-6 shadow-2xl border border-neutral-200 dark:border-neutral-800">
               <div className="flex items-center justify-between pb-3 border-b border-neutral-100 dark:border-neutral-800 mb-4">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-500 via-rose-500 to-purple-600 flex items-center justify-center text-white font-bold text-xs">
-                    झ
-                  </div>
+                  <JhalakLogo size={34} showGlow={false} />
                   <div>
                     <h3 className="text-sm font-semibold text-neutral-900 dark:text-white leading-tight">
                       Install Jhalak on iOS

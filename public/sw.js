@@ -1,8 +1,8 @@
 // Jhalak Reels PWA Service Worker (sw.js)
 // Enables PWA caching, fast loading, and offline reliability
 
-const CACHE_NAME = 'jhalak-pwa-v1.1';
-const RUNTIME_CACHE = 'jhalak-runtime-v1.1';
+const CACHE_NAME = 'jhalak-pwa-v1.2';
+const RUNTIME_CACHE = 'jhalak-runtime-v1.2';
 
 // Core assets required for instant loading and offline app shell
 const PRECACHE_ASSETS = [
@@ -10,8 +10,11 @@ const PRECACHE_ASSETS = [
   '/index.html',
   '/manifest.webmanifest',
   '/manifest.json',
-  '/icon.svg',
+  '/site.webmanifest',
+  '/assets/aistudio/1789529945278_1c51dda0.png',
+  '/logo.png',
   '/favicon-32x32.png',
+  '/favicon-16x16.png',
   '/apple-touch-icon.png',
   '/pwa-192x192.png',
   '/pwa-512x512.png',

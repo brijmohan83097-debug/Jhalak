@@ -9,13 +9,8 @@ interface JhalakLogoProps {
 
 /**
  * Jhalak Official Brand Logo
- * Displays the official 3D Tiranga blue squircle app icon badge:
- * - Royal Blue beveled squircle frame with ambient depth
- * - 3D Volumetric Indian Tiranga (Saffron, White, Emerald Green) ribbon 'J' loop
- * - Filmstrip slate with white play button
- * - Festive Indian folk dancer silhouettes & golden musical notes
- * - Sparkling 4-point stars & golden bokeh dust
- * - Metallic gold embossed "JHALAK" branding & crisp white "Reels: Made in India"
+ * Renders the new uploaded Jhalak badge icon cleanly across headers,
+ * navigation bars, splash/welcome screens, and video watermarks.
  */
 export const JhalakLogo: React.FC<JhalakLogoProps> = ({
   size = 48,
@@ -38,17 +33,22 @@ export const JhalakLogo: React.FC<JhalakLogoProps> = ({
         />
       )}
 
-      {/* Official 3D Jhalak Tiranga App Logo Badge */}
-      <img
-        src="/logo.png"
-        alt="Jhalak Reels: Made in India"
-        className="relative z-10 w-full h-full object-contain filter drop-shadow-md rounded-[22%]"
-        draggable={false}
-        onError={(e) => {
-          // Fallback to assets copy or SVG if needed
-          e.currentTarget.src = '/assets/jhalak-tiranga-logo.png';
-        }}
-      />
+      {/* Official Jhalak App Logo Badge */}
+      <div className="relative z-10 w-full h-full rounded-[22%] overflow-hidden shadow-md bg-[#09276E]">
+        <img
+          src="/assets/aistudio/1789529945278_1c51dda0.png"
+          alt="Jhalak Reels: Made in India"
+          className="w-full h-full object-cover scale-[1.37] origin-center"
+          draggable={false}
+          onError={(e) => {
+            if (!e.currentTarget.dataset.fallbackApplied) {
+              e.currentTarget.dataset.fallbackApplied = 'true';
+              e.currentTarget.className = 'w-full h-full object-contain';
+              e.currentTarget.src = '/logo.png';
+            }
+          }}
+        />
+      </div>
     </div>
   );
 };

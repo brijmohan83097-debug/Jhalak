@@ -1,0 +1,72 @@
+{
+  "id": "/",
+  "name": "Jhalak Reels: Made in India",
+  "short_name": "Jhalak Reels",
+  "description": "Jhalak Reels: Made in India - Modern, responsive photo and video sharing platform with reels, stories, creator tools, and regional Indian content.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#1E52B5",
+  "background_color": "#030F2C",
+  "categories": ["social", "entertainment", "photo"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/screenshots/screenshot-mobile-1.png",
+      "sizes": "1080x1920",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Jhalak Reels Home Feed & Stories"
+    },
+    {
+      "src": "/screenshots/screenshot-mobile-2.png",
+      "sizes": "1080x1920",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Fullscreen Trending Bhojpuri Reels Player"
+    },
+    {
+      "src": "/screenshots/screenshot-desktop-1.png",
+      "sizes": "1920x1080",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Jhalak Reels Desktop Web Experience"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Watch Reels",
+      "short_name": "Reels",
+      "description": "Watch trending Bhojpuri video reels",
+      "url": "/?tab=reels",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Create Reel",
+      "short_name": "Create",
+      "description": "Record or upload new Bhojpuri reel",
+      "url": "/?action=create",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

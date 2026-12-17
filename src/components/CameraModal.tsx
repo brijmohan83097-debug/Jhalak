@@ -53,6 +53,7 @@ import {
   BHOJPURI_MUSIC_LIBRARY,
   BhojpuriTrack,
 } from '../data/bhojpuriMusic';
+import { HINDI_BHOJPURI_SAMPLE_TRACKS } from '../data/sampleAudioTracks';
 import { CURATED_ROYALTY_FREE_TRACKS } from '../services/audioApiService';
 import { ReelsAudioSelector } from './ReelsAudioSelector';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
@@ -434,15 +435,45 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       const rawTitle = typeof input === 'string' ? input : input.title;
       const rawArtist = typeof input === 'string' ? undefined : input.artist;
       const rawUrl = typeof input === 'string' ? undefined : input.audioUrl;
+      const rawCover = typeof input === 'string' ? undefined : input.coverUrl;
       const cleanTitle = (rawTitle || '').split('•')[0].split('—')[0].trim();
       if (!cleanTitle) return null;
+
+      const sampleMatch = HINDI_BHOJPURI_SAMPLE_TRACKS.find(
+        (t) =>
+          t.title.toLowerCase().includes(cleanTitle.toLowerCase()) ||
+          cleanTitle.toLowerCase().includes(t.title.toLowerCase()) ||
+          t.id.toLowerCase() === cleanTitle.toLowerCase()
+      );
+      if (sampleMatch) {
+        return {
+          id: sampleMatch.id,
+          title: sampleMatch.title,
+          artist: sampleMatch.artist,
+          language: sampleMatch.language,
+          category: sampleMatch.language,
+          duration: sampleMatch.duration,
+          tags: sampleMatch.tags,
+          notes: sampleMatch.notes,
+          tempo: sampleMatch.tempo,
+          audioUrl: rawUrl || sampleMatch.audioUrl,
+          coverUrl: rawCover || sampleMatch.coverUrl,
+          isRoyaltyFree: true,
+        };
+      }
 
       const bhojpuriMatch = BHOJPURI_MUSIC_LIBRARY.find(
         (t) =>
           t.title.toLowerCase().includes(cleanTitle.toLowerCase()) ||
           t.id.toLowerCase() === cleanTitle.toLowerCase()
       );
-      if (bhojpuriMatch) return bhojpuriMatch;
+      if (bhojpuriMatch) {
+        return {
+          ...bhojpuriMatch,
+          audioUrl: rawUrl || bhojpuriMatch.audioUrl,
+          coverUrl: rawCover || bhojpuriMatch.coverUrl,
+        };
+      }
 
       const curatedMatch = CURATED_ROYALTY_FREE_TRACKS.find((t) =>
         t.title.toLowerCase().includes(cleanTitle.toLowerCase())
@@ -452,12 +483,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           id: curatedMatch.id,
           title: curatedMatch.title,
           artist: curatedMatch.artist,
+          language: curatedMatch.language,
           category: 'Royalty-Free',
           duration: curatedMatch.duration,
           tags: curatedMatch.tags,
-          notes: [392, 440, 523, 587, 523, 440],
-          tempo: 120,
-          audioUrl: curatedMatch.previewUrl,
+          notes: curatedMatch.notes || [392, 440, 523, 587, 523, 440],
+          tempo: curatedMatch.tempo || 120,
+          audioUrl: rawUrl || curatedMatch.previewUrl,
+          coverUrl: rawCover || curatedMatch.coverUrl,
           isRoyaltyFree: true,
         };
       }
@@ -472,6 +505,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         notes: [392, 440, 523, 587, 523, 440, 392, 330],
         tempo: 120,
         audioUrl: rawUrl,
+        coverUrl: rawCover,
         isRoyaltyFree: true,
       };
     },
@@ -1888,6 +1922,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       audioTitle: isVideo ? effectiveAudio : undefined,
       audioArtist: isVideo ? selectedAudio?.artist || author.username : undefined,
       audioUrl: selectedAudio?.audioUrl,
+      audioCover: isVideo ? selectedAudio?.coverUrl : undefined,
       createdAt: now,
       createdAtIso: new Date(now).toISOString(),
       isUserCreated: true,
@@ -1909,6 +1944,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         audioTitle: effectiveAudio,
         audioArtist: selectedAudio?.artist || author.username,
         audioUrl: selectedAudio?.audioUrl,
+        audioCover: selectedAudio?.coverUrl,
         likesCount: 0,
         commentsCount: 0,
         sharesCount: 0,
