@@ -53,10 +53,10 @@ import { ProductWhatsAppModal } from './ProductWhatsAppModal';
 import { recommendationEngine, inferLanguage, inferCategory, isNewlyCreated } from '../services/recommendationEngine';
 import { moderationService } from '../services/moderationService';
 import { adMobService, AdMobNativeAd, ADMOB_CONFIG } from '../services/adMobService';
-import { isSuperAdmin } from '../constants/admin';
 import { AdMobNativeReelAd } from './AdMobNativeReelAd';
 import { safeEncodeURIComponent } from '../utils/safeEncoding';
-import { incrementViewCountInFirestore } from '../services/firebase';
+import { auth, incrementViewCountInFirestore } from '../services/firebase';
+import { isPostOwnedByUser } from '../utils/ownership';
 import {
   pauseAllMedia,
   getGlobalReelsMuted,
@@ -92,6 +92,7 @@ interface ReelsViewProps {
   onReportReel?: (reel: Reel, reason: string) => void;
   onBlockUser?: (username: string) => void;
   onDeleteReel?: (reelId: string) => void;
+  canDeleteFromProfile?: boolean;
   onUpdatePostPrivacy?: (reelId: string, privacy: 'public' | 'private') => void;
   onUploadReel?: () => void;
   onRequireAuth?: (action: 'like' | 'comment' | 'upload' | 'profile') => void;
@@ -247,24 +248,23 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
   const viewedReelsSessionRef = useRef<Set<string>>(new Set());
 
-  const incrementReelView = useCallback((reelId: string, baseViews?: number, reelUserId?: string, reelUsername?: string, isUserCreated?: boolean, userEmail?: string) => {
+  const incrementReelView = useCallback((reelId: string, baseViews?: number, reelUserId?: string, reelUsername?: string, _isUserCreated?: boolean, userEmail?: string) => {
     if (!reelId) return;
 
     // Strictly real views: Do not count views when the creator watches their own video
     const myId = (currentUser?.id || localStorage.getItem('ig_current_user_id') || '').trim().toLowerCase();
-    const myUsername = (currentUser?.username || localStorage.getItem('ig_current_username') || '').toLowerCase().replace(/^@/, '').trim();
-    const myEmail = (currentUser?.email || '').toLowerCase().trim();
     const authorId = (reelUserId || '').trim().toLowerCase();
     const authorUsername = (reelUsername || '').toLowerCase().replace(/^@/, '').trim();
-    const authorEmail = (userEmail || '').toLowerCase().trim();
 
     if (
-      (myId && authorId && myId === authorId) ||
-      (myUsername && authorUsername && myUsername === authorUsername) ||
-      (myEmail && authorEmail && myEmail === authorEmail) ||
+      isPostOwnedByUser(
+        { userId: reelUserId, username: reelUsername, userEmail },
+        currentUser,
+        auth.currentUser?.uid,
+        auth.currentUser?.email
+      ) ||
       authorId === 'user-me' ||
-      authorUsername === 'you' ||
-      isUserCreated === true
+      authorUsername === 'you'
     ) {
       return; // Creator watching their own video: never count creator's own view!
     }
@@ -643,57 +643,18 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const isPlaying = currentReel ? Boolean(playingReelIds[currentReel.id]) : false;
 
   const isOwner = Boolean(
-    currentReel && (
-      isSuperAdmin(currentUser) ||
-      (currentUser?.id && currentReel?.userId && currentUser.id === currentReel.userId) ||
-      (currentUser?.username && currentReel?.username && (
-        currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-        currentReel.username.toLowerCase().replace(/^@/, '').trim()
-      )) ||
-      (currentUser?.email && (currentReel as any)?.userEmail && (
-        currentUser.email.toLowerCase().trim() ===
-        String((currentReel as any).userEmail).toLowerCase().trim()
-      )) ||
-      currentReel.userId === 'user-me' ||
-      currentReel.username === 'you'
-    )
+    currentReel &&
+      isPostOwnedByUser(
+        currentReel,
+        currentUser,
+        auth.currentUser?.uid,
+        auth.currentUser?.email
+      )
   );
 
   const handleDeleteCurrentReel = () => {
-    if (!currentReel) return;
-    const reelToDelete = currentReel;
-    const targetCleanId = String(reelToDelete.id || '').replace(/^(?:reel|post)-/i, '').trim();
     setShowOptionsMenu(false);
-
-    if (videoRefs.current[activeIndex]) {
-      try {
-        videoRefs.current[activeIndex]?.pause();
-      } catch {}
-    }
-
-    moderationService.deletePostPermanently(reelToDelete.id);
-    deleteMediaFromIndexedDB(reelToDelete.id).catch(() => {});
-
-    setQueue((prev) => {
-      const next = prev.filter((r) => {
-        if (adMobService.isAdItem(r)) return true;
-        if (r.id === reelToDelete.id) return false;
-        const rClean = String(r.id || '').replace(/^(?:reel|post)-/i, '').trim();
-        return !(targetCleanId && rClean === targetCleanId);
-      });
-      if (activeIndex >= next.length && next.length > 0) {
-        setActiveIndex(Math.max(0, next.length - 1));
-      } else if (next.length === 0) {
-        setActiveIndex(0);
-      }
-      return next;
-    });
-
-    showToast('Reel permanently deleted. 🗑️');
-
-    if (onDeleteReel) {
-      onDeleteReel(reelToDelete.id);
-    }
+    showToast('Video delete karne ke liye apni Profile kholein 🔒');
   };
 
   const reorderUpcomingQueue = useCallback(() => {
@@ -714,9 +675,16 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     });
   }, [activeIndex]);
 
+  const toastTimerRef = useRef<number | null>(null);
   const showToast = (msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3200);
   };
 
   // Stop all media when unmounting or when external pause event is received
@@ -1345,12 +1313,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       } else if (e.key === 'ArrowUp') {
         goToPrev();
       } else if (e.key === 'm' || e.key === 'M') {
-        setIsMuted((prev) => !prev);
+        toggleSoundAndPlay();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeIndex, queue.length]);
+  }, [goToNext, goToPrev, toggleSoundAndPlay]);
 
   // Pull-to-refresh handling on top reel (native CSS snap handles vertical reel scrolling)
   const touchStartY = useRef(0);
@@ -1508,16 +1476,11 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         const reel = item as Reel;
         const isReelPlaying = Boolean(playingReelIds[reel.id]);
         const isThisReelOwn = Boolean(
-          currentUser && (
-            (currentUser.id && reel.userId && currentUser.id.toLowerCase() === reel.userId.toLowerCase()) ||
-            (currentUser.username && reel.username && (
-              currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-              reel.username.toLowerCase().replace(/^@/, '').trim()
-            )) ||
-            (currentUser.email && (reel as any).userEmail && currentUser.email.toLowerCase() === (reel as any).userEmail.toLowerCase()) ||
-            reel.userId === 'user-me' ||
-            reel.username === 'you' ||
-            reel.isUserCreated
+          isPostOwnedByUser(
+            reel,
+            currentUser,
+            auth.currentUser?.uid,
+            auth.currentUser?.email
           )
         );
         const isImage = Boolean(
@@ -2777,15 +2740,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                 )}
 
                 {isOwner && (
-                  <button
-                    type="button"
-                    id="reel-menu-delete"
-                    onClick={handleDeleteCurrentReel}
-                    className="w-full min-h-[48px] flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-rose-500/15 hover:bg-rose-500/25 text-left transition cursor-pointer border border-rose-500/30"
-                  >
-                    <Trash2 className="w-4 h-4 text-rose-400" />
-                    <span className="text-sm font-semibold text-rose-400">Delete Reel</span>
-                  </button>
+                  <div className="w-full px-4 py-2.5 rounded-2xl bg-neutral-800/40 text-left border border-white/5 flex items-center gap-3">
+                    <Trash2 className="w-4 h-4 text-neutral-400 shrink-0" />
+                    <span className="text-xs text-neutral-400">
+                      Video delete karne ke liye apni Profile kholein
+                    </span>
+                  </div>
                 )}
 
                 {!isOwner && (

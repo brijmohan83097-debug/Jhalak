@@ -32,7 +32,8 @@ import {
   createVideoFallbackDataUrl,
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
-import { isSuperAdmin } from '../constants/admin';
+import { auth } from '../services/firebase';
+import { isPostOwnedByUser } from '../utils/ownership';
 import { getActiveMediaBlobUrl, resolvePlayableMediaUrl } from '../utils/persistentMediaStore';
 import {
   pauseAllMedia,
@@ -54,6 +55,7 @@ interface FullScreenMediaViewerProps {
   onReportPost?: (post: Post) => void;
   onBlockUser?: (username: string) => void;
   onDeletePost?: (postId: string) => void;
+  canDelete?: boolean;
   onUpdatePostPrivacy?: (postId: string, privacy: 'public' | 'private') => void;
 }
 
@@ -70,6 +72,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   onReportPost,
   onBlockUser,
   onDeletePost,
+  canDelete = false,
   onUpdatePostPrivacy,
 }) => {
   // Filter valid posts safely
@@ -199,19 +202,13 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   const currentPost: Post | undefined = safePosts[activeIndex] || safePosts[0];
 
   const isOwner = Boolean(
-    currentPost && (
-      isSuperAdmin(currentUser) ||
-      (currentUser?.id && currentPost?.userId && currentUser.id === currentPost.userId) ||
-      (currentUser?.username && currentPost?.username && (
-        currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-        currentPost.username.toLowerCase().replace(/^@/, '').trim()
-      )) ||
-      (currentUser?.email && currentPost?.userEmail && (
-        currentUser.email.toLowerCase().trim() === currentPost.userEmail.toLowerCase().trim()
-      )) ||
-      currentPost.userId === 'user-me' ||
-      currentPost.username === 'you'
-    )
+    currentPost &&
+      isPostOwnedByUser(
+        currentPost,
+        currentUser,
+        auth.currentUser?.uid,
+        auth.currentUser?.email
+      )
   );
 
   // Navigation handlers
@@ -313,7 +310,7 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeIndex, currentPost, goToNext, goToPrev, onClose, showCommentsSheet, showProductModal]);
+  }, [activeIndex, currentPost, goToNext, goToPrev, onClose, showCommentsSheet, showProductModal, toggleSoundAndPlay]);
 
   // Touch Swipe Handlers (TikTok / Reels vertical swipe gestures)
   const handleTouchStart = (e: React.TouchEvent) => {
@@ -1047,15 +1044,14 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                 </button>
               )}
 
-              {/* Delete Post (Owner only) */}
-              {isOwner && (
+              {/* Delete Post (Strictly Owner & from own Profile only) */}
+              {canDelete && isOwner && onDeletePost && (
                 <button
                   id={`fullscreen-delete-btn-${currentPost.id}`}
                   onClick={() => {
+                    if (!canDelete || !isOwner) return;
                     setShowOptionsMenu(false);
-                    if (onDeletePost) {
-                      onDeletePost(currentPost.id);
-                    }
+                    onDeletePost(currentPost.id);
                     onClose();
                   }}
                   className="w-full flex items-center gap-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-left transition text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40 group cursor-pointer"

@@ -46,6 +46,7 @@ import {
 } from './utils/safeStorage';
 import { createPhotoFallbackDataUrl } from './utils/imageCompressor';
 import {
+  auth,
   subscribeToAuthState,
   subscribeToFirestorePosts,
   subscribeToFirestoreUsers,
@@ -73,6 +74,7 @@ import {
   sendFirestoreMessage,
 } from './services/firebase';
 import { ADMIN_EMAIL, isSuperAdmin } from './constants/admin';
+import { isPostOwnedByUser, isSameUserProfile } from './utils/ownership';
 import { pauseAllMedia } from './utils/mediaCoordinator';
 import { getActiveMediaBlobUrl, deleteMediaFromIndexedDB } from './utils/persistentMediaStore';
 
@@ -337,6 +339,7 @@ export default function App() {
     isOpen: boolean;
     initialPostId: string;
     posts: Post[];
+    fromOwnProfile?: boolean;
   } | null>(null);
   const [sharePost, setSharePost] = useState<Post | null>(null);
   const [isEditProfileOpen, setIsEditProfileOpen] = useState(false);
@@ -363,7 +366,13 @@ export default function App() {
   const [legalModalTab, setLegalModalTab] = useState<'privacy' | 'terms' | 'ugc' | 'data-safety'>('privacy');
   const [isAccountDeletionModalOpen, setIsAccountDeletionModalOpen] = useState(false);
   const [isUgcConsentModalOpen, setIsUgcConsentModalOpen] = useState(false);
-  const [pendingAudioForUgcConsent, setPendingAudioForUgcConsent] = useState<string | null>(null);
+  const [pendingAudioForUgcConsent, setPendingAudioForUgcConsent] = useState<
+    | string
+    | { title: string; artist?: string; audioUrl?: string; coverUrl?: string }
+    | null
+  >(null);
+  const toastTimerRef = React.useRef<number | null>(null);
+  const syncPostsAndReelsRef = React.useRef<(livePosts: Post[]) => void>(() => {});
   const [isSearchOverlayOpen, setIsSearchOverlayOpen] = useState(false);
   const [searchOverlayInitialQuery, setSearchOverlayInitialQuery] = useState('');
   const [searchableUsers, setSearchableUsers] = useState<User[]>([]);
@@ -720,7 +729,7 @@ export default function App() {
 
     // 3. Subscribe to Real-Time Cloud Firestore Posts
     const unsubscribePosts = subscribeToFirestorePosts((livePosts) => {
-      syncPostsAndReels(livePosts);
+      syncPostsAndReelsRef.current(livePosts);
     });
 
     // 4. Subscribe to Real-Time Cloud Firestore Users & Friends
@@ -771,9 +780,13 @@ export default function App() {
   }, []);
 
   const showToast = (message: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(message);
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
+      toastTimerRef.current = null;
     }, 2800);
   };
 
@@ -792,8 +805,9 @@ export default function App() {
   const syncPostsAndReels = (livePosts: Post[]) => {
     const realLive = (livePosts || []).filter(isRealPost);
 
-    // Read user likes cache to keep like state solid across refreshes
+    // Read user likes & saved caches to keep state solid across refreshes
     let userLikedSet = new Set<string>();
+    let userSavedSet = new Set<string>();
     try {
       const activeId = currentUser?.id || localStorage.getItem('ig_current_user_id') || 'me';
       const storedLikes = localStorage.getItem(`ig_user_likes_${activeId}`);
@@ -801,6 +815,13 @@ export default function App() {
         const parsed = JSON.parse(storedLikes);
         if (Array.isArray(parsed)) {
           userLikedSet = new Set(parsed);
+        }
+      }
+      const storedSaved = localStorage.getItem(`ig_user_saved_${activeId}`);
+      if (storedSaved) {
+        const parsedSaved = JSON.parse(storedSaved);
+        if (Array.isArray(parsedSaved)) {
+          userSavedSet = new Set(parsedSaved);
         }
       }
     } catch {
@@ -852,9 +873,16 @@ export default function App() {
         // safe
       }
 
+      const isSaved = Boolean(
+        userSavedSet.has(lp.id) ||
+        userSavedSet.has(cleanId) ||
+        lp.isSaved
+      );
+
       postMap.set(lp.id, {
         ...lp,
         isLiked,
+        isSaved,
         comments: postComments,
         commentsCount: Math.max(postComments.length, lp.commentsCount || 0),
       });
@@ -866,9 +894,11 @@ export default function App() {
       const alreadyExists = Array.from(postMap.values()).some((p) => isSameMediaId(p.id, up.id));
       if (!alreadyExists) {
         const isLiked = userLikedSet.has(up.id) || userLikedSet.has(cleanId) || Boolean(up.isLiked);
+        const isSaved = userSavedSet.has(up.id) || userSavedSet.has(cleanId) || Boolean(up.isSaved);
         postMap.set(up.id, {
           ...up,
           isLiked,
+          isSaved,
           comments: Array.isArray(up.comments) ? up.comments : [],
         });
       }
@@ -893,25 +923,37 @@ export default function App() {
         userLikedSet.has(normalizedReelId) ||
         vp.isLiked
       );
+      const isSaved = Boolean(
+        userSavedSet.has(vp.id) ||
+        userSavedSet.has(cleanId) ||
+        userSavedSet.has(normalizedReelId) ||
+        vp.isSaved
+      );
 
       return {
         id: normalizedReelId,
         userId: vp.userId,
+        authorId: vp.authorId || vp.userId,
+        creatorId: vp.creatorId || vp.userId,
         username: vp.username,
         userAvatar: vp.userAvatar,
+        isVerified: vp.isVerified,
         videoUrl: vp.mediaUrl,
         downloadURL: vp.downloadURL || vp.mediaUrl,
         thumbnailUrl: vp.thumbnailUrl,
         caption: vp.caption,
         category: vp.category,
         audioTitle: vp.audioTitle || 'Original Audio',
-        audioArtist: vp.username,
+        audioArtist: vp.audioArtist || vp.username,
+        audioUrl: vp.audioUrl,
+        audioCover: vp.audioCover,
+        language: vp.language,
         likesCount: vp.likesCount || 0,
         commentsCount: (vp.comments || []).length,
         sharesCount: 0,
         isLiked,
         likedBy: vp.likedBy || [],
-        isSaved: false,
+        isSaved,
         comments: vp.comments || [],
         tags: vp.tags || [],
         timestamp: vp.timestamp || 'Recently',
@@ -979,12 +1021,28 @@ export default function App() {
     // Then add mapped video reels
     mappedReels.forEach(addReelIfUnique);
 
-    const finalReels = Array.from(new Set(reelMap.values())).filter(
-      (r) => !moderationService.isPermanentlyDeleted(r.id)
-    );
+    const finalReels = Array.from(new Set(reelMap.values()))
+      .filter((r) => !moderationService.isPermanentlyDeleted(r.id))
+      .map((r) => {
+        const cId = getCanonicalMediaId(r.id);
+        const liked = Boolean(
+          (currentUser?.id && r.likedBy?.includes(currentUser.id)) ||
+          (currentUser?.username && r.likedBy?.includes(currentUser.username)) ||
+          userLikedSet.has(r.id) ||
+          userLikedSet.has(cId) ||
+          r.isLiked
+        );
+        const saved = Boolean(
+          userSavedSet.has(r.id) ||
+          userSavedSet.has(cId) ||
+          r.isSaved
+        );
+        return liked === r.isLiked && saved === r.isSaved ? r : { ...r, isLiked: liked, isSaved: saved };
+      });
     finalReels.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
     setReels(finalReels);
   };
+  syncPostsAndReelsRef.current = syncPostsAndReels;
 
   // Google Play Store Policy Deep Linking: auto-open Privacy Policy, Terms, or Account Deletion
   useEffect(() => {
@@ -1161,7 +1219,7 @@ export default function App() {
   }, [stories]);
 
   // Open Immersive Full-Screen Media Viewer
-  const handleOpenFullScreen = (post: Post, postList?: Post[]) => {
+  const handleOpenFullScreen = (post: Post, postList?: Post[], fromOwnProfile = false) => {
     const list = postList && postList.length > 0 ? postList : sortedFeedPosts;
     const isVideo = post.mediaType === 'video';
 
@@ -1183,6 +1241,7 @@ export default function App() {
       isOpen: true,
       initialPostId: post.id,
       posts: finalList,
+      fromOwnProfile,
     });
   };
 
@@ -1217,11 +1276,18 @@ export default function App() {
     const activeReelId = matchedReel ? matchedReel.id : (post.id.startsWith('reel-') ? post.id : `reel-${cleanPostId}`);
 
     if (matchedReel) {
-      if (activeBlob) {
-        matchedReel.videoUrl = activeBlob;
-      } else if (cdnUrl) {
-        matchedReel.videoUrl = cdnUrl;
-        matchedReel.downloadURL = cdnUrl;
+      if (activeBlob || cdnUrl) {
+        setReels((prev) =>
+          prev.map((r) =>
+            r.id === matchedReel.id
+              ? {
+                  ...r,
+                  videoUrl: activeBlob || cdnUrl || r.videoUrl,
+                  downloadURL: cdnUrl || r.downloadURL,
+                }
+              : r
+          )
+        );
       }
     } else {
       const newReelObj: Reel = {
@@ -1324,6 +1390,17 @@ export default function App() {
       })
     );
 
+    setReels((prev) =>
+      prev.map((reel) => {
+        if (isSameMediaId(reel.id, postId)) {
+          const isLiked = !reel.isLiked;
+          const likesCount = isLiked ? reel.likesCount + 1 : Math.max(0, reel.likesCount - 1);
+          return { ...reel, isLiked, likesCount };
+        }
+        return reel;
+      })
+    );
+
     if (selectedPostDetail && selectedPostDetail.id === postId) {
       setSelectedPostDetail((prev) => {
         if (!prev) return null;
@@ -1360,6 +1437,25 @@ export default function App() {
     }
 
     const post = posts.find((p) => p.id === postId);
+    const nextSaved = post ? !post.isSaved : true;
+    const cleanId = getCanonicalMediaId(postId);
+
+    try {
+      const activeId = currentUser.id || localStorage.getItem('ig_current_user_id') || 'me';
+      const cacheKey = `ig_user_saved_${activeId}`;
+      const raw = localStorage.getItem(cacheKey);
+      const list = raw ? JSON.parse(raw) : [];
+      let updated = Array.isArray(list) ? list : [];
+      if (nextSaved) {
+        updated = Array.from(new Set([...updated, postId, cleanId]));
+      } else {
+        updated = updated.filter((id: string) => !isSameMediaId(id, postId));
+      }
+      localStorage.setItem(cacheKey, JSON.stringify(updated));
+    } catch {
+      // safe
+    }
+
     if (post && !post.isSaved) {
       const cat = post.category || inferCategory(post);
       recommendationEngine.recordInteraction(cat, 'save', post.id);
@@ -1374,6 +1470,10 @@ export default function App() {
         }
         return post;
       })
+    );
+
+    setReels((prev) =>
+      prev.map((reel) => (isSameMediaId(reel.id, postId) ? { ...reel, isSaved: nextSaved } : reel))
     );
 
     if (selectedPostDetail && selectedPostDetail.id === postId) {
@@ -1446,6 +1546,20 @@ export default function App() {
       })
     );
 
+    setReels((prev) =>
+      prev.map((reel) => {
+        if (isSameMediaId(reel.id, postId)) {
+          const existingComments = Array.isArray(reel.comments) ? reel.comments : [];
+          return {
+            ...reel,
+            comments: [...existingComments, newComment],
+            commentsCount: existingComments.length + 1,
+          };
+        }
+        return reel;
+      })
+    );
+
     // Save comment directly to Firestore post document
     addCommentToFirestore(postId, newComment).catch(() => {});
 
@@ -1514,15 +1628,10 @@ export default function App() {
         return false;
       }
       if (p.privacy === 'private' || p.isPrivate) {
-        const isOwner =
+        return (
           isSuperAdmin(currentUser) ||
-          (currentUser?.id && p.userId && currentUser.id === p.userId) ||
-          (currentUser?.username && p.username &&
-            currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-              p.username.toLowerCase().replace(/^@/, '').trim()) ||
-          (currentUser?.email && p.userEmail &&
-            currentUser.email.toLowerCase().trim() === p.userEmail.toLowerCase().trim());
-        return Boolean(isOwner);
+          isPostOwnedByUser(p, currentUser, auth.currentUser?.uid, auth.currentUser?.email)
+        );
       }
       return true;
     });
@@ -1744,12 +1853,7 @@ export default function App() {
       if (r.privacy === 'private' || r.isPrivate) {
         const isOwner =
           isSuperAdmin(currentUser) ||
-          (currentUser?.id && r.userId && currentUser.id === r.userId) ||
-          (currentUser?.username && r.username &&
-            currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-              r.username.toLowerCase().replace(/^@/, '').trim()) ||
-          (currentUser?.email && r.userEmail &&
-            currentUser.email.toLowerCase().trim() === r.userEmail.toLowerCase().trim());
+          isPostOwnedByUser(r, currentUser, auth.currentUser?.uid, auth.currentUser?.email);
         if (!isOwner) continue;
       }
 
@@ -2003,13 +2107,18 @@ export default function App() {
     }
 
     // 6. Clean up IndexedDB blob cache & server uploaded media file
+    const requesterOwnerId = (auth.currentUser?.uid || currentUser?.id || '').trim();
+    const requesterOwnerEmail = (auth.currentUser?.email || currentUser?.email || '').trim().toLowerCase();
     deleteMediaFromIndexedDB(postId).catch(() => {});
     if (cleanId || postId) {
-      fetch(`/api/media/${encodeURIComponent(cleanId || postId)}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/media/${encodeURIComponent(cleanId || postId)}`, {
+        method: 'DELETE',
+        headers: requesterOwnerId ? { 'X-Owner-Id': requesterOwnerId } : undefined,
+      }).catch(() => {});
     }
 
     // 7. Permanent Cloud Firestore deletion + decrement user post count
-    deletePostFromFirestore(postId).catch(() => {});
+    deletePostFromFirestore(postId, requesterOwnerId, requesterOwnerEmail).catch(() => {});
     if (currentUser?.id) {
       decrementUserPostsCount(currentUser.id).catch(() => {});
     }
@@ -2025,7 +2134,73 @@ export default function App() {
     purgeDeletedPostEverywhere(id, 'Post permanently deleted from Firestore & Jhalak. 🗑️');
   };
 
-  const handleDeletePost = (postId: string) => {
+  const findPostOrReelRecord = (postId: string): Post | Reel | null => {
+    if (!postId) return null;
+    const matchIn = (list?: any[]): any => {
+      if (!Array.isArray(list)) return null;
+      return list.find((item) => item && item.id && isSameMediaId(item.id, postId)) || null;
+    };
+
+    const directMatch =
+      matchIn(posts) ||
+      matchIn(reels) ||
+      matchIn(currentUser?.userPosts) ||
+      matchIn(currentUser?.posts);
+    if (directMatch) return directMatch;
+
+    try {
+      const storageKeys = [
+        `ig_user_posts_${currentUser?.id || ''}`,
+        'jhalak_uploaded_posts_v1',
+        'jhalak_uploaded_reels_v1',
+      ];
+      for (const k of storageKeys) {
+        if (!k) continue;
+        const raw = localStorage.getItem(k);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        const found = matchIn(parsed);
+        if (found) return found;
+      }
+    } catch {}
+
+    return null;
+  };
+
+  const handleDeletePost = (
+    postId: string,
+    context?: { source?: 'profile'; item?: Post | Reel }
+  ) => {
+    if (!postId) return;
+
+    if (context?.source !== 'profile') {
+      showToast('Sirf apni profile ke andar se hi apna video delete kar sakte hain 🔒');
+      return;
+    }
+
+    if (!isAuthenticated) {
+      setIsGoogleAuthModalOpen(true);
+      showToast('Apna video delete karne ke liye sign in karein 🔒');
+      return;
+    }
+
+    const targetItem = context?.item || findPostOrReelRecord(postId);
+    if (!targetItem) {
+      showToast('Video record nahi mila ya pehle hi delete ho chuka hai.');
+      return;
+    }
+
+    const isVerifiedOwner = isPostOwnedByUser(
+      targetItem,
+      currentUser,
+      auth.currentUser?.uid,
+      auth.currentUser?.email
+    );
+    if (!isVerifiedOwner) {
+      showToast('Aap kisi doosre user ka video delete nahi kar sakte 🔒');
+      return;
+    }
+
     purgeDeletedPostEverywhere(postId, 'Post removed successfully. 🗑️');
   };
 
@@ -2321,6 +2496,9 @@ export default function App() {
     const stampedPost: Post = {
       ...newPost,
       userId: currentUser.id,
+      authorId: currentUser.id,
+      creatorId: currentUser.id,
+      userEmail: currentUser.email || newPost.userEmail || '',
       username: currentUser.username,
       userAvatar: currentUser.avatar,
       isVerified: currentUser.isVerified,
@@ -2389,6 +2567,9 @@ export default function App() {
         ? {
             id: stampedPost.id,
             userId: currentUser.id,
+            authorId: currentUser.id,
+            creatorId: currentUser.id,
+            userEmail: currentUser.email || stampedPost.userEmail || '',
             username: currentUser.username,
             userAvatar: currentUser.avatar,
             isVerified: currentUser.isVerified,
@@ -2418,6 +2599,9 @@ export default function App() {
         ...effectiveReel,
         id: stampedPost.id,
         userId: currentUser.id,
+        authorId: currentUser.id,
+        creatorId: currentUser.id,
+        userEmail: currentUser.email || effectiveReel.userEmail || '',
         username: currentUser.username,
         userAvatar: currentUser.avatar,
         isVerified: currentUser.isVerified,
@@ -2524,6 +2708,20 @@ export default function App() {
         return reel;
       })
     );
+
+    setPosts((prev) =>
+      prev.map((post) => {
+        if (isSameMediaId(post.id, reelId)) {
+          const isLiked = !post.isLiked;
+          return {
+            ...post,
+            isLiked,
+            likesCount: isLiked ? post.likesCount + 1 : Math.max(0, post.likesCount - 1),
+          };
+        }
+        return post;
+      })
+    );
   };
 
   const handleToggleSaveReel = (reelId: string) => {
@@ -2534,6 +2732,25 @@ export default function App() {
     }
 
     const targetReel = reels.find((r) => r.id === reelId);
+    const nextSaved = targetReel ? !targetReel.isSaved : true;
+    const cleanId = getCanonicalMediaId(reelId);
+
+    try {
+      const activeId = currentUser.id || localStorage.getItem('ig_current_user_id') || 'me';
+      const cacheKey = `ig_user_saved_${activeId}`;
+      const raw = localStorage.getItem(cacheKey);
+      const list = raw ? JSON.parse(raw) : [];
+      let updated = Array.isArray(list) ? list : [];
+      if (nextSaved) {
+        updated = Array.from(new Set([...updated, reelId, cleanId]));
+      } else {
+        updated = updated.filter((id: string) => !isSameMediaId(id, reelId));
+      }
+      localStorage.setItem(cacheKey, JSON.stringify(updated));
+    } catch {
+      // safe
+    }
+
     if (targetReel) {
       const cat = targetReel.category || inferCategory(targetReel);
       recommendationEngine.recordInteraction(cat, 'save', targetReel.id);
@@ -2548,6 +2765,10 @@ export default function App() {
         }
         return reel;
       })
+    );
+
+    setPosts((prev) =>
+      prev.map((post) => (isSameMediaId(post.id, reelId) ? { ...post, isSaved: nextSaved } : post))
     );
   };
 
@@ -2599,6 +2820,20 @@ export default function App() {
           };
         }
         return reel;
+      })
+    );
+
+    setPosts((prev) =>
+      prev.map((post) => {
+        if (isSameMediaId(post.id, reelId)) {
+          const existingComments = Array.isArray(post.comments) ? post.comments : [];
+          return {
+            ...post,
+            commentsCount: (post.commentsCount || existingComments.length || 0) + 1,
+            comments: [...existingComments, newComment],
+          };
+        }
+        return post;
       })
     );
 
@@ -3164,18 +3399,7 @@ export default function App() {
 
     const isMatchingAppUser = (p: any): boolean => {
       if (!p || typeof p !== 'object' || !p.id) return false;
-      const targetId = (currentUser.id || '').trim().toLowerCase();
-      const targetUsername = (currentUser.username || '').replace(/^@/, '').trim().toLowerCase();
-      const targetEmail = (currentUser.email || '').trim().toLowerCase();
-
-      const postUserId = (p.userId || p.authorId || '').trim().toLowerCase();
-      const postUsername = (p.username || '').replace(/^@/, '').trim().toLowerCase();
-      const postEmail = (p.userEmail || p.email || '').trim().toLowerCase();
-
-      if (targetId && postUserId && targetId === postUserId) return true;
-      if (targetUsername && postUsername && targetUsername === postUsername) return true;
-      if (targetEmail && postEmail && targetEmail === postEmail) return true;
-      return false;
+      return isPostOwnedByUser(p, currentUser, auth.currentUser?.uid, auth.currentUser?.email);
     };
 
     // 1. Check user-specific localStorage key: ig_user_posts_${currentUser.id}
@@ -3237,10 +3461,11 @@ export default function App() {
     if (!selectedProfileUser) return [];
     const targetUsername = (selectedProfileUser.username || '').replace(/^@/, '').toLowerCase();
     const targetId = (selectedProfileUser.id || '').toLowerCase();
-    const isViewingSelf = Boolean(
-      (currentUser?.id && targetId && currentUser.id.toLowerCase() === targetId) ||
-      (currentUser?.username && targetUsername && currentUser.username.toLowerCase().replace(/^@/, '') === targetUsername) ||
-      isSuperAdmin(currentUser)
+    const isViewingSelf = isSameUserProfile(
+      selectedProfileUser,
+      currentUser,
+      auth.currentUser?.uid,
+      auth.currentUser?.email
     );
 
     const postMap = new Map<string, Post>();
@@ -3248,8 +3473,12 @@ export default function App() {
     posts.forEach((p) => {
       if (!p || !p.id || moderationService.isPermanentlyDeleted(p.id)) return;
       const pUsername = (p.username || '').replace(/^@/, '').toLowerCase();
-      const pUserId = (p.userId || '').toLowerCase();
-      if ((pUsername && pUsername === targetUsername) || (targetId && pUserId === targetId)) {
+      const pUserId = (p.userId || p.authorId || (p as any).creatorId || '').toLowerCase();
+      const matchesTarget =
+        targetId && pUserId
+          ? pUserId === targetId
+          : Boolean(pUsername && targetUsername && pUsername === targetUsername);
+      if (matchesTarget) {
         if (isViewingSelf || (p.privacy !== 'private' && !p.isPrivate)) {
           postMap.set(getCanonicalMediaId(p.id) || p.id, p);
         }
@@ -3259,14 +3488,20 @@ export default function App() {
     reels.forEach((r) => {
       if (!r || !r.id || moderationService.isPermanentlyDeleted(r.id)) return;
       const rUsername = (r.username || '').replace(/^@/, '').toLowerCase();
-      const rUserId = (r.userId || '').toLowerCase();
-      if ((rUsername && rUsername === targetUsername) || (targetId && rUserId === targetId)) {
+      const rUserId = (r.userId || r.authorId || r.creatorId || '').toLowerCase();
+      const matchesTarget =
+        targetId && rUserId
+          ? rUserId === targetId
+          : Boolean(rUsername && targetUsername && rUsername === targetUsername);
+      if (matchesTarget) {
         if (isViewingSelf || (r.privacy !== 'private' && !r.isPrivate)) {
           const key = getCanonicalMediaId(r.id) || r.id;
           if (!postMap.has(key)) {
             postMap.set(key, {
               id: r.id,
               userId: r.userId,
+              authorId: r.authorId,
+              creatorId: r.creatorId,
               username: r.username,
               userAvatar: r.userAvatar,
               isVerified: r.isVerified,
@@ -3315,15 +3550,10 @@ export default function App() {
           return false;
         }
         if (p.privacy === 'private' || p.isPrivate) {
-          const isOwner =
+          return (
             isSuperAdmin(currentUser) ||
-            (currentUser?.id && p.userId && currentUser.id === p.userId) ||
-            (currentUser?.username && p.username &&
-              currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-                p.username.toLowerCase().replace(/^@/, '').trim()) ||
-            (currentUser?.email && p.userEmail &&
-              currentUser.email.toLowerCase().trim() === p.userEmail.toLowerCase().trim());
-          return Boolean(isOwner);
+            isPostOwnedByUser(p, currentUser, auth.currentUser?.uid, auth.currentUser?.email)
+          );
         }
         return true;
       })
@@ -3609,7 +3839,6 @@ export default function App() {
                           onShowMore={handleShowMorePost}
                           onReportPost={handleQuickReportPost}
                           onBlockUser={handleUserBlocked}
-                          onDeletePost={handleDeletePost}
                           onUpdatePostPrivacy={handleUpdatePostPrivacy}
                           currentLanguage={currentLanguage}
                         />
@@ -3625,6 +3854,9 @@ export default function App() {
                 onViewUser={handleViewUser}
                 creators={suggestedCreators}
                 currentLanguage={currentLanguage}
+                followedUsers={followedUsers}
+                onToggleFollow={handleToggleFollow}
+                onSeeAll={() => handleTabChange('explore')}
                 onOpenLegalPolicies={(tab) => {
                   setLegalModalTab(tab || 'privacy');
                   setIsLegalModalOpen(true);
@@ -3641,6 +3873,8 @@ export default function App() {
                 posts={allExploreItems}
                 currentUser={currentUser}
                 searchableUsers={allSearchableUsers}
+                followedUsers={followedUsers}
+                onToggleFollow={handleToggleFollow}
                 onSelectPost={(p) => {
                   if (p.mediaType === 'video') {
                     handleOpenReelFromPost(p);
@@ -3684,7 +3918,7 @@ export default function App() {
                   onUseAudio={handleUseAudio}
                   onReportReel={(r, reason) => handleReportSubmitted(r.id, reason)}
                   onBlockUser={(u) => handleUserBlocked(u)}
-                  onDeleteReel={handleDeletePost}
+                  canDeleteFromProfile={false}
                   onUpdatePostPrivacy={handleUpdatePostPrivacy}
                   onUploadReel={handleOpenCreateModal}
                   onRefreshReels={handleRefreshFeed}
@@ -3722,13 +3956,19 @@ export default function App() {
               onOpenEditProfile={() => setIsEditProfileOpen(true)}
               onOpenSettings={() => setIsSettingsModalOpen(true)}
               onSelectPost={(p) => {
-                if (p.mediaType === 'video') {
+                const isOwnItem = isPostOwnedByUser(
+                  p,
+                  currentUser,
+                  auth.currentUser?.uid,
+                  auth.currentUser?.email
+                );
+                if (p.mediaType === 'video' && !isOwnItem) {
                   handleOpenReelFromPost(p);
                 } else {
-                  handleOpenFullScreen(p, [...userPosts, ...savedPosts]);
+                  handleOpenFullScreen(p, [...userPosts, ...savedPosts], true);
                 }
               }}
-              onDeletePost={handleDeletePost}
+              onDeletePost={(postId) => handleDeletePost(postId, { source: 'profile' })}
               onUpdatePostPrivacy={handleUpdatePostPrivacy}
               onOpenStoryModal={() => {
                 if (stories.length > 0) setActiveStoryIndex(0);
@@ -3823,7 +4063,7 @@ export default function App() {
             setSelectedPostDetail(null);
             handleUserBlocked(u);
           }}
-          onDeletePost={handleDeletePost}
+          canDelete={false}
           onUpdatePostPrivacy={handleUpdatePostPrivacy}
         />
       )}
@@ -3848,7 +4088,12 @@ export default function App() {
             setFullScreenViewerState(null);
             handleUserBlocked(u);
           }}
-          onDeletePost={handleDeletePost}
+          canDelete={Boolean(fullScreenViewerState.fromOwnProfile)}
+          onDeletePost={
+            fullScreenViewerState.fromOwnProfile
+              ? (postId) => handleDeletePost(postId, { source: 'profile' })
+              : undefined
+          }
           onUpdatePostPrivacy={handleUpdatePostPrivacy}
         />
       )}
@@ -4048,6 +4293,8 @@ export default function App() {
                 posts={allExploreItems}
                 currentUser={currentUser}
                 searchableUsers={allSearchableUsers}
+                followedUsers={followedUsers}
+                onToggleFollow={handleToggleFollow}
                 initialQuery={searchOverlayInitialQuery}
                 onSelectPost={(p) => {
                   setIsSearchOverlayOpen(false);
@@ -4148,17 +4395,11 @@ export default function App() {
             </div>
 
             {(() => {
-              const isSelf = Boolean(
-                currentUser && (
-                  (currentUser.id && selectedProfileUser.id && currentUser.id.toLowerCase() === selectedProfileUser.id.toLowerCase()) ||
-                  (currentUser.username && selectedProfileUser.username && (
-                    currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-                    selectedProfileUser.username.toLowerCase().replace(/^@/, '').trim()
-                  )) ||
-                  (currentUser.email && selectedProfileUser.email && currentUser.email.toLowerCase() === selectedProfileUser.email.toLowerCase()) ||
-                  selectedProfileUser.id === 'user-me' ||
-                  (selectedProfileUser.username || '').toLowerCase().replace(/^@/, '') === 'you'
-                )
+              const isSelf = isSameUserProfile(
+                selectedProfileUser,
+                currentUser,
+                auth.currentUser?.uid,
+                auth.currentUser?.email
               );
 
               return !isSelf ? (
@@ -4187,17 +4428,11 @@ export default function App() {
 
           <div className="pt-2 pb-16">
             {(() => {
-              const isSelf = Boolean(
-                currentUser && (
-                  (currentUser.id && selectedProfileUser.id && currentUser.id.toLowerCase() === selectedProfileUser.id.toLowerCase()) ||
-                  (currentUser.username && selectedProfileUser.username && (
-                    currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-                    selectedProfileUser.username.toLowerCase().replace(/^@/, '').trim()
-                  )) ||
-                  (currentUser.email && selectedProfileUser.email && currentUser.email.toLowerCase() === selectedProfileUser.email.toLowerCase()) ||
-                  selectedProfileUser.id === 'user-me' ||
-                  (selectedProfileUser.username || '').toLowerCase().replace(/^@/, '') === 'you'
-                )
+              const isSelf = isSameUserProfile(
+                selectedProfileUser,
+                currentUser,
+                auth.currentUser?.uid,
+                auth.currentUser?.email
               );
 
               return (
@@ -4223,18 +4458,22 @@ export default function App() {
                   onOpenEditProfile={() => setIsEditProfileOpen(true)}
                   onOpenSettings={() => setIsSettingsModalOpen(true)}
                   onSelectPost={(p) => {
-                    if (p.mediaType === 'video') {
+                    if (p.mediaType === 'video' && !isSelf) {
                       setSelectedProfileUser(null);
                       handleOpenReelFromPost(p);
                     } else {
-                      handleOpenFullScreen(p, selectedUserPosts);
+                      handleOpenFullScreen(p, selectedUserPosts, isSelf);
                     }
                   }}
                   onOpenStoryModal={() => {
                     if (stories.length > 0) setActiveStoryIndex(0);
                     else showToast('No active stories 📸');
                   }}
-                  onDeletePost={handleDeletePost}
+                  onDeletePost={
+                    isSelf
+                      ? (postId) => handleDeletePost(postId, { source: 'profile' })
+                      : undefined
+                  }
                   onUpdatePostPrivacy={handleUpdatePostPrivacy}
                   currentLanguage={currentLanguage}
                 />

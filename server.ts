@@ -22,7 +22,7 @@ if (!fs.existsSync(UPLOADS_DIR)) {
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization, X-Post-Id, X-Filename, X-Owner-Id');
   if (req.method === 'OPTIONS') {
     res.sendStatus(204);
     return;
@@ -77,6 +77,20 @@ app.post('/api/media/upload', upload.single('media'), (req, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'No media file uploaded' });
       return;
+    }
+
+    const ownerIdRaw =
+      (typeof req.headers['x-owner-id'] === 'string' ? req.headers['x-owner-id'] : '') ||
+      (req.body && typeof req.body.ownerId === 'string' ? req.body.ownerId : '');
+    const ownerId = ownerIdRaw.trim();
+    if (ownerId) {
+      try {
+        fs.writeFileSync(
+          `${req.file.path}.meta.json`,
+          JSON.stringify({ ownerId, filename: req.file.filename, createdAt: Date.now() }),
+          'utf8'
+        );
+      } catch {}
     }
 
     const host = req.get('host') || `localhost:${PORT}`;
@@ -200,7 +214,7 @@ app.get('/api/media/:filename', (req, res) => {
   }
 });
 
-// API endpoint to delete locally uploaded media files when a post/reel is deleted
+// API endpoint to delete locally uploaded media files when a post/reel is deleted (owner-verified)
 app.delete('/api/media/:postId', (req, res) => {
   try {
     const rawId = path.basename(req.params.postId || '').replace(/\.[^/.]+$/, '');
@@ -210,18 +224,46 @@ app.delete('/api/media/:postId', (req, res) => {
       return;
     }
 
+    const requesterOwnerId = String(
+      (typeof req.headers['x-owner-id'] === 'string' ? req.headers['x-owner-id'] : '') ||
+        (typeof req.query?.ownerId === 'string' ? req.query.ownerId : '')
+    )
+      .trim()
+      .toLowerCase();
+
     let deletedCount = 0;
     if (fs.existsSync(UPLOADS_DIR)) {
       const files = fs.readdirSync(UPLOADS_DIR);
       const candidates = new Set([rawId, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean));
       for (const file of files) {
+        if (file.endsWith('.meta.json')) continue;
         const base = file.replace(/\.[^/.]+$/, '');
         const baseClean = base.replace(/^(?:reel|post)-/i, '');
         if (candidates.has(base) || (cleanId.length > 4 && baseClean === cleanId)) {
+          const filePath = path.resolve(UPLOADS_DIR, file);
+          const metaPath = `${filePath}.meta.json`;
+          if (fs.existsSync(metaPath)) {
+            try {
+              const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+              const storedOwnerId = String(meta?.ownerId || '').trim().toLowerCase();
+              if (storedOwnerId && storedOwnerId !== requesterOwnerId) {
+                res.status(403).json({
+                  success: false,
+                  error: 'Forbidden: Only the video owner can delete this media.',
+                });
+                return;
+              }
+            } catch {}
+          }
           try {
-            fs.unlinkSync(path.resolve(UPLOADS_DIR, file));
+            fs.unlinkSync(filePath);
             deletedCount += 1;
           } catch {}
+          if (fs.existsSync(metaPath)) {
+            try {
+              fs.unlinkSync(metaPath);
+            } catch {}
+          }
         }
       }
     }
@@ -250,8 +292,12 @@ app.get('/sw.js', (_req, res) => {
 });
 
 // Web Manifest Route with proper MIME type
-app.get(['/manifest.json', '/manifest.webmanifest'], (req, res) => {
-  const filename = req.path.includes('webmanifest') ? 'manifest.webmanifest' : 'manifest.json';
+app.get(['/manifest.json', '/manifest.webmanifest', '/site.webmanifest'], (req, res) => {
+  const filename = req.path.includes('site.webmanifest')
+    ? 'site.webmanifest'
+    : req.path.includes('webmanifest')
+    ? 'manifest.webmanifest'
+    : 'manifest.json';
   const publicManifest = path.resolve(__dirname, 'public', filename);
   const distManifest = path.resolve(__dirname, 'dist', filename);
   const manifestPath = fs.existsSync(publicManifest) ? publicManifest : (fs.existsSync(distManifest) ? distManifest : '');

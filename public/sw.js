@@ -84,7 +84,7 @@ self.addEventListener('fetch', (event) => {
     url.hostname.includes('pagead2.googlesyndication.com') ||
     url.hostname.includes('googleads') ||
     url.hostname.includes('adsbygoogle') ||
-    url.pathname.startsWith('/api/media/upload') ||
+    url.pathname.startsWith('/api/') ||
     url.pathname.includes('/socket.io/') ||
     request.headers.get('Upgrade') === 'websocket'
   ) {
@@ -142,9 +142,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 6. Static Assets (Scripts, Styles, Fonts, Images): Cache-first with stale-while-revalidate
+  // 6. Static Assets (Bundled Scripts, Styles, Fonts, Images): Cache-first with stale-while-revalidate
+  const isDevRuntimePath =
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/node_modules/');
+
   const isStaticAsset =
     url.origin === self.location.origin &&
+    !isDevRuntimePath &&
     (url.pathname.startsWith('/assets/') ||
       url.pathname.startsWith('/screenshots/') ||
       url.pathname.endsWith('.js') ||
@@ -173,7 +179,7 @@ self.addEventListener('fetch', (event) => {
             }
             return networkResponse;
           })
-          .catch(() => cachedResponse);
+          .catch(() => cachedResponse || Response.error());
 
         return cachedResponse || fetchPromise;
       })

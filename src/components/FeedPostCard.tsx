@@ -22,7 +22,6 @@ import {
   Gift,
   ShoppingBag,
   Maximize2,
-  Trash2,
   Lock,
   Globe,
   Loader2,
@@ -33,7 +32,8 @@ import { UpiShagunSheet } from './UpiShagunSheet';
 import { ProductWhatsAppModal } from './ProductWhatsAppModal';
 import { recommendationEngine, inferLanguage } from '../services/recommendationEngine';
 import { moderationService } from '../services/moderationService';
-import { isSuperAdmin } from '../constants/admin';
+import { auth } from '../services/firebase';
+import { isPostOwnedByUser } from '../utils/ownership';
 import {
   createVideoFallbackDataUrl,
   createPhotoFallbackDataUrl,
@@ -563,21 +563,14 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     }
   };
 
-  const isOwnPost = Boolean(
-    currentUser && (
-      (currentUser?.id && post?.userId && currentUser.id.toLowerCase() === post.userId.toLowerCase()) ||
-      (currentUser?.username && post?.username && (
-        currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-        post.username.toLowerCase().replace(/^@/, '').trim()
-      )) ||
-      (currentUser?.email && post?.userEmail && currentUser.email.toLowerCase() === post.userEmail.toLowerCase()) ||
-      post?.userId === 'user-me' ||
-      post?.username === 'you' ||
-      post?.isUserCreated
-    )
+  const isOwnPost = isPostOwnedByUser(
+    post,
+    currentUser,
+    auth.currentUser?.uid,
+    auth.currentUser?.email
   );
 
-  const isOwner = isSuperAdmin(currentUser) || isOwnPost;
+  const isOwner = isOwnPost;
 
   const handleCreatorClick = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
@@ -588,15 +581,6 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       avatar: post.userAvatar,
       isVerified: post.isVerified,
     } as User);
-  };
-
-  const handleDeletePostAction = () => {
-    setShowOptionsMenu(false);
-    setIsDismissed(true);
-    moderationService.deletePostPermanently(post.id);
-    if (onDeletePost) {
-      onDeletePost(post.id);
-    }
   };
 
   const handleBlockUserAction = () => {
@@ -1466,24 +1450,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                 </button>
               )}
 
-              {/* Delete Post for user's own post */}
-              {isOwner && (
-                <button
-                  id={`post-delete-btn-${post.id}`}
-                  onClick={handleDeletePostAction}
-                  className="w-full flex items-center gap-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-left transition text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40 group cursor-pointer"
-                >
-                  <div className="p-1.5 rounded-lg bg-rose-500/10 text-rose-500 group-hover:scale-110 transition">
-                    <Trash2 className="w-4 h-4" />
-                  </div>
-                  <div className="flex-1">
-                    <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">Delete Post</p>
-                    <p className="text-[11px] text-rose-500/80">
-                      Permanently delete this post from Jhalak
-                    </p>
-                  </div>
-                </button>
-              )}
+              {/* Delete is restricted strictly to the owner's Profile */}
 
               {/* Report & Block only for other users' posts */}
               {!isOwner && (

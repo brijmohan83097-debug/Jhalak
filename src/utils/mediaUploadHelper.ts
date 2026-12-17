@@ -323,9 +323,11 @@ export async function runStepByStepMediaUpload({
   let finalDownloadUrl = post.downloadURL || serverFallbackUrl;
 
   if (file) {
+    const effectiveOwnerId = (post.authorId || post.creatorId || post.userId || '').trim();
     const formData = new FormData();
     formData.append('filename', filename);
     formData.append('postId', post.id);
+    if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
     formData.append('media', file, filename);
 
     let maxProgressPct = 36;
@@ -353,6 +355,7 @@ export async function runStepByStepMediaUpload({
       {
         'X-Post-Id': post.id,
         'X-Filename': filename,
+        ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
       },
       (loaded, _total, pct) => updateUploadProgress(pct, loaded),
       signal
@@ -363,7 +366,8 @@ export async function runStepByStepMediaUpload({
       file,
       targetFolder,
       (pct) => updateUploadProgress(pct),
-      post.id
+      post.id,
+      effectiveOwnerId
     ).catch(() => '');
 
     const serverResult = await serverPromise;

@@ -28,7 +28,8 @@ import {
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
 import { safeEncodeURIComponent } from '../utils/safeEncoding';
-import { isSuperAdmin } from '../constants/admin';
+import { auth } from '../services/firebase';
+import { isPostOwnedByUser } from '../utils/ownership';
 import { resolvePlayableMediaUrl } from '../utils/persistentMediaStore';
 
 interface PostDetailModalProps {
@@ -44,6 +45,7 @@ interface PostDetailModalProps {
   onReportPost?: (post: Post) => void;
   onBlockUser?: (username: string) => void;
   onDeletePost?: (postId: string) => void;
+  canDelete?: boolean;
   onUpdatePostPrivacy?: (postId: string, privacy: 'public' | 'private') => void;
 }
 
@@ -62,22 +64,17 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   onReportPost,
   onBlockUser,
   onDeletePost,
+  canDelete = false,
   onUpdatePostPrivacy,
 }) => {
   const isOwner = Boolean(
-    post && (
-      isSuperAdmin(currentUser) ||
-      (currentUser?.id && post?.userId && currentUser.id === post.userId) ||
-      (currentUser?.username && post?.username && (
-        currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-        post.username.toLowerCase().replace(/^@/, '').trim()
-      )) ||
-      (currentUser?.email && post?.userEmail && (
-        currentUser.email.toLowerCase().trim() === post.userEmail.toLowerCase().trim()
-      )) ||
-      post.userId === 'user-me' ||
-      post.username === 'you'
-    )
+    post &&
+      isPostOwnedByUser(
+        post,
+        currentUser,
+        auth.currentUser?.uid,
+        auth.currentUser?.email
+      )
   );
 
   const [commentText, setCommentText] = useState('');
@@ -850,15 +847,14 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                 </button>
               )}
 
-              {/* Delete Post (Owner only) */}
-              {isOwner && (
+              {/* Delete Post (Strictly Owner & from own Profile only) */}
+              {canDelete && isOwner && onDeletePost && (
                 <button
                   id={`detail-delete-btn-${post.id}`}
                   onClick={() => {
+                    if (!canDelete || !isOwner) return;
                     setShowOptionsMenu(false);
-                    if (onDeletePost) {
-                      onDeletePost(post.id);
-                    }
+                    onDeletePost(post.id);
                     onClose();
                   }}
                   className="w-full flex items-center gap-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-left transition text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40 group cursor-pointer"

@@ -412,9 +412,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   onClose,
   onShowToast,
 }) => {
-  // Modes: POST, REEL, LIVE (Tapping POST directly activates POST camera mode, no popup)
-  const [mode, setMode] = useState<CameraMode>(initialMode === 'STORY' ? 'REEL' : initialMode);
-  const modes: CameraMode[] = ['POST', 'REEL', 'LIVE'];
+  // Modes: POST, REEL, LIVE, STORY
+  const [mode, setMode] = useState<CameraMode>(initialMode);
+  const modes: CameraMode[] = initialMode === 'STORY' ? ['STORY', 'REEL', 'POST'] : ['POST', 'REEL', 'LIVE'];
 
   // Camera Frame Size (Free Size, 9:16, 1:1, 4:5, 16:9)
   const [cameraSize, setCameraSize] = useState<CameraSizeOption>(initialCameraSize);
@@ -1149,10 +1149,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
     if (Math.abs(deltaX) > threshold) {
       const currentIndex = modes.indexOf(mode);
-      if (deltaX < 0 && currentIndex < modes.length - 1) {
-        setMode(modes[currentIndex + 1]);
-      } else if (deltaX > 0 && currentIndex > 0) {
-        setMode(modes[currentIndex - 1]);
+      if (currentIndex !== -1) {
+        if (deltaX < 0 && currentIndex < modes.length - 1) {
+          setMode(modes[currentIndex + 1]);
+        } else if (deltaX > 0 && currentIndex > 0) {
+          setMode(modes[currentIndex - 1]);
+        }
       }
     }
     touchStartXRef.current = null;
@@ -1641,7 +1643,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           ctx.scale(-1, 1);
         }
         ctx.filter = activeFilterPreset.canvasFilter;
-        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        const targetRatio = canvas.width / canvas.height;
+        const currentRatio = vWidth / vHeight;
+        let sWidth = vWidth;
+        let sHeight = vHeight;
+        let sx = 0;
+        let sy = 0;
+        if (currentRatio > targetRatio) {
+          sWidth = vHeight * targetRatio;
+          sx = (vWidth - sWidth) / 2;
+        } else if (currentRatio < targetRatio) {
+          sHeight = vWidth / targetRatio;
+          sy = (vHeight - sHeight) / 2;
+        }
+        ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, canvas.width, canvas.height);
         const thumb = canvas.toDataURL('image/jpeg', 0.85);
         setVideoThumbnail(thumb);
       }
@@ -1945,6 +1960,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     const newPost: Post = {
       id: newPostId,
       userId: author.id,
+      authorId: author.id,
+      creatorId: author.id,
+      userEmail: (author as any).email || '',
       username: author.username,
       userAvatar: author.avatar,
       isVerified: author.isVerified || false,
@@ -1979,6 +1997,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       newReel = {
         id: newPostId,
         userId: author.id,
+        authorId: author.id,
+        creatorId: author.id,
+        userEmail: (author as any).email || '',
         username: author.username,
         userAvatar: author.avatar,
         isVerified: author.isVerified || false,
@@ -2003,6 +2024,27 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         createdAtIso: new Date(now).toISOString(),
         isUserCreated: true,
       };
+    }
+
+    // If CameraModal is acting as a capture modal inside CreatePostModal / CreateStoryModal,
+    // hand the captured media directly back so the parent runs the single step-by-step upload.
+    if (!onPostCreated && ((isVideo && onCaptureVideo && recordedVideoBlob) || (!isVideo && onCapturePhoto && capturedPhotoBlob))) {
+      const effectiveAudioLabel = selectedAudio
+        ? `${selectedAudio.title} • ${selectedAudio.artist || 'Bhojpuri'}`
+        : 'Original Audio';
+      if (isVideo && onCaptureVideo && recordedVideoBlob) {
+        onCaptureVideo(
+          recordedVideoBlob,
+          recordedVideoUrl || mediaUrl,
+          videoThumbnail || undefined,
+          effectiveAudioLabel
+        );
+      } else if (!isVideo && onCapturePhoto && capturedPhotoBlob) {
+        onCapturePhoto(capturedPhotoBlob, capturedPhotoUrl || mediaUrl, capturedPhotoUrl || mediaUrl);
+      }
+      setIsSharing(false);
+      onClose();
+      return;
     }
 
     const abortController = new AbortController();
@@ -2342,21 +2384,16 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           {/* Live Camera Video Viewport (fixed inset-0 w-full h-full; prevent front camera over-zoom/crop) */}
           <div className="fixed inset-0 w-full h-full overflow-hidden bg-black z-0 pointer-events-none">
             {cameraSize === 'free' || cameraSize === '9:16' ? (() => {
-              let frontObjectFit: 'cover' | 'contain' = 'cover';
-              if (isFrontCamera) {
-                const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-                const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
-                if (liveVideoDimensions && liveVideoDimensions.width > 0 && liveVideoDimensions.height > 0 && vw > 0 && vh > 0) {
-                  const streamAspect = liveVideoDimensions.width / liveVideoDimensions.height;
-                  const viewportAspect = vw / vh;
-                  const cropFactor = Math.max(streamAspect / viewportAspect, viewportAspect / streamAspect);
-                  if (cropFactor > 1.28) {
-                    frontObjectFit = 'contain';
-                  }
-                } else {
-                  frontObjectFit = 'contain';
-                }
+              let previewObjectFit: 'cover' | 'contain' = isFrontCamera ? 'contain' : 'cover';
+              const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+              const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+              if (liveVideoDimensions && liveVideoDimensions.width > 0 && liveVideoDimensions.height > 0 && vw > 0 && vh > 0) {
+                const streamAspect = liveVideoDimensions.width / liveVideoDimensions.height;
+                const viewportAspect = vw / vh;
+                const cropFactor = Math.max(streamAspect / viewportAspect, viewportAspect / streamAspect);
+                previewObjectFit = cropFactor > 1.28 ? 'contain' : 'cover';
               }
+              const frontObjectFit = previewObjectFit;
               return (
                 <video
                   ref={videoLiveRef}
@@ -2819,7 +2856,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 ref={modesScrollRef}
                 className="w-full flex items-center justify-center gap-5 sm:gap-7 overflow-x-auto no-scrollbar py-2 px-6 cursor-pointer"
               >
-                {(['POST', 'REEL', 'LIVE'] as const).map((m, idx, arr) => {
+                {modes.map((m, idx, arr) => {
                   const isActive = mode === m;
                   const isReel = m === 'REEL';
                   return (

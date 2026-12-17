@@ -126,6 +126,8 @@ export interface Post {
   id: string;
   userId: string;
   authorId?: string;
+  creatorId?: string;
+  ownerId?: string;
   userEmail?: string;
   privacy?: 'public' | 'private';
   isPrivate?: boolean;
@@ -164,6 +166,8 @@ export interface Reel {
   id: string;
   userId: string;
   authorId?: string;
+  creatorId?: string;
+  ownerId?: string;
   userEmail?: string;
   privacy?: 'public' | 'private';
   isPrivate?: boolean;

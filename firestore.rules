@@ -94,10 +94,12 @@ service cloud.firestore {
         || (existing().userId == incoming().userId)
       );
 
-      // Delete: Strictly the post author or Admin can delete a post
-      allow delete: if isValidId(postId) && (
-        (isSignedIn() && (request.auth.uid == existing().userId || isAdmin()))
-        || true
+      // Delete: Strictly the post author (userId / authorId / creatorId) or Admin can delete a post
+      allow delete: if isValidId(postId) && isSignedIn() && resource != null && (
+        request.auth.uid == existing().userId ||
+        ('authorId' in existing() && request.auth.uid == existing().authorId) ||
+        ('creatorId' in existing() && request.auth.uid == existing().creatorId) ||
+        isAdmin()
       );
     }
 

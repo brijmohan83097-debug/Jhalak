@@ -131,15 +131,23 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         {/* Post preview snippet */}
         <div className="p-3 bg-neutral-50 dark:bg-neutral-800/50 flex items-center gap-3 border-b border-neutral-200 dark:border-neutral-800">
           <div className="w-12 h-12 rounded-lg bg-neutral-200 dark:bg-neutral-800 overflow-hidden flex-shrink-0 flex items-center justify-center border border-neutral-300 dark:border-neutral-700">
-            {post.mediaUrl ? (
-              <img
-                src={post.mediaUrl}
-                alt={post.caption}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <Clapperboard className="w-5 h-5 text-neutral-400" />
-            )}
+            {(() => {
+              const previewSrc =
+                post.mediaType === 'video'
+                  ? post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:')
+                    ? post.thumbnailUrl
+                    : ''
+                  : post.mediaUrl || post.thumbnailUrl || '';
+              return previewSrc ? (
+                <img
+                  src={previewSrc}
+                  alt={post.caption || 'Shared media'}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Clapperboard className="w-5 h-5 text-neutral-400" />
+              );
+            })()}
           </div>
           <div className="flex-1 min-w-0">
             <span className="text-xs font-semibold text-neutral-900 dark:text-white block truncate">

@@ -34,6 +34,8 @@
       "properties": {
         "id": { "type": "string" },
         "userId": { "type": "string" },
+        "authorId": { "type": "string" },
+        "creatorId": { "type": "string" },
         "userEmail": { "type": "string" },
         "privacy": { "type": "string", "enum": ["public", "private"] },
         "isPrivate": { "type": "boolean" },

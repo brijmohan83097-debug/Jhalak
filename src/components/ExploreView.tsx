@@ -37,6 +37,8 @@ interface ExploreViewProps {
   initialQuery?: string;
   onClose?: () => void;
   searchableUsers?: User[];
+  followedUsers?: Record<string, boolean>;
+  onToggleFollow?: (username: string, userId?: string) => void;
 }
 
 const cityFilters = ['All Regions', 'Patna', 'Varanasi', 'Ara / Bhojpur', 'Gorakhpur'] as const;
@@ -85,6 +87,8 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   initialQuery = '',
   onClose,
   searchableUsers = [],
+  followedUsers,
+  onToggleFollow,
 }) => {
   const [searchQuery, setSearchQuery] = useState(initialQuery);
   const [activeSearchTab, setActiveSearchTab] = useState<SearchTab>('all');
@@ -357,11 +361,15 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     );
   }, [searchQuery]);
 
-  const toggleFollow = (username: string, e: React.MouseEvent) => {
+  const toggleFollow = (username: string, e: React.MouseEvent, userId?: string) => {
     e.stopPropagation();
     const myUsername = (currentUser?.username || localStorage.getItem('ig_current_username') || '').toLowerCase().replace(/^@/, '').trim();
     const targetUsername = (username || '').toLowerCase().replace(/^@/, '').trim();
     if ((myUsername && targetUsername && myUsername === targetUsername) || targetUsername === 'you') return; // disable self-follow
+    if (onToggleFollow) {
+      onToggleFollow(username, userId);
+      return;
+    }
     setFollowedCreators((prev) => ({
       ...prev,
       [username]: !prev[username],
@@ -595,7 +603,15 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {filteredCreators.map((creator, idx) => {
-                const isFollowing = followedCreators[creator.username];
+                const cleanCreatorName = (creator.username || '').replace(/^@/, '');
+                const isFollowing = Boolean(
+                  (followedUsers &&
+                    (followedUsers[creator.username] ||
+                      followedUsers[cleanCreatorName] ||
+                      followedUsers[`@${cleanCreatorName}`] ||
+                      (creator.id && followedUsers[creator.id]))) ||
+                  followedCreators[creator.username]
+                );
                 const myUsername = (currentUser?.username || localStorage.getItem('ig_current_username') || '').toLowerCase().replace(/^@/, '').trim();
                 const myId = (currentUser?.id || localStorage.getItem('ig_current_user_id') || '').trim();
                 const creatorUsername = (creator.username || '').toLowerCase().replace(/^@/, '').trim();
@@ -640,7 +656,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                     {!isSelf && (
                       <button
                         type="button"
-                        onClick={(e) => toggleFollow(creator.username, e)}
+                        onClick={(e) => toggleFollow(creator.username, e, creator.id)}
                         className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex-shrink-0 cursor-pointer ${
                           isFollowing
                             ? 'bg-neutral-200 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-200'

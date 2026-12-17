@@ -17,6 +17,9 @@ interface RightSuggestionsSidebarProps {
   currentLanguage?: SupportedLanguage;
   onOpenLegalPolicies?: (tab?: 'privacy' | 'terms' | 'ugc' | 'data-safety') => void;
   onDeleteAccount?: () => void;
+  followedUsers?: Record<string, boolean>;
+  onToggleFollow?: (username: string, userId?: string) => void;
+  onSeeAll?: () => void;
 }
 
 export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = ({
@@ -26,6 +29,9 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
   currentLanguage = 'en',
   onOpenLegalPolicies,
   onDeleteAccount,
+  followedUsers,
+  onToggleFollow,
+  onSeeAll,
 }) => {
   const [followingMap, setFollowingMap] = useState<Record<string, boolean>>({});
   const t = translations[currentLanguage];
@@ -80,7 +86,11 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
     return deduped;
   }, [creators]);
 
-  const toggleFollow = (id: string) => {
+  const toggleFollow = (username: string, id: string) => {
+    if (onToggleFollow) {
+      onToggleFollow(username, id);
+      return;
+    }
     setFollowingMap((prev) => ({
       ...prev,
       [id]: !prev[id],
@@ -131,7 +141,11 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
         <span className="text-xs font-semibold text-neutral-500 dark:text-neutral-400">
           {t.suggestedForYou || 'Suggested for you'}
         </span>
-        <button className="text-xs font-semibold text-neutral-800 dark:text-neutral-200 hover:text-neutral-500 transition">
+        <button
+          type="button"
+          onClick={onSeeAll}
+          className="text-xs font-semibold text-neutral-800 dark:text-neutral-200 hover:text-neutral-500 transition cursor-pointer"
+        >
           {t.seeAll || 'See all'}
         </button>
       </div>
@@ -155,11 +169,23 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
             );
             if (isSelf) return null;
 
-            const isFollowing = followingMap[u.id];
+            const cleanName = (u.username || '').replace(/^@/, '');
+            const isFollowing = Boolean(
+              (followedUsers &&
+                (followedUsers[u.username] ||
+                  followedUsers[cleanName] ||
+                  followedUsers[`@${cleanName}`] ||
+                  (u.id && followedUsers[u.id]))) ||
+              followingMap[u.id]
+            );
 
             return (
               <div key={`suggestion-${u.id || 'creator'}-${u.username || ''}-${idx}`} className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => onViewUser(u.username)}
+                  className="flex items-center gap-3 text-left cursor-pointer hover:opacity-85 transition"
+                >
                   <img
                     src={u.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400&auto=format&fit=crop&q=80'}
                     alt={u.username}
@@ -173,11 +199,11 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
                       {u.subtitle || 'Creator on Jhalak'}
                     </span>
                   </div>
-                </div>
+                </button>
 
                 <button
                   id={`follow-btn-${u.username}`}
-                  onClick={() => toggleFollow(u.id)}
+                  onClick={() => toggleFollow(u.username, u.id)}
                   className={`text-xs font-semibold transition ${
                     isFollowing
                       ? 'text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200'

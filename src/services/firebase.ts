@@ -891,14 +891,18 @@ export function subscribeToFirestoreUsers(callback: (users: User[]) => void): ()
       },
       (error) => {
         if (isFirestorePermissionError(error)) {
-          handleFirestoreError(error, OperationType.GET, 'users');
+          try {
+            handleFirestoreError(error, OperationType.GET, 'users');
+          } catch {}
         }
         console.warn('[Firestore] Users subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
     if (isFirestorePermissionError(error)) {
-      handleFirestoreError(error, OperationType.GET, 'users');
+      try {
+        handleFirestoreError(error, OperationType.GET, 'users');
+      } catch {}
     }
     console.warn('[Firestore] Users subscription setup notice:', (error as any)?.message || error);
     return () => {};
@@ -924,14 +928,18 @@ export function subscribeToUserProfile(
       },
       (error) => {
         if (isFirestorePermissionError(error)) {
-          handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+          try {
+            handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+          } catch {}
         }
         console.warn('[Firestore] Profile subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
     if (isFirestorePermissionError(error)) {
-      handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+      try {
+        handleFirestoreError(error, OperationType.GET, pathForOnSnapshot);
+      } catch {}
     }
     console.warn('[Firestore] Profile subscription setup notice:', (error as any)?.message || error);
     return () => {};
@@ -1074,7 +1082,8 @@ export async function savePostToFirestore(post: Post): Promise<void> {
     const rawData: Record<string, any> = {
       ...post,
       userId: finalUserId || post.userId,
-      authorId: finalUserId || post.userId,
+      authorId: finalUserId || post.authorId || post.userId,
+      creatorId: finalUserId || post.creatorId || post.userId,
       userEmail: finalUserEmail || post.userEmail || '',
       privacy: finalPrivacy,
       isPrivate: finalPrivacy === 'private',
@@ -1149,13 +1158,14 @@ export async function loadUserPostsFromFirestore(
       if (raw) {
         const pUserId = (raw.userId || '').trim().toLowerCase();
         const pAuthorId = (raw.authorId || '').trim().toLowerCase();
+        const pCreatorId = (raw.creatorId || '').trim().toLowerCase();
         const pEmail = (raw.userEmail || '').trim().toLowerCase();
         const pUsername = (raw.username || '').replace(/^@/, '').trim().toLowerCase();
 
-        // Strict match: Must match targetUid (userId or authorId), or exact email
+        // Strict match: Must match targetUid (userId, authorId, or creatorId), or exact email
         // If neither uid nor email is provided, match exact targetUsername
         const isMatch = targetUid
-          ? pUserId === targetUid || pAuthorId === targetUid
+          ? pUserId === targetUid || pAuthorId === targetUid || pCreatorId === targetUid
           : targetEmail
           ? pEmail === targetEmail
           : targetUsername && pUsername
@@ -1229,14 +1239,18 @@ export function subscribeToFirestorePosts(callback: (posts: Post[]) => void) {
       },
       (error) => {
         if (isFirestorePermissionError(error)) {
-          handleFirestoreError(error, OperationType.GET, path);
+          try {
+            handleFirestoreError(error, OperationType.GET, path);
+          } catch {}
         }
         console.warn('[Firestore] Posts subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
     if (isFirestorePermissionError(error)) {
-      handleFirestoreError(error, OperationType.GET, path);
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch {}
     }
     console.warn('[Firestore] Posts subscription setup notice:', (error as any)?.message || error);
     return () => {};
@@ -1749,26 +1763,69 @@ export async function loadFollowingListFromFirestore(userId: string, username?: 
 /**
  * Permanently delete post document from Firestore /posts/{postId} across all ID prefix variants
  */
-export async function deletePostFromFirestore(postId: string): Promise<boolean> {
+export async function deletePostFromFirestore(
+  postId: string,
+  requesterUserId?: string,
+  requesterEmail?: string
+): Promise<boolean> {
   if (!postId) return false;
   const raw = String(postId).trim();
   const cleanId = raw.replace(/^(?:reel|post)-/i, '').trim();
   const candidateIds = Array.from(
     new Set([raw, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean))
   );
-  let anyDeleted = false;
-  const deletedDocPaths = new Set<string>();
 
-  // 1. Delete any Firestore documents whose `id` field matches any canonical variant (catches auto-IDs or mismatched prefixes)
+  const normalizeId = (val: unknown) => {
+    const s = typeof val === 'string' ? val.trim().toLowerCase() : '';
+    return !s || s === 'guest' || s === 'guest_user' || s === 'anonymous' ? '' : s;
+  };
+  const requesterIds = new Set(
+    [normalizeId(requesterUserId), normalizeId(auth.currentUser?.uid)].filter(Boolean)
+  );
+  const effectiveEmail = (requesterEmail || auth.currentUser?.email || '').trim().toLowerCase();
+
+  const isDocOwnedByRequester = (data: Record<string, any> | undefined): boolean => {
+    if (!data) return false;
+    if (requesterIds.size === 0 && !effectiveEmail) return false;
+
+    const docOwnerIds = [
+      normalizeId(data.userId),
+      normalizeId(data.authorId),
+      normalizeId(data.creatorId),
+      normalizeId(data.ownerId),
+    ].filter(Boolean);
+    const docEmail = typeof data.userEmail === 'string' ? data.userEmail.trim().toLowerCase() : '';
+
+    if (requesterIds.size > 0 && docOwnerIds.length > 0) {
+      if (docOwnerIds.some((id) => requesterIds.has(id))) return true;
+      if (effectiveEmail && docEmail && effectiveEmail === docEmail) return true;
+      return false;
+    }
+
+    if (effectiveEmail && docEmail) {
+      return effectiveEmail === docEmail;
+    }
+
+    return false;
+  };
+
+  let anyDeleted = false;
+  const checkedDocPaths = new Set<string>();
+
+  // 1. Delete matching Firestore documents whose `id` field matches any canonical variant (only if owned by requester)
   try {
     const postsCol = collection(db, 'posts');
     const q = query(postsCol, where('id', 'in', candidateIds.slice(0, 10)));
     const snap = await getDocs(q);
     for (const docSnap of snap.docs) {
+      checkedDocPaths.add(docSnap.id);
+      if (!isDocOwnedByRequester(docSnap.data())) {
+        console.warn(`[Firestore] Blocked unauthorized delete attempt on posts/${docSnap.id}`);
+        continue;
+      }
       const path = `posts/${docSnap.id}`;
       try {
         await deleteDoc(docSnap.ref);
-        deletedDocPaths.add(docSnap.id);
         anyDeleted = true;
       } catch (error) {
         try {
@@ -1779,15 +1836,21 @@ export async function deletePostFromFirestore(postId: string): Promise<boolean> 
       }
     }
   } catch {
-    // Fallback to direct doc ref deletions below
+    // Fallback to direct doc ref checks below
   }
 
-  // 2. Delete direct document refs by candidate doc ID
+  // 2. Verify ownership and delete direct document refs by candidate doc ID
   for (const id of candidateIds) {
-    if (deletedDocPaths.has(id)) continue;
+    if (checkedDocPaths.has(id)) continue;
     const path = `posts/${id}`;
     try {
       const postRef = doc(db, 'posts', id);
+      const snap = await getDoc(postRef);
+      if (!snap.exists()) continue;
+      if (!isDocOwnedByRequester(snap.data())) {
+        console.warn(`[Firestore] Blocked unauthorized delete attempt on ${path}`);
+        continue;
+      }
       await deleteDoc(postRef);
       anyDeleted = true;
     } catch (error) {
@@ -1955,7 +2018,8 @@ export async function uploadMediaToStorage(
   fileOrBlob: File | Blob,
   folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
   onProgress?: (percent: number) => void,
-  mediaId?: string
+  mediaId?: string,
+  ownerId?: string
 ): Promise<string> {
   const MAX_LIMIT = 105 * 1024 * 1024;
   if (fileOrBlob.size > MAX_LIMIT) {
@@ -1966,6 +2030,7 @@ export async function uploadMediaToStorage(
   const ext: 'mp4' | 'webm' | 'jpg' = fileOrBlob.type.includes('video') ? (fileOrBlob.type.includes('webm') ? 'webm' : 'mp4') : 'jpg';
   const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const fileName = `${folder}/${assignedId}.${ext}`;
+  const effectiveOwnerId = (ownerId || auth.currentUser?.uid || '').trim();
 
   // Permanent fallback: Upload to server-side media store or permanent CDN URL (never return temporary blob URL)
   const fallbackLocalPersistence = async (): Promise<string> => {
@@ -1974,12 +2039,14 @@ export async function uploadMediaToStorage(
       const formData = new FormData();
       formData.append('filename', `${assignedId}.${ext}`);
       formData.append('postId', assignedId);
+      if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
       formData.append('media', fileOrBlob, `${assignedId}.${ext}`);
       const res = await fetch(`/api/media/upload?postId=${assignedId}&filename=${assignedId}.${ext}`, {
         method: 'POST',
         headers: {
           'X-Post-Id': assignedId,
           'X-Filename': `${assignedId}.${ext}`,
+          ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
         },
         body: formData,
       });
@@ -2176,14 +2243,18 @@ export function subscribeToFirestoreConversations(
       },
       (error) => {
         if (isFirestorePermissionError(error)) {
-          handleFirestoreError(error, OperationType.GET, path);
+          try {
+            handleFirestoreError(error, OperationType.GET, path);
+          } catch {}
         }
         console.warn('[Firestore] Conversations subscription notice:', (error as any)?.message || error);
       }
     );
   } catch (error) {
     if (isFirestorePermissionError(error)) {
-      handleFirestoreError(error, OperationType.GET, path);
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch {}
     }
     console.warn('[Firestore] Conversations subscription setup notice:', (error as any)?.message || error);
     return () => {};

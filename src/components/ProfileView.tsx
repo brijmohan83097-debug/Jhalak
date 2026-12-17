@@ -27,11 +27,13 @@ import { safeSetItem } from '../utils/safeStorage';
 import { isSuperAdmin } from '../constants/admin';
 import { moderationService } from '../services/moderationService';
 import {
+  auth,
   loadFollowersListFromFirestore,
   loadFollowingListFromFirestore,
   toggleFollowUserInFirestore,
   loadUserPostsFromFirestore,
 } from '../services/firebase';
+import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
 import {
   createVideoFallbackDataUrl,
   createPhotoFallbackDataUrl,
@@ -285,6 +287,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [postToDeleteConfirm, setPostToDeleteConfirm] = useState<Post | null>(null);
 
+  const canManageOwnProfile = Boolean(
+    isOwnProfile &&
+      isSameUserProfile(
+        user,
+        currentUser || user,
+        auth.currentUser?.uid,
+        auth.currentUser?.email
+      )
+  );
+
   // Helper to determine if a post belongs strictly to current profile user
   const isMatchingUser = (p: any): boolean => {
     if (!p || typeof p !== 'object' || !p.id) return false;
@@ -292,13 +304,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     const targetUsername = (isOwnProfile ? (currentUser?.username || user?.username) : user?.username || '').replace(/^@/, '').trim().toLowerCase();
     const targetEmail = (isOwnProfile ? (currentUser?.email || user?.email) : user?.email || '').trim().toLowerCase();
 
-    const postUserId = (p.userId || p.authorId || '').trim().toLowerCase();
+    const postUserId = (p.userId || p.authorId || p.creatorId || '').trim().toLowerCase();
     const postUsername = (p.username || '').replace(/^@/, '').trim().toLowerCase();
     const postEmail = (p.userEmail || p.email || '').trim().toLowerCase();
 
-    if (targetUserId && postUserId && targetUserId === postUserId) return true;
-    if (targetUsername && postUsername && targetUsername === postUsername) return true;
-    if (targetEmail && postEmail && targetEmail === postEmail) return true;
+    if (targetUserId && postUserId) {
+      if (targetUserId === postUserId) return true;
+      if (targetEmail && postEmail && targetEmail === postEmail) return true;
+      return false;
+    }
+    if (targetEmail && postEmail) {
+      return targetEmail === postEmail;
+    }
+    if (targetUsername && postUsername && !postUserId) {
+      return targetUsername === postUsername;
+    }
     return false;
   };
 
@@ -356,9 +376,31 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [deletedPostIds, setDeletedPostIds] = useState<string[]>([]);
 
-  // Direct instant delete from Profile
-  const handleDeleteDirect = (postId: string, e?: React.MouseEvent) => {
+  // Direct instant delete from Profile (strictly owner-only & inside own profile)
+  const handleDeleteDirect = (postId: string, e?: React.MouseEvent, candidatePost?: Post | null) => {
     if (e) e.stopPropagation();
+
+    const actingUser = currentUser || user;
+    const targetPost =
+      candidatePost ||
+      resolvedUserPosts.find((p) => p.id === postId) ||
+      postToDeleteConfirm;
+
+    if (!canManageOwnProfile) {
+      setToastMsg('Sirf apni profile se hi apna video delete kiya ja sakta hai 🔒');
+      setTimeout(() => setToastMsg(null), 2800);
+      return;
+    }
+
+    if (
+      !targetPost ||
+      !isPostOwnedByUser(targetPost, actingUser, auth.currentUser?.uid, auth.currentUser?.email)
+    ) {
+      setToastMsg('Aap kisi doosre user ka video delete nahi kar sakte 🔒');
+      setTimeout(() => setToastMsg(null), 2800);
+      return;
+    }
+
     const cleanId = String(postId || '').replace(/^(?:reel|post)-/i, '').trim();
     const variants = Array.from(
       new Set([postId, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean))
@@ -575,21 +617,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
 
             {/* Top Right Action & Settings Group */}
-            {!(
-              isOwnProfile ||
-              Boolean(
-                currentUser && (
-                  (currentUser.id && user?.id && currentUser.id.toLowerCase() === user.id.toLowerCase()) ||
-                  (currentUser.username && user?.username && (
-                    currentUser.username.toLowerCase().replace(/^@/, '').trim() ===
-                    user.username.toLowerCase().replace(/^@/, '').trim()
-                  )) ||
-                  (currentUser.email && user?.email && currentUser.email.toLowerCase() === user.email.toLowerCase()) ||
-                  user?.id === 'user-me' ||
-                  user?.username?.toLowerCase().replace(/^@/, '') === 'you'
-                )
-              )
-            ) ? (
+            {!canManageOwnProfile ? (
               <div className="flex flex-wrap items-center gap-2">
                 {/* Follow / Following Button */}
                 <button
@@ -1008,8 +1036,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     />
                   </div>
                 )}
+              {/* Owner-only Delete Button inside Own Profile Grid */}
+              {canManageOwnProfile &&
+                activeTab !== 'saved' &&
+                activeTab !== 'tagged' &&
+                isPostOwnedByUser(
+                  post,
+                  currentUser || user,
+                  auth.currentUser?.uid,
+                  auth.currentUser?.email
+                ) && (
+                  <button
+                    type="button"
+                    id={`profile-grid-delete-btn-${post.id}`}
+                    aria-label="Delete video or post"
+                    title="Delete from your profile"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPostToDeleteConfirm(post);
+                    }}
+                    className="absolute top-2 left-2 z-20 p-1.5 rounded-full bg-black/70 hover:bg-rose-600 text-white border border-white/20 backdrop-blur-md shadow-md transition active:scale-90 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
               {/* Hover Overlay */}
-              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition duration-200 flex items-center justify-center gap-6 text-white font-semibold text-sm">
+              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition duration-200 flex items-center justify-center gap-6 text-white font-semibold text-sm pointer-events-none">
                 <div className="flex items-center gap-1.5">
                   <span className="text-base">❤️</span>
                   <span>{post.likesCount || 0}</span>
@@ -1026,7 +1079,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     )}
 
       {/* In-App Permanent Deletion Confirmation Modal */}
-      {postToDeleteConfirm && (
+      {canManageOwnProfile && postToDeleteConfirm && (
         <div
           id="profile-delete-confirm-modal"
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-fade-in"
@@ -1050,9 +1103,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 id="confirm-delete-permanent-btn"
                 type="button"
                 onClick={(e) => {
-                  const idToDelete = postToDeleteConfirm.id;
+                  const target = postToDeleteConfirm;
                   setPostToDeleteConfirm(null);
-                  handleDeleteDirect(idToDelete, e);
+                  handleDeleteDirect(target.id, e, target);
                 }}
                 className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 text-white text-sm font-semibold shadow-lg shadow-rose-600/30 transition cursor-pointer"
               >
