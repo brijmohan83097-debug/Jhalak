@@ -315,7 +315,9 @@ export default function App() {
   // Modals & Overlays state
   const [activeStoryIndex, setActiveStoryIndex] = useState<number | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
-  const [createInitialAudio, setCreateInitialAudio] = useState<string | undefined>(undefined);
+  const [createInitialAudio, setCreateInitialAudio] = useState<
+    string | { title: string; artist?: string; audioUrl?: string; coverUrl?: string } | undefined
+  >(undefined);
   const [selectedPostDetail, setSelectedPostDetail] = useState<Post | null>(null);
   const [targetReelId, setTargetReelId] = useState<string | null>(null);
   const [fullScreenViewerState, setFullScreenViewerState] = useState<{
@@ -2121,9 +2123,19 @@ export default function App() {
   };
 
   // Handle "Use Audio" action from Reels - directly opens full-screen camera in REEL mode with audio pre-selected
-  const handleUseAudio = (audioTitle: string, _audioArtist?: string) => {
+  const handleUseAudio = (
+    audioTitle: string,
+    audioArtist?: string,
+    audioUrl?: string,
+    audioCover?: string
+  ) => {
     pauseAllMedia();
-    setCreateInitialAudio(audioTitle);
+    setCreateInitialAudio({
+      title: audioTitle,
+      artist: audioArtist,
+      audioUrl,
+      coverUrl: audioCover,
+    });
     setIsCreateModalOpen(true);
     showToast(`Using sound: ${audioTitle} 🎵`);
   };

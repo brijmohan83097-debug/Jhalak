@@ -53,6 +53,7 @@ import {
   BHOJPURI_MUSIC_LIBRARY,
   BhojpuriTrack,
 } from '../data/bhojpuriMusic';
+import { CURATED_ROYALTY_FREE_TRACKS } from '../services/audioApiService';
 import { ReelsAudioSelector } from './ReelsAudioSelector';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 import { saveBlobToIndexedDB, registerActiveMediaBlob } from '../utils/persistentMediaStore';
@@ -282,7 +283,9 @@ export const CAMERA_SIZE_OPTIONS: CameraSizeConfig[] = [
 
 export interface CameraModalProps {
   initialMode?: CameraMode;
-  initialAudio?: string;
+  initialAudio?:
+    | string
+    | { title: string; artist?: string; audioUrl?: string; coverUrl?: string };
   initialCameraSize?: CameraSizeOption;
   currentUser?: User;
   onPostCreated?: (post: Post, reel?: Reel) => void;
@@ -421,17 +424,70 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   );
 
   // Audio state
-  const [isAudioDrawerOpen, setIsAudioDrawerOpen] = useState(false);
-  const [selectedAudio, setSelectedAudio] = useState<BhojpuriTrack | null>(() => {
-    if (!initialAudio) return null;
-    return (
-      BHOJPURI_MUSIC_LIBRARY.find(
+  const resolveTrackFromInitialAudio = useCallback(
+    (
+      input?:
+        | string
+        | { title: string; artist?: string; audioUrl?: string; coverUrl?: string }
+    ): BhojpuriTrack | null => {
+      if (!input) return null;
+      const rawTitle = typeof input === 'string' ? input : input.title;
+      const rawArtist = typeof input === 'string' ? undefined : input.artist;
+      const rawUrl = typeof input === 'string' ? undefined : input.audioUrl;
+      const cleanTitle = (rawTitle || '').split('•')[0].split('—')[0].trim();
+      if (!cleanTitle) return null;
+
+      const bhojpuriMatch = BHOJPURI_MUSIC_LIBRARY.find(
         (t) =>
-          t.title.toLowerCase().includes(initialAudio.toLowerCase()) ||
-          t.id.toLowerCase() === initialAudio.toLowerCase()
-      ) || null
-    );
-  });
+          t.title.toLowerCase().includes(cleanTitle.toLowerCase()) ||
+          t.id.toLowerCase() === cleanTitle.toLowerCase()
+      );
+      if (bhojpuriMatch) return bhojpuriMatch;
+
+      const curatedMatch = CURATED_ROYALTY_FREE_TRACKS.find((t) =>
+        t.title.toLowerCase().includes(cleanTitle.toLowerCase())
+      );
+      if (curatedMatch) {
+        return {
+          id: curatedMatch.id,
+          title: curatedMatch.title,
+          artist: curatedMatch.artist,
+          category: 'Royalty-Free',
+          duration: curatedMatch.duration,
+          tags: curatedMatch.tags,
+          notes: [392, 440, 523, 587, 523, 440],
+          tempo: 120,
+          audioUrl: curatedMatch.previewUrl,
+          isRoyaltyFree: true,
+        };
+      }
+
+      return {
+        id: `reel-audio-${cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+        title: cleanTitle,
+        artist: rawArtist || 'Original Audio',
+        category: 'Trending',
+        duration: '0:30',
+        tags: ['reels', 'audio'],
+        notes: [392, 440, 523, 587, 523, 440, 392, 330],
+        tempo: 120,
+        audioUrl: rawUrl,
+        isRoyaltyFree: true,
+      };
+    },
+    []
+  );
+
+  const [isAudioDrawerOpen, setIsAudioDrawerOpen] = useState(false);
+  const [selectedAudio, setSelectedAudio] = useState<BhojpuriTrack | null>(() =>
+    resolveTrackFromInitialAudio(initialAudio)
+  );
+
+  useEffect(() => {
+    if (initialAudio) {
+      setSelectedAudio(resolveTrackFromInitialAudio(initialAudio));
+    }
+  }, [initialAudio, resolveTrackFromInitialAudio]);
 
   // Recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -2277,11 +2333,27 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 id="close-camera-modal-btn"
                 onClick={onClose}
                 aria-label="Close camera"
-                className="p-2.5 rounded-full bg-black/50 hover:bg-black/75 text-white transition active:scale-95 border border-white/10 cursor-pointer shadow-lg"
+                className="p-2.5 rounded-full bg-black/50 hover:bg-black/75 text-white transition active:scale-95 border border-white/10 cursor-pointer shadow-lg shrink-0"
                 title="Close Camera"
               >
                 <X className="w-6 h-6" />
               </button>
+
+              {/* Active Audio Selector Pill (shows pre-selected track from 'Use audio' or lets creator pick one) */}
+              {(mode === 'REEL' || selectedAudio) && (
+                <button
+                  type="button"
+                  id="camera-top-audio-pill"
+                  onClick={() => setIsAudioDrawerOpen(true)}
+                  className="max-w-[58vw] sm:max-w-[260px] min-h-[40px] px-3.5 py-1.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white text-xs font-semibold flex items-center gap-2 shadow-lg transition active:scale-95 cursor-pointer"
+                  title="Change or choose audio track"
+                >
+                  <Music className="w-3.5 h-3.5 text-rose-400 flex-shrink-0" />
+                  <span className="truncate">
+                    {selectedAudio ? selectedAudio.title : 'Add Audio'}
+                  </span>
+                </button>
+              )}
 
               {/* Flashlight button */}
               <button
@@ -2289,7 +2361,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 id="camera-flash-toggle-btn"
                 onClick={toggleFlash}
                 aria-label={isFlashOn ? 'Turn off flash' : 'Turn on flash'}
-                className={`p-2.5 rounded-full border transition active:scale-95 cursor-pointer shadow-lg ${
+                className={`p-2.5 rounded-full border transition active:scale-95 cursor-pointer shadow-lg shrink-0 ${
                   isFlashOn
                     ? 'bg-amber-400 text-black border-amber-300'
                     : 'bg-black/50 text-white border-white/10 hover:bg-black/75'

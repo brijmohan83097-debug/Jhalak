@@ -7,9 +7,10 @@ import {
   Volume2,
   VolumeX,
   Music,
-  MoreVertical,
+  MoreHorizontal,
   ChevronUp,
   ChevronDown,
+  ChevronRight,
   Play,
   Pause,
   BadgeCheck,
@@ -17,7 +18,7 @@ import {
   EyeOff,
   Clock,
   Sparkles,
-  HelpCircle,
+  Info,
   Check,
   X,
   Download,
@@ -33,6 +34,13 @@ import {
   Copy,
   Lock,
   Globe,
+  Bookmark,
+  Repeat2,
+  ThumbsUp,
+  ThumbsDown,
+  SlidersHorizontal,
+  Subtitles,
+  RotateCcw,
 } from 'lucide-react';
 import { Reel, User } from '../types';
 import { SupportedLanguage, translations } from '../translations';
@@ -74,7 +82,12 @@ interface ReelsViewProps {
   onViewUser: (username: string, userObj?: User) => void;
   onToggleFollow?: (username: string, userId?: string) => void;
   followedUsers?: Record<string, boolean>;
-  onUseAudio?: (audioTitle: string, audioArtist?: string) => void;
+  onUseAudio?: (
+    audioTitle: string,
+    audioArtist?: string,
+    audioUrl?: string,
+    audioCover?: string
+  ) => void;
   onReportReel?: (reel: Reel, reason: string) => void;
   onBlockUser?: (username: string) => void;
   onDeleteReel?: (reelId: string) => void;
@@ -132,7 +145,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   initialReelId,
   onBack,
   onToggleLike,
-  onToggleSave: _onToggleSave,
+  onToggleSave,
   onAddComment,
   onShare: _onShare,
   onViewUser,
@@ -209,7 +222,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     mode?: 'report' | 'block';
   } | null>(null);
   const [showOptionsMenu, setShowOptionsMenu] = useState(false);
-  const [showWhyModal, setShowWhyModal] = useState(false);
+  const [showAboutReel, setShowAboutReel] = useState(false);
+  const [showPlaybackPanel, setShowPlaybackPanel] = useState(true);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [isLoopEnabled, setIsLoopEnabled] = useState<boolean>(true);
+  const [showCaptionsOverlay, setShowCaptionsOverlay] = useState<boolean>(false);
+  const [inlineCommentText, setInlineCommentText] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [expandedCaption, setExpandedCaption] = useState(false);
   const [followedMap, setFollowedMap] = useState<Record<string, boolean>>({});
@@ -745,6 +763,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     if (isIndexChanged) {
       setProgress(0);
       setExpandedCaption(false);
+      setInlineCommentText('');
+      setShowAboutReel(false);
     }
 
     videoRefs.current.forEach((video, index) => {
@@ -763,6 +783,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           video.defaultMuted = isMutedRef.current;
           video.muted = isMutedRef.current;
           video.volume = 1.0;
+          video.playbackRate = playbackRate;
           if (video.paused) {
             const playPromise = video.play();
             if (playPromise !== undefined) {
@@ -802,14 +823,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     });
   }, [activeIndex, isActive, currentReel?.id, currentReelResolvedSrc]);
 
-  // Sync mute state without restarting playback or overriding user pause
+  // Sync mute state and playback speed without restarting playback or overriding user pause
   useEffect(() => {
     const currentVideo = videoRefs.current[activeIndex];
     if (currentVideo) {
       currentVideo.defaultMuted = isMuted;
       currentVideo.muted = isMuted;
+      currentVideo.playbackRate = playbackRate;
     }
-  }, [isMuted, activeIndex]);
+  }, [isMuted, playbackRate, activeIndex]);
 
   // Handle Video Time Update for progress bar & continuous watch tracking
   const handleTimeUpdate = (index: number) => {
@@ -1056,6 +1078,125 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     }
   }, [activeIndex]);
 
+  // Extract unique hashtags from caption + reel.tags
+  const getReelHashtags = useCallback((r: Reel): string[] => {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    const addTag = (raw: string) => {
+      const cleaned = raw.replace(/^#+/, '').trim();
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(cleaned);
+      }
+    };
+    const captionMatches = (r.caption || '').match(/#[a-zA-Z0-9_\u0900-\u097F]+/g) || [];
+    captionMatches.forEach(addTag);
+    if (Array.isArray(r.tags)) {
+      r.tags.forEach(addTag);
+    }
+    return result.slice(0, 6);
+  }, []);
+
+  const handleHashtagClick = useCallback(
+    (tag: string) => {
+      const clean = tag.replace(/^#+/, '').toLowerCase();
+      const matchIdx = queueRef.current.findIndex((item, idx) => {
+        if (idx === activeIndex || adMobService.isAdItem(item)) return false;
+        const r = item as Reel;
+        const inTags = Array.isArray(r.tags) && r.tags.some((tItem) => tItem.replace(/^#+/, '').toLowerCase() === clean);
+        const inCaption = (r.caption || '').toLowerCase().includes(`#${clean}`);
+        return inTags || inCaption;
+      });
+      if (matchIdx !== -1) {
+        reelItemRefs.current[matchIdx]?.scrollIntoView({ behavior: 'smooth' });
+        showToast(`#${tag}`);
+      } else {
+        showToast(`#${tag}`);
+      }
+    },
+    [activeIndex]
+  );
+
+  const handleRemixReel = useCallback(
+    (targetReel?: Reel | null) => {
+      const r = targetReel || currentReel;
+      if (!r) return;
+      setShowOptionsMenu(false);
+      pauseAllMedia();
+      const remixAudio = r.audioTitle || `Original Audio · ${r.username}`;
+      const remixArtist = r.audioArtist || r.username;
+      if (onUseAudio) {
+        onUseAudio(remixAudio, remixArtist, r.audioUrl, r.audioCover || r.thumbnailUrl || r.userAvatar);
+      } else {
+        showToast(`Remix started with @${r.username}'s audio`);
+      }
+    },
+    [currentReel, onUseAudio]
+  );
+
+  const handleInlineCommentSubmit = useCallback(
+    (e: React.FormEvent, targetReel: Reel) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const trimmed = inlineCommentText.trim();
+      if (!trimmed) return;
+      if (onRequireAuth && !currentUser?.email && !currentUser?.isGoogleAuth) {
+        onRequireAuth('comment');
+        return;
+      }
+      onAddComment(targetReel.id, trimmed);
+      recommendationEngine.recordInteraction(targetReel.category || 'Vlogging', 'comment');
+      setInlineCommentText('');
+      showToast('Comment posted');
+    },
+    [inlineCommentText, currentUser?.email, currentUser?.isGoogleAuth, onRequireAuth, onAddComment]
+  );
+
+  const handleSetPlaybackRate = useCallback(
+    (rate: number) => {
+      setPlaybackRate(rate);
+      const vid = videoRefs.current[activeIndex];
+      if (vid) {
+        vid.playbackRate = rate;
+      }
+      showToast(`Playback speed: ${rate}x`);
+    },
+    [activeIndex]
+  );
+
+  const handleTogglePlaybackPlayPause = useCallback(() => {
+    const vid = videoRefs.current[activeIndex];
+    const r = currentReel;
+    if (!vid || !r) return;
+    if (vid.paused) {
+      userPausedReelIdsRef.current[r.id] = false;
+      vid.defaultMuted = isMuted;
+      vid.muted = isMuted;
+      vid.playbackRate = playbackRate;
+      vid.play().then(() => {
+        setPlayingReelIds((prev) => ({ ...prev, [r.id]: true }));
+      }).catch(() => {});
+    } else {
+      userPausedReelIdsRef.current[r.id] = true;
+      vid.pause();
+      setPlayingReelIds((prev) => ({ ...prev, [r.id]: false }));
+    }
+  }, [activeIndex, currentReel, isMuted, playbackRate]);
+
+  const handleRestartCurrentReel = useCallback(() => {
+    const vid = videoRefs.current[activeIndex];
+    const r = currentReel;
+    if (!vid || !r) return;
+    vid.currentTime = 0;
+    userPausedReelIdsRef.current[r.id] = false;
+    vid.playbackRate = playbackRate;
+    vid.play().then(() => {
+      setPlayingReelIds((prev) => ({ ...prev, [r.id]: true }));
+    }).catch(() => {});
+  }, [activeIndex, currentReel, playbackRate]);
+
   // 3-dot Menu: Not Interested Action
   const handleNotInterested = () => {
     if (!currentReel) return;
@@ -1068,13 +1209,14 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     setQueue((prev) => prev.filter((r) => r.id !== currentReel.id));
   };
 
-  // 3-dot Menu: Show More Like This Action
+  // 3-dot Menu: Interested / Show More Like This Action
   const handleShowMore = () => {
     if (!currentReel) return;
     const cat = currentReel.category || inferCategory(currentReel);
     recommendationEngine.markShowMore(cat);
+    recommendationEngine.recordLanguageInteraction(inferLanguage(currentReel), 'like');
     setShowOptionsMenu(false);
-    showToast(`${t.showMoreLikeThis}: ${cat} ✨`);
+    showToast(`Interested · Showing more ${cat}`);
     reorderUpcomingQueue();
   };
 
@@ -1397,13 +1539,14 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       playsInline
                       webkit-playsinline="true"
                       muted={isMuted}
-                      loop
+                      loop={isLoopEnabled}
                       preload={Math.abs(index - activeIndex) <= 1 ? 'auto' : 'metadata'}
                       poster={posterCandidate || ''}
                       className="absolute inset-0 w-full h-full object-cover z-10 cursor-pointer"
                       onClick={(e) => handleVideoClick(e, index, reel)}
                       onLoadedMetadata={(e) => {
                         const vid = e.currentTarget;
+                        vid.playbackRate = playbackRate;
                         if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id] && vid.paused) {
                           vid.play().then(() => {
                             setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }));
@@ -1417,6 +1560,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       }}
                       onCanPlay={(e) => {
                         const vid = e.currentTarget;
+                        vid.playbackRate = playbackRate;
                         if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id] && vid.paused) {
                           vid.play().then(() => {
                             setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }));
@@ -1431,6 +1575,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       onLoadedData={(e) => {
                         if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id]) {
                           const vid = e.currentTarget;
+                          vid.playbackRate = playbackRate;
                           if (vid.paused) {
                             vid.play().then(() => {
                               setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }));
@@ -1455,11 +1600,14 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       onTimeUpdate={() => handleTimeUpdate(index)}
                       onEnded={(e) => {
                         const vid = e.currentTarget;
-                        if (!userPausedReelIdsRef.current[reel.id]) {
+                        if (isLoopEnabled && !userPausedReelIdsRef.current[reel.id]) {
                           vid.currentTime = 0;
                           try {
                             vid.play().catch(() => {});
                           } catch {}
+                        } else if (!isLoopEnabled && index < queue.length - 1) {
+                          setPlayingReelIds((prev) => ({ ...prev, [reel.id]: false }));
+                          goToNext();
                         } else {
                           setPlayingReelIds((prev) => ({ ...prev, [reel.id]: false }));
                         }
@@ -1618,9 +1766,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               )}
             </AnimatePresence>
 
-            {/* Top Bar on Reel: Title, Language badge, Category pill, Audio status & Refresh icons */}
-            <div className="absolute top-0 inset-x-0 pt-3 sm:pt-4 px-3 sm:px-4 flex items-center justify-between z-30 text-white pointer-events-none">
-              <div className="flex items-center gap-2 pointer-events-auto">
+            {/* Top Bar on Reel: Clean Full-Screen Header */}
+            <div className="absolute top-0 inset-x-0 pt-3 sm:pt-4 px-3 sm:px-5 flex items-center justify-between z-30 text-white pointer-events-none">
+              <div className="flex items-center gap-2.5 pointer-events-auto">
                 {onBack && (
                   <button
                     id={`reel-back-btn-${index}`}
@@ -1628,38 +1776,40 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       e.stopPropagation();
                       onBack();
                     }}
-                    className="p-2 -ml-1 rounded-full bg-black/40 hover:bg-black/70 backdrop-blur-md border border-white/20 text-white transition active:scale-95 cursor-pointer shadow-lg mr-0.5"
+                    className="min-w-[44px] min-h-[44px] -ml-1 rounded-full bg-black/40 hover:bg-black/70 backdrop-blur-md border border-white/20 text-white transition active:scale-95 cursor-pointer shadow-lg flex items-center justify-center"
                     aria-label="Back to feed"
                     title="Back to feed"
                   >
                     <ArrowLeft className="w-5 h-5 text-white" />
                   </button>
                 )}
-                <span className="font-extrabold text-lg sm:text-xl drop-shadow-md tracking-wide">
-                  {t.reels}
-                </span>
-
-                {/* Language Badge */}
-                <span className="px-2 py-0.5 rounded-full bg-rose-600/80 backdrop-blur-md text-[10px] font-bold text-white uppercase tracking-wider border border-rose-400/40 shadow-sm">
-                  {reel.language ? reel.language.toUpperCase() : 'BHOJPURI'}
-                </span>
-
-                {reel.category && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setShowOptionsMenu(true);
-                    }}
-                    className="hidden sm:flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md text-[11px] font-medium border border-white/20 transition cursor-pointer"
-                    title="Tune your feed"
-                  >
-                    <Sparkles className="w-3 h-3 text-amber-300" />
-                    <span>{reel.category}</span>
-                  </button>
-                )}
+                <div className="flex items-baseline gap-2">
+                  <span className="font-brand-sans font-bold text-lg sm:text-xl drop-shadow-md tracking-tight whitespace-nowrap">
+                    {t.reels}
+                  </span>
+                  <span className="text-xs font-medium text-white/75 drop-shadow-sm whitespace-nowrap">
+                    {(reel.language || 'Bhojpuri').toUpperCase()}
+                    {reel.category ? ` · ${reel.category}` : ''}
+                  </span>
+                </div>
               </div>
 
               <div className="flex items-center gap-2 pointer-events-auto">
+                {playbackRate !== 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowPlaybackPanel(true);
+                      setShowOptionsMenu(true);
+                    }}
+                    className="min-h-[36px] px-2.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/20 text-xs font-semibold text-amber-300 tabular-nums cursor-pointer"
+                    title="Playback speed"
+                  >
+                    {playbackRate}x
+                  </button>
+                )}
+
                 {onRefreshReels && (
                   <button
                     id={`reel-refresh-btn-${index}`}
@@ -1673,7 +1823,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       }
                     }}
                     disabled={isPullRefreshing || isRefreshing}
-                    className="p-2 sm:p-2.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white shadow-xl transition active:scale-95 flex items-center justify-center cursor-pointer"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-black/55 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white shadow-xl transition active:scale-95 flex items-center justify-center cursor-pointer"
                     aria-label="Refresh reels feed"
                     title="Refresh reels"
                   >
@@ -1691,22 +1841,31 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     e.stopPropagation();
                     toggleSoundAndPlay();
                   }}
-                  className="p-2 sm:p-2.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white shadow-xl transition active:scale-95 flex items-center justify-center cursor-pointer"
+                  className="min-w-[44px] min-h-[44px] rounded-full bg-black/55 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white shadow-xl transition active:scale-95 flex items-center justify-center cursor-pointer"
                   aria-label={isMuted ? 'Unmute' : 'Mute'}
                   title={isMuted ? 'Unmute' : 'Mute'}
                 >
                   {isMuted ? (
                     <VolumeX className="w-4 h-4 text-rose-400" />
                   ) : (
-                    <Volume2 className="w-4 h-4 text-emerald-400 animate-pulse" />
+                    <Volume2 className="w-4 h-4 text-emerald-400" />
                   )}
                 </button>
               </div>
             </div>
 
-            {/* Bottom Left: Creator Info, Caption, Indian Audio Tag */}
-            <div className="absolute bottom-16 md:bottom-4 left-4 right-16 z-30 text-white flex flex-col gap-2 pointer-events-none">
-              {/* Tagged Product Pill Overlay */}
+            {/* Captions Overlay when toggled ON in Playback controls */}
+            {isCurrent && showCaptionsOverlay && (reel.caption || reel.audioTitle) && (
+              <div className="absolute bottom-[250px] md:bottom-[210px] inset-x-6 flex justify-center z-30 pointer-events-none">
+                <div className="px-3.5 py-2 rounded-xl bg-black/75 backdrop-blur-md border border-white/15 text-white text-xs sm:text-sm font-medium text-center max-w-md shadow-xl leading-snug">
+                  {reel.caption || reel.audioTitle}
+                </div>
+              </div>
+            )}
+
+            {/* Bottom Left: Creator + Follow, Caption + Hashtags, Running Audio Ticker & 'Add comment...' Box */}
+            <div className="absolute bottom-[70px] md:bottom-4 left-3.5 sm:left-5 right-[68px] sm:right-20 z-30 text-white flex flex-col gap-2 pointer-events-none max-w-xl">
+              {/* Tagged Product Link */}
               {reel.productTag && (
                 <div>
                   <button
@@ -1715,23 +1874,21 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       e.stopPropagation();
                       setShowProductModal(true);
                     }}
-                    className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md text-white text-xs font-semibold shadow-lg border border-emerald-400/40 transition active:scale-95 group mb-0.5"
+                    className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/60 hover:bg-black/80 backdrop-blur-md text-white text-xs font-semibold shadow-lg border border-emerald-400/40 transition active:scale-95 group"
                   >
                     <ShoppingBag className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition" />
                     <span className="max-w-[130px] truncate">{reel.productTag.title}</span>
-                    <span className="bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.2 rounded text-[11px] font-bold">
-                      ₹{(reel.productTag.price ?? 0).toLocaleString('en-IN')}
-                    </span>
-                    <span className="text-[10px] text-emerald-400 ml-0.5 underline">
-                      Chat on WhatsApp ›
+                    <span className="text-emerald-300 font-bold tabular-nums">
+                      · ₹{(reel.productTag.price ?? 0).toLocaleString('en-IN')}
                     </span>
                   </button>
                 </div>
               )}
 
-              {/* User Details */}
-              <div className="flex items-center gap-2.5 pointer-events-auto w-fit">
+              {/* Creator Avatar + Username + Follow Button */}
+              <div className="flex items-center gap-2.5 pointer-events-auto w-fit max-w-full">
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     pauseAllMedia();
@@ -1743,19 +1900,21 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       isVerified: reel.isVerified,
                     } as User);
                   }}
-                  className="w-9 h-9 rounded-full overflow-hidden border-2 border-white/80 hover:scale-105 transition flex-shrink-0 cursor-pointer shadow-md"
+                  className="w-9 h-9 rounded-full overflow-hidden border-2 border-white/85 hover:scale-105 transition flex-shrink-0 cursor-pointer shadow-md"
                   title={`View @${reel.username}'s profile`}
                 >
                   <img
                     src={reel.userAvatar}
                     alt={reel.username}
+                    referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                   />
                 </button>
 
                 <div className="flex flex-col min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         pauseAllMedia();
@@ -1767,34 +1926,35 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                           isVerified: reel.isVerified,
                         } as User);
                       }}
-                      className="font-bold text-sm hover:underline drop-shadow-md flex items-center gap-1 truncate cursor-pointer"
+                      className="font-semibold text-sm hover:underline drop-shadow-md flex items-center gap-1 truncate cursor-pointer"
                       title={`View @${reel.username}'s profile`}
                     >
-                      <span>{reel.username}</span>
+                      <span className="truncate max-w-[140px] sm:max-w-[200px]">@{reel.username}</span>
                       {reel.isVerified && (
                         <BadgeCheck className="w-4 h-4 text-sky-400 fill-sky-400 flex-shrink-0" />
                       )}
                     </button>
 
                     {(reel.privacy === 'private' || reel.isPrivate) && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-300 bg-black/60 backdrop-blur-md border border-amber-400/40 px-2 py-0.5 rounded-full shadow-sm">
-                        <Lock className="w-2.5 h-2.5" />
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                        <Lock className="w-3 h-3" />
                         <span>Private</span>
                       </span>
                     )}
 
-                    {/* Follow / Following Toggle - DISABLED on user's own reel */}
+                    {/* Follow / Following Button */}
                     {!isThisReelOwn && (
                       <button
+                        type="button"
                         id={`reel-follow-btn-${reel.id}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           toggleFollow(reel.username, reel.userId);
                         }}
-                        className={`px-3 py-0.5 rounded-full text-xs font-semibold backdrop-blur-md transition cursor-pointer active:scale-95 ${
+                        className={`px-3 py-1 rounded-full text-xs font-semibold backdrop-blur-md transition cursor-pointer active:scale-95 whitespace-nowrap shrink-0 ${
                           isFollowingUser(reel.username, reel.userId)
-                            ? 'bg-white/20 text-neutral-200 border border-white/30'
-                            : 'bg-white text-black hover:bg-neutral-200 shadow-md'
+                            ? 'bg-white/20 text-white border border-white/35'
+                            : 'bg-rose-500 hover:bg-rose-600 text-white shadow-md'
                         }`}
                       >
                         {isFollowingUser(reel.username, reel.userId)
@@ -1804,72 +1964,154 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     )}
                   </div>
 
-                  {/* Views & Post Time: Visible on each reel for both creator and viewers */}
-                  <div className="flex items-center gap-2 text-[11px] text-white/90 font-medium mt-0.5 drop-shadow-sm">
-                    <span className="flex items-center gap-1 font-semibold text-rose-300">
-                      <Eye className="w-3 h-3 text-rose-400 flex-shrink-0" />
-                      <span>{formatViewsCount(reelViewsMap[reel.id] ?? (reel as any).viewsCount ?? 0)}</span>
-                    </span>
-                    <span className="text-white/50">•</span>
-                    <span className="flex items-center gap-1 text-neutral-300">
-                      <Clock className="w-3 h-3 text-neutral-300 flex-shrink-0" />
-                      <span>{formatPostTime(reel)}</span>
-                    </span>
+                  {/* Unboxed View & Timestamp Metadata */}
+                  <div className="flex items-center gap-1.5 text-[11px] text-white/80 font-medium mt-0.5 drop-shadow-sm tabular-nums">
+                    <span>{formatViewsCount(reelViewsMap[reel.id] ?? (reel as any).viewsCount ?? 0)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatPostTime(reel)}</span>
+                    {reel.location && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate max-w-[120px]">{reel.location}</span>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
 
-              {/* Caption & Location */}
-              <div className="text-xs drop-shadow-md pointer-events-auto w-fit max-w-full">
-                <p
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isCurrent) setExpandedCaption((prev) => !prev);
-                  }}
-                  className={`cursor-pointer leading-relaxed ${
-                    isCurrent && expandedCaption ? '' : 'line-clamp-2'
-                  }`}
-                >
-                  {reel.caption}
-                </p>
-                {reel.location && (
-                  <span className="text-[11px] text-neutral-300 font-medium opacity-90 mt-0.5 block">
-                    📍 {reel.location}
-                  </span>
+              {/* Caption + Hashtags */}
+              <div className="text-xs drop-shadow-md pointer-events-auto max-w-full space-y-1">
+                {reel.caption && (
+                  <p
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isCurrent) setExpandedCaption((prev) => !prev);
+                    }}
+                    className={`cursor-pointer leading-relaxed text-white/95 ${
+                      isCurrent && expandedCaption ? '' : 'line-clamp-2'
+                    }`}
+                  >
+                    {reel.caption}
+                  </p>
                 )}
+
+                {(() => {
+                  const hashtags = getReelHashtags(reel);
+                  if (hashtags.length === 0) return null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      {hashtags.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleHashtagClick(tag);
+                          }}
+                          className="text-xs font-semibold text-sky-300 hover:text-sky-200 hover:underline transition cursor-pointer whitespace-nowrap"
+                        >
+                          #{tag}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
 
-              {/* Trending Audio Tag */}
+              {/* Running Audio Ticker */}
               <button
+                type="button"
                 id={`reel-audio-marquee-btn-${index}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setShowAudioDetailSheet(true);
                 }}
-                title="Tap to see audio details & use sound"
+                title="Open audio details"
                 aria-label={`Open audio details for ${reel.audioTitle}`}
-                className="pointer-events-auto flex items-center gap-2 mt-0.5 text-xs text-white/95 bg-black/40 hover:bg-black/60 border border-white/20 backdrop-blur-md py-1.5 px-3 rounded-full w-fit max-w-full transition active:scale-95 group text-left cursor-pointer shadow-md"
+                className="pointer-events-auto flex items-center gap-2 py-1 px-2.5 rounded-full bg-black/50 hover:bg-black/70 border border-white/20 backdrop-blur-md w-fit max-w-[260px] sm:max-w-[320px] transition active:scale-95 text-left cursor-pointer shadow-md overflow-hidden"
               >
                 <Music
-                  className={`w-3.5 h-3.5 text-rose-400 flex-shrink-0 group-hover:scale-115 transition-transform ${
+                  className={`w-3.5 h-3.5 text-rose-400 flex-shrink-0 ${
                     isCurrent && isReelPlaying ? 'animate-spin [animation-duration:4s]' : ''
                   }`}
                 />
-                <span className="truncate text-[11px] font-medium tracking-wide group-hover:underline">
-                  {reel.username && reel.audioTitle && !reel.audioTitle.includes(reel.username)
-                    ? `${reel.username} • ${reel.audioTitle}`
-                    : reel.audioTitle || `${reel.username || 'Creator'} • Original Audio`}
-                </span>
-                <span className="text-[10px] text-white/70 font-semibold ml-0.5 group-hover:text-rose-300">
-                  • Use Sound ↗
-                </span>
+                <div className="flex-1 overflow-hidden whitespace-nowrap min-w-0">
+                  {(() => {
+                    const audioLabel =
+                      reel.audioTitle && !reel.audioTitle.includes(reel.username)
+                        ? `${reel.audioTitle} — ${reel.audioArtist || reel.username}`
+                        : reel.audioTitle || `Original Audio — ${reel.username || 'Creator'}`;
+                    return (
+                      <div className={isCurrent && isReelPlaying ? 'animate-reel-marquee' : 'inline-flex'}>
+                        <span className="text-[11px] font-medium text-white/95 pr-6">
+                          {audioLabel}
+                        </span>
+                        {isCurrent && isReelPlaying && (
+                          <span className="text-[11px] font-medium text-white/95 pr-6" aria-hidden="true">
+                            {audioLabel}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
               </button>
+
+              {/* Inline 'Add comment...' Composer Box */}
+              <form
+                onSubmit={(e) => handleInlineCommentSubmit(e, reel)}
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto flex items-center gap-2 rounded-full bg-black/55 hover:bg-black/70 focus-within:bg-black/80 backdrop-blur-md border border-white/25 focus-within:border-white/50 px-3 py-1.5 min-h-[42px] max-w-sm shadow-lg transition"
+              >
+                <img
+                  src={currentUser?.avatar || reel.userAvatar}
+                  alt={currentUser?.username || 'You'}
+                  referrerPolicy="no-referrer"
+                  className="w-6 h-6 rounded-full object-cover flex-shrink-0 border border-white/30"
+                />
+                <input
+                  id={`reel-inline-comment-input-${index}`}
+                  type="text"
+                  value={isCurrent ? inlineCommentText : ''}
+                  onChange={(e) => setInlineCommentText(e.target.value)}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  placeholder="Add comment..."
+                  className="flex-1 min-w-0 bg-transparent text-xs text-white placeholder-white/65 focus:outline-none"
+                />
+                {isCurrent && inlineCommentText.trim().length > 0 ? (
+                  <button
+                    type="submit"
+                    className="px-2.5 py-1 rounded-full bg-rose-500 hover:bg-rose-600 text-white text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Post
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onRequireAuth && !currentUser?.email && !currentUser?.isGoogleAuth) {
+                        onRequireAuth('comment');
+                        return;
+                      }
+                      setShowCommentsDrawer(true);
+                    }}
+                    aria-label="Open comments sheet"
+                    title="View all comments"
+                    className="p-1 text-white/75 hover:text-white transition cursor-pointer flex-shrink-0"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                  </button>
+                )}
+              </form>
             </div>
 
-            {/* Right Action Bar: Clean essential buttons (Like, Comment, Share, More) + Audio Disc */}
-            <div className="absolute bottom-16 md:bottom-4 right-3 z-30 flex flex-col items-center gap-3.5 text-white pointer-events-auto">
-              {/* Like */}
+            {/* Right Action Rail: Like (count), Comment, Remix, Share, Save, ... + Audio Disc */}
+            <div className="absolute bottom-[70px] md:bottom-4 right-2 sm:right-3.5 z-30 flex flex-col items-center gap-2 text-white pointer-events-auto">
+              {/* 1. Like (with count) */}
               <button
+                type="button"
                 id={`reel-action-like-${index}`}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -1879,102 +2121,140 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   recommendationEngine.recordInteraction(cat, 'like', reel.id);
                   reorderUpcomingQueue();
                 }}
-                className="flex flex-col items-center group transition active:scale-125 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center group transition active:scale-115 cursor-pointer"
                 aria-label="Like reel"
                 title={reel.isLiked ? 'Unlike' : 'Like'}
               >
-                <div className="p-2.5 rounded-full bg-black/40 backdrop-blur-md group-hover:bg-black/60 transition">
+                <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
                   <Heart
-                    className={`w-6 h-6 transition-all duration-150 ${
+                    className={`w-5 h-5 transition-all duration-150 ${
                       reel.isLiked
-                        ? 'text-red-600 fill-red-600 scale-105'
+                        ? 'text-red-500 fill-red-500 scale-110'
                         : 'text-white stroke-[2]'
                     }`}
                   />
                 </div>
-                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">
+                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md tabular-nums">
                   {(reel.likesCount ?? 0).toLocaleString()}
                 </span>
               </button>
 
-              {/* View Count Badge */}
-              <div
-                className="flex flex-col items-center group transition"
-                title={`${formatViewsCount(reelViewsMap[reel.id] ?? (reel as any).viewsCount ?? 0)}`}
-              >
-                <div className="p-2.5 rounded-full bg-black/40 backdrop-blur-md">
-                  <Eye className="w-6 h-6 text-rose-400 stroke-[2]" />
-                </div>
-                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">
-                  {formatViewsCount(reelViewsMap[reel.id] ?? (reel as any).viewsCount ?? 0).replace(' views', '')}
-                </span>
-              </div>
-
-              {/* Comments Drawer Trigger */}
+              {/* 2. Comment (with count) */}
               <button
+                type="button"
                 id={`reel-action-comments-${index}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (onRequireAuth && (!currentUser?.email && !currentUser?.isGoogleAuth)) {
+                  if (onRequireAuth && !currentUser?.email && !currentUser?.isGoogleAuth) {
                     onRequireAuth('comment');
                     return;
                   }
                   setShowCommentsDrawer(true);
                 }}
-                className="flex flex-col items-center group transition active:scale-110 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center group transition active:scale-110 cursor-pointer"
                 aria-label="View comments"
                 title="Comments"
               >
-                <div className="p-2.5 rounded-full bg-black/40 backdrop-blur-md group-hover:bg-black/60 transition">
-                  <MessageCircle className="w-6 h-6 text-white stroke-[2]" />
+                <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
+                  <MessageCircle className="w-5 h-5 text-white stroke-[2]" />
                 </div>
-                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">
-                  {Array.isArray(reel.comments) ? reel.comments.length : 0}
+                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md tabular-nums">
+                  {(Array.isArray(reel.comments) ? reel.comments.length : reel.commentsCount ?? 0).toLocaleString()}
                 </span>
               </button>
 
-              {/* Share (Opens dedicated bottom sheet with WhatsApp, Download, Copy Link, Native Share) */}
+              {/* 3. Remix */}
               <button
+                type="button"
+                id={`reel-action-remix-${index}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleRemixReel(reel);
+                }}
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center group transition active:scale-110 cursor-pointer"
+                aria-label="Remix reel"
+                title="Remix this reel"
+              >
+                <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
+                  <Repeat2 className="w-5 h-5 text-white stroke-[2]" />
+                </div>
+                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">Remix</span>
+              </button>
+
+              {/* 4. Share */}
+              <button
+                type="button"
                 id={`reel-action-share-${index}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setShareModalReel(reel);
                   recommendationEngine.recordInteraction(reel.category || 'Vlogging', 'share');
                 }}
-                className="flex flex-col items-center group transition active:scale-110 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center group transition active:scale-110 cursor-pointer"
                 aria-label="Share reel"
                 title="Share"
               >
-                <div className="p-2.5 rounded-full bg-black/40 backdrop-blur-md group-hover:bg-black/60 transition">
-                  <Send className="w-6 h-6 text-white stroke-[2]" />
+                <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
+                  <Send className="w-5 h-5 text-white stroke-[2]" />
                 </div>
-                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">{t.share}</span>
+                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md tabular-nums">
+                  {(reel.sharesCount ?? 0) > 0 ? reel.sharesCount.toLocaleString() : t.share}
+                </span>
               </button>
 
-              {/* 3-dot More Options */}
+              {/* 5. Save */}
               <button
+                type="button"
+                id={`reel-action-save-${index}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSave(reel.id);
+                }}
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center group transition active:scale-110 cursor-pointer"
+                aria-label={reel.isSaved ? 'Unsave reel' : 'Save reel'}
+                title={reel.isSaved ? t.saved : t.save}
+              >
+                <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
+                  <Bookmark
+                    className={`w-5 h-5 transition-all duration-150 ${
+                      reel.isSaved
+                        ? 'text-amber-400 fill-amber-400 scale-105'
+                        : 'text-white stroke-[2]'
+                    }`}
+                  />
+                </div>
+                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">
+                  {reel.isSaved ? t.saved : t.save}
+                </span>
+              </button>
+
+              {/* 6. Three-Dots (...) Menu Button */}
+              <button
+                type="button"
                 id={`reel-action-more-${index}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setShowOptionsMenu(true);
                 }}
-                className="flex flex-col items-center group transition active:scale-110 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center group transition active:scale-110 cursor-pointer"
                 aria-label="More options"
-                title="Options"
+                title="More options"
               >
-                <div className="p-2.5 rounded-full bg-black/40 backdrop-blur-md group-hover:bg-black/60 transition">
-                  <MoreVertical className="w-5 h-5 text-white" />
+                <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
+                  <MoreHorizontal className="w-5 h-5 text-white" />
                 </div>
               </button>
 
-              {/* Spinning Disc */}
-              <div
+              {/* Spinning Audio Disc */}
+              <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   setShowAudioDetailSheet(true);
                 }}
-                className="mt-1 w-9 h-9 rounded-full bg-neutral-900 border-2 border-white/80 flex items-center justify-center cursor-pointer shadow-lg hover:scale-105 transition"
+                className="mt-0.5 w-9 h-9 rounded-full bg-neutral-900 border-2 border-white/80 flex items-center justify-center cursor-pointer shadow-lg hover:scale-105 transition"
                 title="Tap to view Audio Details"
+                aria-label="Open audio details"
               >
                 <div
                   className={`w-full h-full rounded-full overflow-hidden p-0.5 ${
@@ -1984,15 +2264,16 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   <img
                     src={reel.userAvatar}
                     alt="Audio Album"
+                    referrerPolicy="no-referrer"
                     className="w-full h-full object-cover rounded-full"
                   />
                 </div>
-              </div>
+              </button>
             </div>
 
             {/* Video Playback Progress Bar */}
             {isCurrent && (
-              <div className="absolute bottom-0 inset-x-0 h-1 bg-white/20 z-30 pointer-events-none">
+              <div className="absolute bottom-16 md:bottom-0 inset-x-0 h-1 bg-white/20 z-30 pointer-events-none">
                 <div
                   className="h-full bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-500 transition-all duration-100 ease-linear"
                   style={{ width: `${progress}%` }}
@@ -2003,19 +2284,19 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         );
       })}
 
-      {/* Desktop Navigation Arrows (Up / Down) */}
-      <div className="fixed right-6 top-1/2 -translate-y-1/2 hidden lg:flex flex-col gap-3 z-30">
+      {/* Desktop Navigation Arrows (Up / Down) positioned cleanly clear of right rail */}
+      <div className="fixed right-5 top-20 hidden lg:flex flex-col items-center gap-2 z-30">
         <button
           id="reel-nav-prev"
           onClick={goToPrev}
           disabled={activeIndex === 0}
           aria-label="Previous reel"
-          className="p-3 rounded-full bg-neutral-800/80 hover:bg-neutral-700 text-white disabled:opacity-30 disabled:cursor-not-allowed transition backdrop-blur-md shadow-xl"
+          className="min-w-[44px] min-h-[44px] rounded-full bg-neutral-900/80 hover:bg-neutral-800 border border-white/15 text-white disabled:opacity-30 disabled:cursor-not-allowed transition backdrop-blur-md shadow-xl flex items-center justify-center cursor-pointer"
         >
-          <ChevronUp className="w-6 h-6" />
+          <ChevronUp className="w-5 h-5" />
         </button>
 
-        <span className="text-center text-xs font-semibold text-neutral-400">
+        <span className="text-center text-[11px] font-semibold text-white/75 tabular-nums">
           {activeIndex + 1} / {queue.length}
         </span>
 
@@ -2024,305 +2305,464 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           onClick={goToNext}
           disabled={activeIndex === queue.length - 1}
           aria-label="Next reel"
-          className="p-3 rounded-full bg-neutral-800/80 hover:bg-neutral-700 text-white disabled:opacity-30 disabled:cursor-not-allowed transition backdrop-blur-md shadow-xl"
+          className="min-w-[44px] min-h-[44px] rounded-full bg-neutral-900/80 hover:bg-neutral-800 border border-white/15 text-white disabled:opacity-30 disabled:cursor-not-allowed transition backdrop-blur-md shadow-xl flex items-center justify-center cursor-pointer"
         >
-          <ChevronDown className="w-6 h-6" />
+          <ChevronDown className="w-5 h-5" />
         </button>
       </div>
 
-      {/* Modern Instagram-style Bottom Sheet for 3-Dot Feed Options */}
-      {showOptionsMenu && (
-        <div
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end justify-center transition-opacity"
-          onClick={() => setShowOptionsMenu(false)}
-        >
+      {/* Three-Dots (...) Menu Bottom Sheet */}
+      <AnimatePresence>
+        {showOptionsMenu && currentReel && (
           <div
-            className="w-full max-w-md bg-neutral-900 text-neutral-100 rounded-t-3xl border-t border-neutral-800 p-5 shadow-2xl animate-in slide-in-from-bottom duration-200"
-            onClick={(e) => e.stopPropagation()}
+            id="reel-three-dots-backdrop"
+            className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end sm:items-center justify-center"
+            onClick={() => setShowOptionsMenu(false)}
           >
-            {/* Drag Handle */}
-            <div className="w-10 h-1 bg-neutral-700 rounded-full mx-auto mb-4" />
+            <motion.div
+              id="reel-three-dots-sheet"
+              initial={{ y: '100%', opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: '100%', opacity: 0 }}
+              transition={{ type: 'spring', damping: 28, stiffness: 320 }}
+              className="w-full max-w-md max-h-[85dvh] overflow-y-auto bg-neutral-900 text-neutral-100 rounded-t-3xl sm:rounded-2xl border-t sm:border border-white/10 p-5 shadow-2xl no-scrollbar"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Drag Handle */}
+              <div className="w-10 h-1.5 bg-neutral-700 rounded-full mx-auto mb-4 sm:hidden" />
 
-            {/* Reel Summary Badge */}
-            <div className="flex items-center justify-between pb-4 border-b border-neutral-800/80 mb-3">
-              <div className="flex items-center gap-3">
-                <img
-                  src={currentReel.userAvatar}
-                  alt={currentReel.username}
-                  className="w-10 h-10 rounded-full object-cover border border-neutral-700"
-                />
-                <div>
-                  <p className="font-semibold text-sm">@{currentReel.username}</p>
-                  <div className="flex items-center gap-1.5 text-xs text-neutral-400">
-                    <span>Category:</span>
-                    <span className="font-medium text-amber-400">
-                      {currentReel.category || 'Travel'}
-                    </span>
+              {/* Sheet Header */}
+              <div className="flex items-center justify-between pb-3.5 border-b border-white/10 mb-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <img
+                    src={currentReel.userAvatar}
+                    alt={currentReel.username}
+                    referrerPolicy="no-referrer"
+                    className="w-10 h-10 rounded-full object-cover border border-white/20 flex-shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-sm text-white truncate">@{currentReel.username}</p>
+                    <p className="text-xs text-neutral-400 truncate tabular-nums">
+                      {currentReel.category || 'Reels'} · {formatViewsCount(reelViewsMap[currentReel.id] ?? (currentReel as any).viewsCount ?? 0)}
+                    </p>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowOptionsMenu(false)}
+                  aria-label="Close options menu"
+                  className="min-w-[44px] min-h-[44px] rounded-full text-neutral-400 hover:text-white hover:bg-neutral-800 transition flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
 
-              <button
-                onClick={() => setShowOptionsMenu(false)}
-                className="p-1.5 rounded-full text-neutral-400 hover:text-white hover:bg-neutral-800 transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Actions List */}
-            <div className="space-y-1.5">
-              {/* Show More Like This */}
-              <button
-                id="reel-menu-show-more"
-                onClick={handleShowMore}
-                className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition group"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-xl bg-amber-500/20 text-amber-400 group-hover:scale-110 transition">
-                    <Sparkles className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-white">{t.showMoreLikeThis}</p>
-                    <p className="text-xs text-neutral-400">
-                      Show more videos related to {currentReel.category || 'this topic'}
-                    </p>
-                  </div>
-                </div>
-                <span className="text-xs font-semibold text-amber-400 px-2 py-0.5 rounded-full bg-amber-400/10">
-                  + Boost
-                </span>
-              </button>
-
-              {/* Not Interested */}
-              <button
-                id="reel-menu-not-interested"
-                onClick={handleNotInterested}
-                className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition group"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400 group-hover:scale-110 transition">
-                    <EyeOff className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-rose-400">{t.notInterested}</p>
-                    <p className="text-xs text-neutral-400">
-                      Hide this Reel and show fewer like this in your queue
-                    </p>
-                  </div>
-                </div>
-              </button>
-
-              {/* Why am I seeing this? */}
-              <button
-                id="reel-menu-why"
-                onClick={() => setShowWhyModal(!showWhyModal)}
-                className="w-full flex items-center gap-3 p-3.5 rounded-2xl bg-neutral-800/30 hover:bg-neutral-800 text-left transition"
-              >
-                <div className="p-2 rounded-xl bg-neutral-700/50 text-neutral-300">
-                  <HelpCircle className="w-5 h-5" />
-                </div>
-                <div>
-                  <p className="text-sm font-medium text-neutral-200">{t.whyAmISeeingThis}</p>
-                  <p className="text-xs text-neutral-400">See your category preferences & signals</p>
-                </div>
-              </button>
-
-              {/* Explanatory breakdown if clicked */}
-              {showWhyModal && (
-                <div className="p-3.5 rounded-2xl bg-neutral-950 border border-neutral-800 text-xs text-neutral-300 space-y-2 mt-2">
-                  <p className="font-semibold text-neutral-200">Recommendation Signals:</p>
-                  <ul className="list-disc list-inside space-y-1 text-neutral-400">
-                    <li>Matches your interest in <strong>{currentReel.category || 'Travel'}</strong></li>
-                    <li>Based on videos you recently completed, liked, or saved</li>
-                    <li>Trending in your region with {(currentReel.likesCount ?? 0).toLocaleString()} views</li>
-                  </ul>
-                </div>
-              )}
-              {/* Save / Download with Watermark */}
-              <button
-                id="reel-menu-download-watermark"
-                onClick={() => {
-                  setShowOptionsMenu(false);
-                  setShowWatermarkDownload(true);
-                }}
-                className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition group"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-xl bg-gradient-to-tr from-amber-500/20 to-rose-500/20 text-amber-400 group-hover:scale-110 transition border border-amber-500/30">
-                    <Download className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-white">Save / Download Video</p>
-                    <p className="text-xs text-neutral-400">
-                      Export with Jhalak • @{currentReel.username} branding watermark
-                    </p>
-                  </div>
-                </div>
-                <span className="text-xs font-semibold text-amber-400 px-2 py-0.5 rounded-full bg-amber-400/10">
-                  Watermark
-                </span>
-              </button>
-
-              {/* Send UPI Shagun Tip */}
-              <button
-                id="reel-menu-shagun-tip"
-                onClick={() => {
-                  setShowOptionsMenu(false);
-                  setShowShagunSheet(true);
-                }}
-                className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition group"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-xl bg-gradient-to-tr from-amber-500/20 to-rose-500/20 text-amber-400 group-hover:scale-110 transition border border-amber-500/30">
-                    <Gift className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-white">Send UPI Shagun Tip 🎁</p>
-                    <p className="text-xs text-neutral-400">
-                      Support @{currentReel.username} directly via GPay, PhonePe, Paytm
-                    </p>
-                  </div>
-                </div>
-                <span className="text-xs font-semibold text-amber-400 px-2 py-0.5 rounded-full bg-amber-400/10">
-                  Zero Fee
-                </span>
-              </button>
-
-              <div className="my-1 border-t border-neutral-800/80" />
-
-              {/* Reel Privacy Toggle (Owner Only) */}
-              {isOwner && onUpdatePostPrivacy && (
-                <button
-                  id={`reel-privacy-toggle-btn-${currentReel.id}`}
-                  onClick={() => {
-                    const nextPrivacy =
-                      currentReel.privacy === 'private' || currentReel.isPrivate
-                        ? 'public'
-                        : 'private';
-                    onUpdatePostPrivacy(currentReel.id, nextPrivacy);
-                    setShowOptionsMenu(false);
-                    setToastMessage(
-                      nextPrivacy === 'private'
-                        ? '🔒 Reel privacy changed to Private (Only visible in your Videos folder)'
-                        : '🌐 Reel privacy changed to Public (Visible to everyone on feed)'
-                    );
-                    setTimeout(() => setToastMessage(null), 3500);
-                  }}
-                  className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/80 hover:bg-neutral-800 text-left transition group border border-neutral-700/60 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3">
-                    <div
-                      className={`p-2 rounded-xl ${
-                        currentReel.privacy === 'private' || currentReel.isPrivate
-                          ? 'bg-amber-500/20 text-amber-400'
-                          : 'bg-emerald-500/20 text-emerald-400'
-                      } group-hover:scale-110 transition`}
-                    >
-                      {currentReel.privacy === 'private' || currentReel.isPrivate ? (
-                        <Lock className="w-5 h-5" />
-                      ) : (
-                        <Globe className="w-5 h-5" />
-                      )}
-                    </div>
-                    <div>
-                      <p className="text-sm font-semibold text-white">Reel Privacy</p>
-                      <p className="text-xs text-neutral-400">
-                        {currentReel.privacy === 'private' || currentReel.isPrivate
-                          ? 'Only visible to you. Tap to make Public'
-                          : 'Visible to all viewers. Tap to make Private'}
-                      </p>
-                    </div>
-                  </div>
-                  <span
-                    className={`text-xs font-bold px-2.5 py-1 rounded-full ${
-                      currentReel.privacy === 'private' || currentReel.isPrivate
-                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                    }`}
-                  >
-                    {currentReel.privacy === 'private' || currentReel.isPrivate ? '🔒 Private' : '🌐 Public'}
-                  </span>
-                </button>
-              )}
-
-              {/* Delete Post (Owner only) */}
-              {isOwner && (
-                <button
-                  id="reel-menu-delete"
-                  onClick={handleDeleteCurrentReel}
-                  className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-rose-500/15 hover:bg-rose-500/25 text-left transition group border border-rose-500/40 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="p-2 rounded-xl bg-rose-500/25 text-rose-500 group-hover:scale-110 transition">
-                      <Trash2 className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <p className="text-sm font-semibold text-rose-500">Delete Post</p>
-                      <p className="text-xs text-rose-300/80">
-                        Permanently delete this reel from your account
-                      </p>
-                    </div>
-                  </div>
-                </button>
-              )}
-
-              {/* Report & Block only if NOT owner */}
-              {!isOwner && (
-                <>
-                  {/* Report Reel */}
+              {/* Requested Three-Dots Sheet Actions */}
+              <div className="space-y-2">
+                {/* 1. About this reel */}
+                <div className="rounded-2xl bg-neutral-800/60 border border-white/5 overflow-hidden">
                   <button
-                    id="reel-menu-report"
-                    onClick={handleReportCurrentReel}
-                    className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition group cursor-pointer"
+                    type="button"
+                    id="reel-menu-about"
+                    onClick={() => setShowAboutReel((prev) => !prev)}
+                    className="w-full min-h-[52px] flex items-center justify-between px-4 py-3 hover:bg-neutral-800 text-left transition cursor-pointer"
                   >
                     <div className="flex items-center gap-3">
-                      <div className="p-2 rounded-xl bg-amber-500/20 text-amber-400 group-hover:scale-110 transition">
+                      <div className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-400 flex items-center justify-center flex-shrink-0">
+                        <Info className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-white">About this reel</p>
+                        <p className="text-xs text-neutral-400">
+                          Creator details, category & recommendation info
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronRight
+                      className={`w-4 h-4 text-neutral-400 transition-transform ${
+                        showAboutReel ? 'rotate-90 text-white' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {showAboutReel && (
+                    <div className="px-4 pb-3.5 pt-1 border-t border-white/10 text-xs text-neutral-300 space-y-2 bg-neutral-950/50">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-neutral-400">Creator</span>
+                        <span className="font-semibold text-white">@{currentReel.username}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-neutral-400">Uploaded</span>
+                        <span className="font-medium text-neutral-200">{formatPostTime(currentReel)}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-neutral-400">Category / Language</span>
+                        <span className="font-medium text-neutral-200">
+                          {currentReel.category || 'Entertainment'} · {(currentReel.language || 'Hindi').toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 tabular-nums">
+                        <span className="text-neutral-400">Engagement</span>
+                        <span className="font-medium text-neutral-200">
+                          {(currentReel.likesCount ?? 0).toLocaleString()} likes · {formatViewsCount(reelViewsMap[currentReel.id] ?? (currentReel as any).viewsCount ?? 0)}
+                        </span>
+                      </div>
+                      {currentReel.location && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-neutral-400">Location</span>
+                          <span className="font-medium text-neutral-200">{currentReel.location}</span>
+                        </div>
+                      )}
+                      <p className="text-[11px] text-neutral-400 pt-1 border-t border-white/5 leading-relaxed">
+                        Recommended based on your interest in {currentReel.category || 'trending reels'} and watch activity on Jhalak.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. Audio Link */}
+                <button
+                  type="button"
+                  id="reel-menu-audio-link"
+                  onClick={() => {
+                    setShowOptionsMenu(false);
+                    setShowAudioDetailSheet(true);
+                  }}
+                  className="w-full min-h-[52px] flex items-center justify-between px-4 py-3 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 border border-white/5 text-left transition cursor-pointer group"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-rose-500/15 text-rose-400 flex items-center justify-center flex-shrink-0">
+                      <Music className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white truncate">
+                        Audio: {currentReel.audioTitle || 'Original Audio'}
+                      </p>
+                      <p className="text-xs text-neutral-400 truncate">
+                        {currentReel.audioArtist || currentReel.username} · View audio & reels using this sound
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:text-white flex-shrink-0" />
+                </button>
+
+                {/* 3. Remix */}
+                <button
+                  type="button"
+                  id="reel-menu-remix"
+                  onClick={() => handleRemixReel(currentReel)}
+                  className="w-full min-h-[52px] flex items-center justify-between px-4 py-3 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 border border-white/5 text-left transition cursor-pointer group"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-fuchsia-500/15 text-fuchsia-400 flex items-center justify-center flex-shrink-0">
+                      <Repeat2 className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-white">Remix</p>
+                      <p className="text-xs text-neutral-400">
+                        Record a new reel with @{currentReel.username}'s audio
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:text-white flex-shrink-0" />
+                </button>
+
+                {/* 4. Playback Controls */}
+                <div className="rounded-2xl bg-neutral-800/60 border border-white/5 overflow-hidden">
+                  <button
+                    type="button"
+                    id="reel-menu-playback"
+                    onClick={() => setShowPlaybackPanel((prev) => !prev)}
+                    className="w-full min-h-[52px] flex items-center justify-between px-4 py-3 hover:bg-neutral-800 text-left transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center flex-shrink-0">
+                        <SlidersHorizontal className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-white">Playback</p>
+                        <p className="text-xs text-neutral-400 tabular-nums">
+                          {playbackRate}x speed · {isPlaying ? 'Playing' : 'Paused'} · {isLoopEnabled ? 'Loop on' : 'Auto-next'}
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronRight
+                      className={`w-4 h-4 text-neutral-400 transition-transform ${
+                        showPlaybackPanel ? 'rotate-90 text-white' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {showPlaybackPanel && (
+                    <div className="px-4 pb-3.5 pt-2 border-t border-white/10 space-y-3 bg-neutral-950/50">
+                      {/* Speed Controls */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-neutral-400">Speed</span>
+                        <div className="flex items-center gap-1.5">
+                          {[0.5, 1, 1.5, 2].map((rate) => (
+                            <button
+                              key={rate}
+                              type="button"
+                              onClick={() => handleSetPlaybackRate(rate)}
+                              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold tabular-nums transition cursor-pointer ${
+                                playbackRate === rate
+                                  ? 'bg-white text-black'
+                                  : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                              }`}
+                            >
+                              {rate}x
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Play/Pause, Mute, Loop, Captions, Restart */}
+                      <div className="grid grid-cols-5 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleTogglePlaybackPlayPause}
+                          className="min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white text-[11px] font-medium transition cursor-pointer"
+                        >
+                          {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                          <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={toggleSoundAndPlay}
+                          className="min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white text-[11px] font-medium transition cursor-pointer"
+                        >
+                          {isMuted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
+                          <span>{isMuted ? 'Unmute' : 'Mute'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextLoop = !isLoopEnabled;
+                            setIsLoopEnabled(nextLoop);
+                            showToast(nextLoop ? 'Loop enabled' : 'Auto-advance enabled');
+                          }}
+                          className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl text-[11px] font-medium transition cursor-pointer ${
+                            isLoopEnabled
+                              ? 'bg-white/15 text-white border border-white/25'
+                              : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                          }`}
+                        >
+                          <RefreshCw className="w-4 h-4" />
+                          <span>{isLoopEnabled ? 'Loop On' : 'Loop Off'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextCc = !showCaptionsOverlay;
+                            setShowCaptionsOverlay(nextCc);
+                            showToast(nextCc ? 'Captions turned on' : 'Captions turned off');
+                          }}
+                          className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl text-[11px] font-medium transition cursor-pointer ${
+                            showCaptionsOverlay
+                              ? 'bg-white/15 text-white border border-white/25'
+                              : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                          }`}
+                        >
+                          <Subtitles className="w-4 h-4" />
+                          <span>Captions</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleRestartCurrentReel}
+                          className="min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white text-[11px] font-medium transition cursor-pointer"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                          <span>Restart</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 5. Interested / Not interested */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    id="reel-menu-interested"
+                    onClick={handleShowMore}
+                    className="min-h-[52px] flex items-center justify-center gap-2 px-3 py-3 rounded-2xl bg-neutral-800/70 hover:bg-emerald-500/15 border border-white/5 hover:border-emerald-500/30 text-white transition cursor-pointer"
+                  >
+                    <ThumbsUp className="w-4 h-4 text-emerald-400" />
+                    <span className="text-sm font-semibold">Interested</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="reel-menu-not-interested"
+                    onClick={handleNotInterested}
+                    className="min-h-[52px] flex items-center justify-center gap-2 px-3 py-3 rounded-2xl bg-neutral-800/70 hover:bg-rose-500/15 border border-white/5 hover:border-rose-500/30 text-white transition cursor-pointer"
+                  >
+                    <ThumbsDown className="w-4 h-4 text-rose-400" />
+                    <span className="text-sm font-semibold">Not interested</span>
+                  </button>
+                </div>
+
+                {/* 6. Report */}
+                {!isOwner && (
+                  <button
+                    type="button"
+                    id="reel-menu-report"
+                    onClick={() => {
+                      setShowOptionsMenu(false);
+                      setReportModalTarget({
+                        id: currentReel.id,
+                        type: 'reel',
+                        username: currentReel.username,
+                        caption: currentReel.caption,
+                        mode: 'report',
+                      });
+                    }}
+                    className="w-full min-h-[52px] flex items-center justify-between px-4 py-3 rounded-2xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-left transition cursor-pointer group"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center flex-shrink-0">
                         <Flag className="w-5 h-5" />
                       </div>
                       <div>
-                        <p className="text-sm font-semibold text-amber-400">Report Reel</p>
+                        <p className="text-sm font-semibold text-rose-400">Report</p>
                         <p className="text-xs text-neutral-400">
-                          Spam, inappropriate content, or harassment
+                          Report spam, inappropriate content, or safety issue
                         </p>
                       </div>
                     </div>
+                    <ChevronRight className="w-4 h-4 text-rose-400/70 group-hover:text-rose-300 flex-shrink-0" />
                   </button>
+                )}
 
-                  {/* Block User */}
+                <div className="my-1 border-t border-white/10" />
+
+                {/* Save to Collection */}
+                <button
+                  type="button"
+                  id="reel-menu-save-collection"
+                  onClick={() => {
+                    onToggleSave(currentReel.id);
+                    setShowOptionsMenu(false);
+                  }}
+                  className="w-full min-h-[48px] flex items-center justify-between px-4 py-2.5 rounded-2xl bg-neutral-800/40 hover:bg-neutral-800 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-3">
+                    <Bookmark className={`w-4 h-4 ${currentReel.isSaved ? 'text-amber-400 fill-amber-400' : 'text-neutral-300'}`} />
+                    <span className="text-sm font-medium text-white">
+                      {currentReel.isSaved ? 'Saved to collection' : 'Save reel'}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Download with Watermark */}
+                <button
+                  type="button"
+                  id="reel-menu-download-watermark"
+                  onClick={() => {
+                    setShowOptionsMenu(false);
+                    setShowWatermarkDownload(true);
+                  }}
+                  className="w-full min-h-[48px] flex items-center justify-between px-4 py-2.5 rounded-2xl bg-neutral-800/40 hover:bg-neutral-800 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-3">
+                    <Download className="w-4 h-4 text-amber-400" />
+                    <span className="text-sm font-medium text-white">Download Video</span>
+                  </div>
+                </button>
+
+                {/* Send UPI Shagun Tip */}
+                <button
+                  type="button"
+                  id="reel-menu-shagun-tip"
+                  onClick={() => {
+                    setShowOptionsMenu(false);
+                    setShowShagunSheet(true);
+                  }}
+                  className="w-full min-h-[48px] flex items-center justify-between px-4 py-2.5 rounded-2xl bg-neutral-800/40 hover:bg-neutral-800 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-3">
+                    <Gift className="w-4 h-4 text-rose-400" />
+                    <span className="text-sm font-medium text-white">Send UPI Shagun Tip</span>
+                  </div>
+                </button>
+
+                {/* Owner Controls: Privacy & Delete */}
+                {isOwner && onUpdatePostPrivacy && (
                   <button
-                    id="reel-menu-block"
-                    onClick={handleBlockCurrentUser}
-                    className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition group cursor-pointer"
+                    type="button"
+                    id={`reel-privacy-toggle-btn-${currentReel.id}`}
+                    onClick={() => {
+                      const nextPrivacy =
+                        currentReel.privacy === 'private' || currentReel.isPrivate
+                          ? 'public'
+                          : 'private';
+                      onUpdatePostPrivacy(currentReel.id, nextPrivacy);
+                      setShowOptionsMenu(false);
+                      showToast(
+                        nextPrivacy === 'private'
+                          ? 'Reel privacy changed to Private'
+                          : 'Reel privacy changed to Public'
+                      );
+                    }}
+                    className="w-full min-h-[48px] flex items-center justify-between px-4 py-2.5 rounded-2xl bg-neutral-800/60 hover:bg-neutral-800 text-left transition cursor-pointer"
                   >
                     <div className="flex items-center gap-3">
-                      <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400 group-hover:scale-110 transition">
-                        <Ban className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-semibold text-rose-400">
-                          Block @{currentReel.username}
-                        </p>
-                        <p className="text-xs text-neutral-400">
-                          Hide all reels and prevent interactions
-                        </p>
-                      </div>
+                      {currentReel.privacy === 'private' || currentReel.isPrivate ? (
+                        <Lock className="w-4 h-4 text-amber-400" />
+                      ) : (
+                        <Globe className="w-4 h-4 text-emerald-400" />
+                      )}
+                      <span className="text-sm font-medium text-white">
+                        Privacy: {currentReel.privacy === 'private' || currentReel.isPrivate ? 'Private' : 'Public'}
+                      </span>
                     </div>
                   </button>
-                </>
-              )}
-            </div>
+                )}
 
-            {/* Cancel Button */}
-            <button
-              onClick={() => setShowOptionsMenu(false)}
-              className="w-full mt-4 py-3 rounded-xl bg-neutral-800 text-neutral-300 text-sm font-semibold hover:bg-neutral-700 transition"
-            >
-              {t.cancel}
-            </button>
+                {isOwner && (
+                  <button
+                    type="button"
+                    id="reel-menu-delete"
+                    onClick={handleDeleteCurrentReel}
+                    className="w-full min-h-[48px] flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-rose-500/15 hover:bg-rose-500/25 text-left transition cursor-pointer border border-rose-500/30"
+                  >
+                    <Trash2 className="w-4 h-4 text-rose-400" />
+                    <span className="text-sm font-semibold text-rose-400">Delete Reel</span>
+                  </button>
+                )}
+
+                {!isOwner && (
+                  <button
+                    type="button"
+                    id="reel-menu-block"
+                    onClick={handleBlockCurrentUser}
+                    className="w-full min-h-[48px] flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-neutral-800/40 hover:bg-rose-500/15 text-left transition cursor-pointer"
+                  >
+                    <Ban className="w-4 h-4 text-neutral-400" />
+                    <span className="text-sm font-medium text-neutral-300">
+                      Block @{currentReel.username}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Cancel Button */}
+              <button
+                type="button"
+                onClick={() => setShowOptionsMenu(false)}
+                className="w-full mt-4 min-h-[44px] py-2.5 rounded-xl bg-neutral-800 text-neutral-200 text-sm font-semibold hover:bg-neutral-700 transition cursor-pointer"
+              >
+                {t.cancel}
+              </button>
+            </motion.div>
           </div>
-        </div>
-      )}
+        )}
+      </AnimatePresence>
 
       {/* Modern Mobile Bottom Sheet for Reels Comments */}
       {currentReel && (
@@ -2344,27 +2784,46 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       {currentReel && (
         <AudioDetailSheet
           isOpen={showAudioDetailSheet}
-          onClose={() => setShowAudioDetailSheet(false)}
+          onClose={() => {
+            setShowAudioDetailSheet(false);
+            const activeVid = videoRefs.current[activeIndex];
+            if (activeVid && currentReel && !userPausedReelIdsRef.current[currentReel.id]) {
+              activeVid.defaultMuted = isMutedRef.current;
+              activeVid.muted = isMutedRef.current;
+              activeVid.play().then(() => {
+                setPlayingReelIds((prev) => ({ ...prev, [currentReel.id]: true }));
+              }).catch(() => {});
+            }
+          }}
           audioTitle={currentReel.audioTitle}
           audioArtist={currentReel.audioArtist}
-          audioCoverUrl={currentReel.userAvatar}
+          audioCoverUrl={currentReel.audioCover || currentReel.thumbnailUrl || currentReel.userAvatar}
+          audioUrl={currentReel.audioUrl}
           currentReelId={currentReel.id}
           allReels={initialReels}
-          onUseAudio={(title, artist) => {
+          reelViewsMap={reelViewsMap}
+          onUseAudio={(title, artist, url, cover) => {
             setShowAudioDetailSheet(false);
             if (onUseAudio) {
-              onUseAudio(title, artist);
+              onUseAudio(title, artist, url, cover);
             }
           }}
           onSelectReel={(reelId) => {
+            userPausedReelIdsRef.current[reelId] = false;
             const idx = queue.findIndex((r) => r.id === reelId);
             if (idx !== -1) {
               setActiveIndex(idx);
+              requestAnimationFrame(() => {
+                reelItemRefs.current[idx]?.scrollIntoView({ behavior: 'auto' });
+              });
             } else {
               const target = initialReels.find((r) => r.id === reelId);
               if (target) {
                 setQueue((prev) => [target, ...prev.filter((r) => r.id !== reelId)]);
                 setActiveIndex(0);
+                requestAnimationFrame(() => {
+                  reelItemRefs.current[0]?.scrollIntoView({ behavior: 'auto' });
+                });
               }
             }
           }}

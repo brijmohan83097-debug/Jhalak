@@ -46,6 +46,27 @@
   .animate-float-up {
     animation: floatUp 2.2s cubic-bezier(0.25, 1, 0.5, 1) forwards;
   }
+
+  @keyframes reelMarquee {
+    0% {
+      transform: translateX(0%);
+    }
+    100% {
+      transform: translateX(-50%);
+    }
+  }
+
+  .animate-reel-marquee {
+    display: inline-flex;
+    width: max-content;
+    animation: reelMarquee 12s linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .animate-reel-marquee {
+      animation: none;
+    }
+  }
 }
 
 /* Custom scrollbar for desktop feed/chat */

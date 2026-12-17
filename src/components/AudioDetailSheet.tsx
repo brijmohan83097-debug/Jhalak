@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
   Music,
   Play,
@@ -6,13 +6,14 @@ import {
   Clapperboard,
   Bookmark,
   Share2,
-  X,
-  Sparkles,
+  ArrowLeft,
   Check,
   Eye,
-  Heart,
 } from 'lucide-react';
 import { Reel } from '../types';
+import { BHOJPURI_MUSIC_LIBRARY } from '../data/bhojpuriMusic';
+import { CURATED_ROYALTY_FREE_TRACKS } from '../services/audioApiService';
+import { pauseAllMedia } from '../utils/mediaCoordinator';
 
 interface AudioDetailSheetProps {
   isOpen: boolean;
@@ -20,10 +21,51 @@ interface AudioDetailSheetProps {
   audioTitle: string;
   audioArtist?: string;
   audioCoverUrl?: string;
+  audioUrl?: string;
   currentReelId?: string;
   allReels: Reel[];
-  onUseAudio: (audioTitle: string, audioArtist?: string) => void;
+  reelViewsMap?: Record<string, number>;
+  onUseAudio: (
+    audioTitle: string,
+    audioArtist?: string,
+    audioUrl?: string,
+    audioCover?: string
+  ) => void;
   onSelectReel?: (reelId: string) => void;
+}
+
+const SAVED_AUDIO_STORAGE_KEY = 'jhalak_saved_audios_v1';
+
+function normalizeAudioName(raw?: string): string {
+  if (!raw) return '';
+  return raw.split('•')[0].split('—')[0].trim().toLowerCase();
+}
+
+function formatCompactCount(count?: number): string {
+  const val = typeof count === 'number' && count >= 0 ? count : 0;
+  if (val >= 1_000_000) {
+    return `${(val / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (val >= 1_000) {
+    return `${(val / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+  }
+  return `${val}`;
+}
+
+function formatSeconds(sec: number): string {
+  if (!isFinite(sec) || sec < 0) return '0:00';
+  const whole = Math.floor(sec);
+  const m = Math.floor(whole / 60);
+  const s = whole % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+function isImageUrl(url?: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  return (
+    url.startsWith('data:image/') ||
+    /\.(jpg|jpeg|png|webp|gif|avif)(\?|$)/i.test(url)
+  );
 }
 
 export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
@@ -32,324 +74,610 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
   audioTitle,
   audioArtist,
   audioCoverUrl,
+  audioUrl,
   currentReelId,
   allReels,
+  reelViewsMap = {},
   onUseAudio,
   onSelectReel,
 }) => {
-  const [isPlayingAudio, setIsPlayingAudio] = useState(true);
-  const [isSavedAudio, setIsSavedAudio] = useState(false);
+  const safeTitle = (audioTitle || 'Original Audio').trim();
+  const cleanTitle = safeTitle.includes('•')
+    ? safeTitle.split('•')[0].trim()
+    : safeTitle.includes('—')
+    ? safeTitle.split('—')[0].trim()
+    : safeTitle;
+  const cleanArtist =
+    audioArtist ||
+    (safeTitle.includes('•')
+      ? safeTitle.split('•')[1]?.trim()
+      : safeTitle.includes('—')
+      ? safeTitle.split('—')[1]?.trim()
+      : 'Original Audio');
+
+  const audioStorageKey = `${cleanTitle.toLowerCase()}::${(cleanArtist || '').toLowerCase()}`;
+
+  const [isPlayingPreview, setIsPlayingPreview] = useState(false);
+  const [previewCurrentTime, setPreviewCurrentTime] = useState(0);
+  const [previewDuration, setPreviewDuration] = useState(30);
+  const [coverImgFailed, setCoverImgFailed] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-  const [touchStart, setTouchStart] = useState<number | null>(null);
-  const [touchDelta, setTouchDelta] = useState<number>(0);
+  const [isSavedAudio, setIsSavedAudio] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(SAVED_AUDIO_STORAGE_KEY);
+      if (!raw) return false;
+      const list = JSON.parse(raw);
+      return Array.isArray(list) && list.includes(audioStorageKey);
+    } catch {
+      return false;
+    }
+  });
 
-  const sheetRef = useRef<HTMLDivElement>(null);
+  const mediaRef = useRef<HTMLVideoElement | null>(null);
+  const synthIntervalRef = useRef<number | null>(null);
+  const synthProgressIntervalRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
 
-  if (!isOpen) return null;
+  // Sync saved state when track changes
+  useEffect(() => {
+    setCoverImgFailed(false);
+    try {
+      const raw = localStorage.getItem(SAVED_AUDIO_STORAGE_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      setIsSavedAudio(Array.isArray(list) && list.includes(audioStorageKey));
+    } catch {
+      setIsSavedAudio(false);
+    }
+  }, [audioStorageKey]);
 
-  // Filter reels that use this exact audio title
-  const matchingReels = allReels.filter(
-    (r) => r.audioTitle.toLowerCase().trim() === audioTitle.toLowerCase().trim()
-  );
+  // Match reels using this audio track
+  const matchingReels = useMemo(() => {
+    const targetNorm = normalizeAudioName(safeTitle);
+    const exactMatches = allReels.filter((r) => {
+      const rNorm = normalizeAudioName(r.audioTitle);
+      if (!targetNorm) return r.id === currentReelId;
+      return (
+        r.audioTitle?.toLowerCase().trim() === safeTitle.toLowerCase().trim() ||
+        (rNorm && rNorm === targetNorm) ||
+        r.id === currentReelId
+      );
+    });
 
-  // If there are few exact matches, supplement with other popular reels from the feed
-  const displayReels =
-    matchingReels.length >= 3
-      ? matchingReels
-      : [
-          ...matchingReels,
-          ...allReels.filter(
-            (r) =>
-              !matchingReels.some((mr) => mr.id === r.id)
-          ),
-        ].slice(0, 9);
+    // Place the currently viewed reel first if present
+    if (!currentReelId) return exactMatches;
+    const currentItem = exactMatches.find((r) => r.id === currentReelId);
+    if (!currentItem) return exactMatches;
+    return [currentItem, ...exactMatches.filter((r) => r.id !== currentReelId)];
+  }, [allReels, safeTitle, currentReelId]);
 
-  // Calculate estimated reels count display
-  const reelsCountFormatted =
-    matchingReels.length > 3
-      ? `${(matchingReels.length * 1.8).toFixed(1)}K`
-      : `${Math.max(matchingReels.length, 1) * 850 + 120} reels`;
+  const totalViewsAcrossReels = useMemo(() => {
+    return matchingReels.reduce((sum, r) => {
+      const v = reelViewsMap[r.id] ?? r.viewsCount ?? 0;
+      return sum + (typeof v === 'number' && v >= 0 ? v : 0);
+    }, 0);
+  }, [matchingReels, reelViewsMap]);
 
-  const handleTouchStart = (e: React.TouchEvent) => {
-    setTouchStart(e.touches[0].clientY);
-  };
+  // Resolve playable preview source (direct audioUrl -> curated library -> Bhojpuri synth -> reel video audio)
+  const resolvedPreview = useMemo(() => {
+    const norm = normalizeAudioName(safeTitle);
+    const curatedMatch = CURATED_ROYALTY_FREE_TRACKS.find(
+      (t) =>
+        t.title.toLowerCase().includes(norm) ||
+        norm.includes(t.title.toLowerCase())
+    );
+    const bhojpuriMatch = BHOJPURI_MUSIC_LIBRARY.find(
+      (t) =>
+        t.title.toLowerCase().includes(norm) ||
+        norm.includes(t.title.toLowerCase())
+    );
 
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (touchStart === null) return;
-    const currentY = e.touches[0].clientY;
-    const diff = currentY - touchStart;
-    if (diff > 0) {
-      setTouchDelta(diff);
+    const directAudioUrl =
+      audioUrl ||
+      curatedMatch?.previewUrl ||
+      bhojpuriMatch?.audioUrl ||
+      matchingReels.find((r) => r.audioUrl)?.audioUrl ||
+      '';
+
+    const reelVideoFallback =
+      matchingReels.find((r) => r.downloadURL || r.videoUrl)?.downloadURL ||
+      matchingReels.find((r) => r.videoUrl)?.videoUrl ||
+      '';
+
+    return {
+      url: directAudioUrl || reelVideoFallback,
+      isDirectAudio: Boolean(directAudioUrl),
+      notes: bhojpuriMatch?.notes || [392, 440, 523, 587, 523, 440, 392, 330],
+      tempo: bhojpuriMatch?.tempo || 120,
+      cover:
+        audioCoverUrl ||
+        curatedMatch?.coverUrl ||
+        matchingReels[0]?.audioCover ||
+        matchingReels[0]?.userAvatar ||
+        '',
+    };
+  }, [safeTitle, audioUrl, audioCoverUrl, matchingReels]);
+
+  const stopSynthPreview = useCallback(() => {
+    if (synthIntervalRef.current) {
+      window.clearInterval(synthIntervalRef.current);
+      synthIntervalRef.current = null;
+    }
+    if (synthProgressIntervalRef.current) {
+      window.clearInterval(synthProgressIntervalRef.current);
+      synthProgressIntervalRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      try {
+        audioCtxRef.current.close();
+      } catch {}
+      audioCtxRef.current = null;
+    }
+  }, []);
+
+  const stopAllPreview = useCallback(() => {
+    stopSynthPreview();
+    const el = mediaRef.current;
+    if (el) {
+      try {
+        el.pause();
+        el.currentTime = 0;
+      } catch {}
+    }
+    setIsPlayingPreview(false);
+    setPreviewCurrentTime(0);
+  }, [stopSynthPreview]);
+
+  const startSynthPreview = useCallback(() => {
+    stopSynthPreview();
+    try {
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        setIsPlayingPreview(false);
+        return;
+      }
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const notes = resolvedPreview.notes;
+      const stepMs = Math.max(180, Math.round((60 / resolvedPreview.tempo) * 500));
+      let step = 0;
+      const playStep = () => {
+        if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.value = notes[step % notes.length];
+        gain.gain.setValueAtTime(0.06, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + stepMs / 1000);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + stepMs / 1000);
+        step += 1;
+      };
+      playStep();
+      synthIntervalRef.current = window.setInterval(playStep, stepMs);
+      setPreviewDuration(30);
+      synthProgressIntervalRef.current = window.setInterval(() => {
+        setPreviewCurrentTime((prev) => (prev + 0.25 >= 30 ? 0 : prev + 0.25));
+      }, 250);
+      setIsPlayingPreview(true);
+    } catch {
+      setIsPlayingPreview(false);
+    }
+  }, [resolvedPreview.notes, resolvedPreview.tempo, stopSynthPreview]);
+
+  // Pause background feed reels when opening the Audio/Song page & clean up on close
+  useEffect(() => {
+    if (!isOpen) {
+      stopAllPreview();
+      return;
+    }
+    pauseAllMedia();
+    setPreviewCurrentTime(0);
+
+    // Attempt preview start cleanly
+    const el = mediaRef.current;
+    if (el && resolvedPreview.url) {
+      el.currentTime = 0;
+      el.muted = false;
+      el.volume = 0.85;
+      const p = el.play();
+      if (p !== undefined) {
+        p.then(() => setIsPlayingPreview(true)).catch(() => {
+          setIsPlayingPreview(false);
+        });
+      }
+    }
+
+    return () => {
+      stopAllPreview();
+    };
+  }, [isOpen, resolvedPreview.url, stopAllPreview]);
+
+  const handleTogglePreview = useCallback(() => {
+    const el = mediaRef.current;
+    if (isPlayingPreview) {
+      stopSynthPreview();
+      if (el && !el.paused) {
+        el.pause();
+      }
+      setIsPlayingPreview(false);
+      return;
+    }
+
+    if (el && resolvedPreview.url) {
+      el.muted = false;
+      el.volume = 0.85;
+      el.play()
+        .then(() => {
+          setIsPlayingPreview(true);
+        })
+        .catch(() => {
+          startSynthPreview();
+        });
+    } else {
+      startSynthPreview();
+    }
+  }, [isPlayingPreview, resolvedPreview.url, startSynthPreview, stopSynthPreview]);
+
+  const handleSeekPreview = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const nextTime = Number(e.target.value);
+    setPreviewCurrentTime(nextTime);
+    if (mediaRef.current && isFinite(mediaRef.current.duration)) {
+      mediaRef.current.currentTime = nextTime;
     }
   };
 
-  const handleTouchEnd = () => {
-    if (touchDelta > 90) {
-      onClose();
-    }
-    setTouchStart(null);
-    setTouchDelta(0);
+  const handleToggleSaveAudio = () => {
+    setIsSavedAudio((prev) => {
+      const next = !prev;
+      try {
+        const raw = localStorage.getItem(SAVED_AUDIO_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        const list: string[] = Array.isArray(parsed) ? parsed : [];
+        const updated = next
+          ? Array.from(new Set([...list, audioStorageKey]))
+          : list.filter((k) => k !== audioStorageKey);
+        localStorage.setItem(SAVED_AUDIO_STORAGE_KEY, JSON.stringify(updated));
+      } catch {}
+      return next;
+    });
   };
 
   const handleShareAudio = () => {
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(window.location.href).catch(() => {});
-      }
-    } catch {
-      // ignore clipboard error in restricted iframe
+    const shareTitle = `${cleanTitle} — ${cleanArtist}`;
+    const url = typeof window !== 'undefined' ? window.location.href : '';
+    if (navigator.share) {
+      navigator.share({ title: shareTitle, text: `Listen to ${shareTitle} on Jhalak`, url }).catch(() => {});
+    } else {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).catch(() => {});
+        }
+      } catch {}
     }
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 2000);
   };
 
-  const cleanArtist =
-    audioArtist ||
-    (audioTitle.includes('•') ? audioTitle.split('•')[1]?.trim() : 'Original Audio Track');
-  const cleanTitle = audioTitle.includes('•') ? audioTitle.split('•')[0]?.trim() : audioTitle;
+  if (!isOpen) return null;
+
+  const progressPct =
+    previewDuration > 0 ? Math.min(100, Math.max(0, (previewCurrentTime / previewDuration) * 100)) : 0;
 
   return (
     <div
-      id="audio-detail-sheet-backdrop"
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[3px] flex items-end justify-center transition-opacity select-none"
-      onClick={onClose}
+      id="audio-song-page"
+      className="fixed inset-0 z-50 bg-neutral-950 text-white flex flex-col overflow-hidden select-none animate-in fade-in duration-200"
+      onClick={(e) => e.stopPropagation()}
     >
-      <div
-        ref={sheetRef}
-        id="audio-detail-sheet"
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          transform: touchDelta > 0 ? `translateY(${touchDelta}px)` : 'translateY(0)',
-          transition: touchStart === null ? 'transform 0.2s ease-out' : 'none',
-        }}
-        className="w-full max-w-lg md:max-w-xl bg-neutral-900 text-white rounded-t-[28px] h-[78vh] max-h-[85vh] flex flex-col shadow-2xl border-t border-neutral-800 animate-in slide-in-from-bottom duration-300 relative overflow-hidden"
-      >
-        {/* Drag handle */}
-        <div
-          className="pt-2.5 pb-1 cursor-grab active:cursor-grabbing touch-none flex flex-col items-center"
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-        >
-          <div className="w-10 h-1.5 rounded-full bg-neutral-700 mx-auto transition-colors" />
-          <div className="w-full flex items-center justify-between px-4 mt-2">
-            <span className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
-              Audio Track
-            </span>
-            <button
-              onClick={onClose}
-              className="p-1 rounded-full text-neutral-400 hover:text-white hover:bg-neutral-800 transition"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
+      {/* Hidden Real Media Element for Audio/Video Track Preview */}
+      {resolvedPreview.url && (
+        <video
+          ref={mediaRef}
+          src={resolvedPreview.url}
+          playsInline
+          loop
+          preload="metadata"
+          className="hidden"
+          onLoadedMetadata={(e) => {
+            const dur = e.currentTarget.duration;
+            if (isFinite(dur) && dur > 0) {
+              setPreviewDuration(Math.min(dur, 60));
+            }
+          }}
+          onTimeUpdate={(e) => {
+            setPreviewCurrentTime(e.currentTarget.currentTime || 0);
+          }}
+          onError={() => {
+            // If direct media fails during active playback, fall back cleanly to Web Audio preview
+            if (isPlayingPreview) {
+              startSynthPreview();
+            }
+          }}
+        />
+      )}
+
+      {/* Top Navigation Bar */}
+      <header className="sticky top-0 z-20 flex items-center justify-between px-3 sm:px-6 h-14 bg-neutral-950/90 backdrop-blur-md border-b border-white/10 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            id="audio-page-back-btn"
+            onClick={() => {
+              stopAllPreview();
+              onClose();
+            }}
+            aria-label="Back to Reels"
+            className="min-w-[44px] min-h-[44px] rounded-full hover:bg-white/10 text-white flex items-center justify-center transition cursor-pointer"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <span className="font-brand-sans font-bold text-base sm:text-lg tracking-tight truncate">
+            Audio
+          </span>
         </div>
 
-        {/* Scrollable Container */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-2 space-y-5">
-          {/* Top Audio Card */}
-          <div className="bg-gradient-to-b from-neutral-800/90 to-neutral-800/40 border border-neutral-700/60 rounded-2xl p-4 shadow-lg">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            id="save-audio-btn"
+            onClick={handleToggleSaveAudio}
+            aria-label={isSavedAudio ? 'Remove saved audio' : 'Save audio'}
+            title={isSavedAudio ? 'Saved' : 'Save audio'}
+            className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition cursor-pointer ${
+              isSavedAudio
+                ? 'bg-amber-500/20 text-amber-400'
+                : 'hover:bg-white/10 text-neutral-300'
+            }`}
+          >
+            <Bookmark className={`w-5 h-5 ${isSavedAudio ? 'fill-amber-400' : ''}`} />
+          </button>
+
+          <button
+            type="button"
+            id="share-audio-btn"
+            onClick={handleShareAudio}
+            aria-label="Share audio"
+            title="Share audio"
+            className="min-w-[44px] min-h-[44px] rounded-full hover:bg-white/10 text-neutral-300 flex items-center justify-center transition cursor-pointer"
+          >
+            {copiedLink ? (
+              <Check className="w-5 h-5 text-emerald-400" />
+            ) : (
+              <Share2 className="w-5 h-5" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Scrollable Content */}
+      <div className="flex-1 overflow-y-auto no-scrollbar">
+        <div className="max-w-3xl mx-auto w-full px-4 sm:px-6 pt-5 pb-28 space-y-6">
+          {/* Song Cover + Title + Play/Pause Preview Player */}
+          <section className="rounded-2xl bg-neutral-900/90 border border-white/10 p-4 sm:p-5 space-y-4">
             <div className="flex items-start gap-4">
-              {/* Vinyl Cover Art with spinning disc animation */}
-              <div className="relative flex-shrink-0">
-                <div
-                  className={`w-20 h-20 rounded-2xl overflow-hidden shadow-xl border-2 border-neutral-700/80 relative group ${
-                    isPlayingAudio ? 'ring-2 ring-rose-500/50' : ''
-                  }`}
-                >
+              {/* Song Cover Artwork with Play/Pause Toggle */}
+              <div className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl overflow-hidden bg-gradient-to-br from-rose-600/30 via-neutral-800 to-amber-500/20 border border-white/15 flex-shrink-0 shadow-xl">
+                {resolvedPreview.cover && !coverImgFailed ? (
                   <img
-                    src={
-                      audioCoverUrl ||
-                      'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=500&auto=format&fit=crop&q=80'
-                    }
-                    alt={audioTitle}
+                    src={resolvedPreview.cover}
+                    alt={cleanTitle}
+                    referrerPolicy="no-referrer"
+                    onError={() => setCoverImgFailed(true)}
                     className="w-full h-full object-cover"
                   />
-                  {/* Overlay Play / Pause Button */}
-                  <button
-                    onClick={() => setIsPlayingAudio((prev) => !prev)}
-                    className="absolute inset-0 bg-black/40 flex items-center justify-center text-white hover:bg-black/50 transition active:scale-95"
-                    aria-label={isPlayingAudio ? 'Pause preview' : 'Play preview'}
-                  >
-                    {isPlayingAudio ? (
-                      <Pause className="w-7 h-7 fill-white" />
-                    ) : (
-                      <Play className="w-7 h-7 fill-white ml-0.5" />
-                    )}
-                  </button>
-                </div>
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center">
+                    <Music className="w-10 h-10 text-rose-400" />
+                  </div>
+                )}
 
-                {/* Spinning vinyl badge */}
-                <div
-                  className={`absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-neutral-950 border border-neutral-700 flex items-center justify-center shadow-md ${
-                    isPlayingAudio ? 'animate-spin [animation-duration:3s]' : ''
-                  }`}
+                <button
+                  type="button"
+                  id="audio-cover-play-pause-btn"
+                  onClick={handleTogglePreview}
+                  aria-label={isPlayingPreview ? 'Pause audio preview' : 'Play audio preview'}
+                  className="absolute inset-0 bg-black/40 hover:bg-black/55 flex items-center justify-center transition cursor-pointer"
                 >
-                  <Music className="w-3.5 h-3.5 text-rose-400" />
-                </div>
+                  <span className="w-11 h-11 rounded-full bg-black/75 border border-white/30 flex items-center justify-center shadow-lg">
+                    {isPlayingPreview ? (
+                      <Pause className="w-5 h-5 fill-white text-white" />
+                    ) : (
+                      <Play className="w-5 h-5 fill-white text-white ml-0.5" />
+                    )}
+                  </span>
+                </button>
               </div>
 
-              {/* Title, Artist, and Stats */}
-              <div className="flex-1 min-w-0">
-                <h3 className="text-base sm:text-lg font-bold text-white tracking-tight leading-snug line-clamp-2">
+              {/* Track Info */}
+              <div className="flex-1 min-w-0 pt-0.5">
+                <h1 className="text-lg sm:text-xl font-bold text-white leading-snug line-clamp-2">
                   {cleanTitle}
-                </h3>
-                <p className="text-xs sm:text-sm text-neutral-300 font-medium mt-0.5 truncate">
+                </h1>
+                <p className="text-sm text-neutral-300 font-medium mt-1 truncate">
                   {cleanArtist}
                 </p>
-                <div className="flex items-center gap-2 mt-2 text-[11px] text-neutral-400">
-                  <span className="px-2 py-0.5 rounded-full bg-neutral-700/60 text-neutral-300 font-medium">
-                    {reelsCountFormatted}
+
+                {/* Unboxed Metadata */}
+                <div className="flex flex-wrap items-center gap-2 mt-2.5 text-xs text-neutral-400 tabular-nums">
+                  <span>
+                    {matchingReels.length}{' '}
+                    {matchingReels.length === 1 ? 'reel' : 'reels'}
                   </span>
-                  <span>•</span>
-                  <span className="text-rose-400 font-semibold flex items-center gap-1">
-                    <Sparkles className="w-3 h-3" /> Trending
-                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatCompactCount(totalViewsAcrossReels)} views</span>
+                  {isSavedAudio && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-amber-400 font-medium">Saved</span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* Audio Wave Visualizer Animation */}
-            <div className="mt-4 pt-3 border-t border-neutral-700/50 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5 h-7 flex-1">
-                {[45, 80, 60, 95, 30, 70, 90, 40, 85, 65, 100, 50, 75, 90, 35, 60, 85, 45].map(
-                  (heightPct, i) => (
-                    <div
-                      key={i}
-                      className="flex-1 rounded-full bg-gradient-to-t from-rose-500 via-pink-500 to-amber-400 transition-all duration-300"
-                      style={{
-                        height: isPlayingAudio
-                          ? `${Math.max(18, (heightPct * ((i % 3) + 1)) % 100)}%`
-                          : '20%',
-                        opacity: isPlayingAudio ? 0.9 : 0.4,
-                        animation: isPlayingAudio
-                          ? `pulse ${0.8 + (i % 5) * 0.2}s ease-in-out infinite alternate`
-                          : 'none',
-                      }}
-                    />
-                  )
+            {/* Interactive Preview Player Bar */}
+            <div className="pt-3 border-t border-white/10 flex items-center gap-3">
+              <button
+                type="button"
+                id="audio-bar-play-pause-btn"
+                onClick={handleTogglePreview}
+                className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isPlayingPreview ? (
+                  <>
+                    <Pause className="w-4 h-4 fill-white" />
+                    <span>Pause</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-4 h-4 fill-white" />
+                    <span>Preview</span>
+                  </>
                 )}
-              </div>
+              </button>
 
-              {/* Secondary action icons: Save & Share */}
-              <div className="flex items-center gap-1.5 flex-shrink-0">
-                <button
-                  id="save-audio-btn"
-                  onClick={() => setIsSavedAudio((prev) => !prev)}
-                  title={isSavedAudio ? 'Audio Saved' : 'Save Audio'}
-                  className={`p-2 rounded-full border transition ${
-                    isSavedAudio
-                      ? 'border-amber-500/50 bg-amber-500/20 text-amber-400'
-                      : 'border-neutral-700 bg-neutral-800 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  <Bookmark
-                    className={`w-4 h-4 ${isSavedAudio ? 'fill-amber-400' : ''}`}
+              <div className="flex-1 min-w-0 flex flex-col gap-1">
+                <div className="relative h-2 rounded-full bg-white/15 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-500 rounded-full transition-all duration-150"
+                    style={{ width: `${progressPct}%` }}
                   />
-                </button>
-
-                <button
-                  id="share-audio-btn"
-                  onClick={handleShareAudio}
-                  title="Share audio track"
-                  className="p-2 rounded-full border border-neutral-700 bg-neutral-800 text-neutral-400 hover:text-white transition relative"
-                >
-                  {copiedLink ? (
-                    <Check className="w-4 h-4 text-emerald-400" />
-                  ) : (
-                    <Share2 className="w-4 h-4" />
-                  )}
-                </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={previewDuration || 30}
+                    step={0.25}
+                    value={Math.min(previewCurrentTime, previewDuration || 30)}
+                    onChange={handleSeekPreview}
+                    aria-label="Seek audio preview"
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-neutral-400 tabular-nums">
+                  <span>{formatSeconds(previewCurrentTime)}</span>
+                  <span>{formatSeconds(previewDuration)}</span>
+                </div>
               </div>
             </div>
-          </div>
+          </section>
 
-          {/* Prominent Action Button: "Use Audio" */}
+          {/* Primary Action: Use Audio -> Opens Camera with this audio */}
           <div>
             <button
+              type="button"
               id="use-audio-prominent-btn"
               onClick={() => {
-                onUseAudio(audioTitle, audioArtist);
+                stopAllPreview();
+                onUseAudio(
+                  cleanTitle,
+                  cleanArtist,
+                  resolvedPreview.isDirectAudio ? resolvedPreview.url : undefined,
+                  resolvedPreview.cover
+                );
                 onClose();
               }}
-              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-[0.99] font-bold text-sm sm:text-base text-white shadow-lg shadow-rose-950/40 flex items-center justify-center gap-2.5 transition-all group cursor-pointer"
+              className="w-full min-h-[48px] py-3 px-6 rounded-2xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-[0.99] font-bold text-sm sm:text-base text-white shadow-lg shadow-rose-950/40 flex items-center justify-center gap-2.5 transition cursor-pointer"
             >
-              <Clapperboard className="w-5 h-5 text-white transition-transform group-hover:scale-110" />
-              <span>Use Audio</span>
+              <Clapperboard className="w-5 h-5 text-white" />
+              <span>Use audio</span>
             </button>
           </div>
 
-          {/* List / Grid of Other Reels using this track */}
-          <div className="pt-2">
-            <div className="flex items-center justify-between mb-3">
-              <h4 className="text-sm font-bold text-white flex items-center gap-1.5">
-                <span>Reels with this audio</span>
-                <span className="text-xs text-neutral-400 font-normal">
-                  ({displayReels.length})
-                </span>
-              </h4>
-              <span className="text-[11px] text-neutral-400">Tap to watch</span>
+          {/* 3-Column Grid of Reels Created With This Audio */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">
+                Reels using this audio ({matchingReels.length})
+              </h2>
+              <span className="text-xs text-neutral-400">Tap to watch</span>
             </div>
 
-            {/* 3-Column Instagram Reel Thumbnail Grid */}
-            <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
-              {displayReels.map((reel, idx) => {
-                const isCurrent = reel.id === currentReelId;
-                return (
-                  <button
-                    key={`audio-reel-${reel.id}-${idx}`}
-                    id={`audio-reel-card-${reel.id}`}
-                    onClick={() => {
-                      if (onSelectReel) {
-                        onSelectReel(reel.id);
-                        onClose();
-                      }
-                    }}
-                    className={`group relative rounded-xl overflow-hidden aspect-[9/14] bg-neutral-800 text-left border transition focus:outline-none ${
-                      isCurrent
-                        ? 'border-rose-500 ring-2 ring-rose-500/40'
-                        : 'border-neutral-800 hover:border-neutral-600'
-                    }`}
-                  >
-                    {/* Poster thumbnail / video tag */}
-                    <img
-                      src={reel.userAvatar}
-                      alt={reel.caption}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      loading="lazy"
-                    />
+            {matchingReels.length === 0 ? (
+              <div className="rounded-2xl bg-neutral-900/60 border border-white/10 p-8 text-center">
+                <Music className="w-8 h-8 text-neutral-500 mx-auto mb-2" />
+                <p className="text-sm font-medium text-neutral-300">
+                  Be the first to create a reel with this audio
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5 sm:gap-2.5">
+                {matchingReels.map((reel, idx) => {
+                  const isCurrent = reel.id === currentReelId;
+                  const viewsCount = reelViewsMap[reel.id] ?? reel.viewsCount ?? 0;
+                  const hasThumbImg = isImageUrl(reel.thumbnailUrl);
+                  const videoThumbSrc = reel.downloadURL || reel.videoUrl || '';
 
-                    {/* Dark gradient overlay */}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent pointer-events-none" />
+                  return (
+                    <button
+                      type="button"
+                      key={`audio-reel-${reel.id}-${idx}`}
+                      id={`audio-reel-card-${reel.id}`}
+                      onClick={() => {
+                        stopAllPreview();
+                        if (onSelectReel) {
+                          onSelectReel(reel.id);
+                          onClose();
+                        }
+                      }}
+                      className={`group relative rounded-xl overflow-hidden aspect-[9/16] bg-neutral-900 text-left border transition cursor-pointer focus-visible:outline-2 focus-visible:outline-rose-500 ${
+                        isCurrent
+                          ? 'border-rose-500 ring-2 ring-rose-500/40'
+                          : 'border-white/10 hover:border-white/30'
+                      }`}
+                    >
+                      {hasThumbImg && reel.thumbnailUrl ? (
+                        <img
+                          src={reel.thumbnailUrl}
+                          alt={reel.caption || `@${reel.username}'s reel`}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          loading="lazy"
+                        />
+                      ) : videoThumbSrc ? (
+                        <video
+                          src={`${videoThumbSrc}#t=0.1`}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          poster={reel.userAvatar}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 pointer-events-none"
+                        />
+                      ) : (
+                        <img
+                          src={reel.userAvatar}
+                          alt={`@${reel.username}`}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          loading="lazy"
+                        />
+                      )}
 
-                    {/* Play icon indicator */}
-                    <div className="absolute top-2 right-2 p-1 rounded-full bg-black/50 backdrop-blur-xs text-white/90">
-                      <Play className="w-2.5 h-2.5 fill-white" />
-                    </div>
+                      {/* Contrast Scrim */}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent pointer-events-none" />
 
-                    {/* Current Reel Indicator Badge */}
-                    {isCurrent && (
-                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-rose-500 text-[9px] font-bold text-white uppercase tracking-wider shadow">
-                        Now Playing
-                      </span>
-                    )}
+                      {/* Playing badge on current reel */}
+                      {isCurrent && (
+                        <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-rose-500 text-[10px] font-bold text-white shadow">
+                          Playing
+                        </span>
+                      )}
 
-                    {/* Bottom Metadata: views / likes & author */}
-                    <div className="absolute bottom-2 left-2 right-2 flex flex-col gap-0.5 text-white pointer-events-none">
-                      <div className="flex items-center gap-1 text-[10px] font-semibold text-neutral-200">
-                        <Heart className="w-3 h-3 text-rose-400 fill-rose-400" />
-                        <span>{reel.likesCount.toLocaleString()}</span>
+                      {/* Bottom Views Count */}
+                      <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-1 text-white pointer-events-none">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums drop-shadow-sm">
+                          <Eye className="w-3.5 h-3.5 text-white flex-shrink-0" />
+                          <span>{formatCompactCount(viewsCount)}</span>
+                        </span>
                       </div>
-                      <p className="text-[10px] text-neutral-300 font-medium truncate">
-                        @{reel.username}
-                      </p>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </div>
       </div>
     </div>
