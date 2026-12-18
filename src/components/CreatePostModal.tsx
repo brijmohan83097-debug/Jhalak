@@ -654,7 +654,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       } catch {
         const objectUrl = URL.createObjectURL(file);
         setSelectedMediaUrl(objectUrl);
-        setThumbnailDataUrl(objectUrl);
+        setThumbnailDataUrl('');
+        setPendingUploadFile(file);
         setStep('edit');
       }
     } finally {
@@ -891,7 +892,10 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     const isVideo = mediaType === 'video' || Boolean(pendingUploadFile && pendingUploadFile.type.includes('video'));
     const ext = isVideo ? (pendingUploadFile?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
     const serverStreamUrl = `/api/media/${postId}.${ext}`;
-    const initialPlayableUrl = selectedMediaUrl || serverStreamUrl;
+    const initialPermanentUrl =
+      selectedMediaUrl && !selectedMediaUrl.startsWith('blob:')
+        ? selectedMediaUrl
+        : serverStreamUrl;
     const fileToUpload = pendingUploadFile;
 
     const newPost: Post = {
@@ -905,9 +909,9 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       userAvatar: currentUser.avatar,
       isVerified: currentUser.isVerified,
       location: location.trim() || undefined,
-      mediaUrl: initialPlayableUrl,
+      mediaUrl: initialPermanentUrl,
       downloadURL: serverStreamUrl,
-      thumbnailUrl: persistedThumbnail,
+      thumbnailUrl: persistedThumbnail && !persistedThumbnail.startsWith('blob:') ? persistedThumbnail : '',
       mediaType: mediaType === 'video' ? 'video' : 'image',
       caption: caption.trim() || (mediaType === 'video' ? 'New Reel' : 'No caption'),
       tags: parsedTags,
@@ -941,9 +945,9 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         username: currentUser.username,
         userAvatar: currentUser.avatar,
         isVerified: currentUser.isVerified,
-        videoUrl: initialPlayableUrl,
+        videoUrl: initialPermanentUrl,
         downloadURL: serverStreamUrl,
-        thumbnailUrl: persistedThumbnail,
+        thumbnailUrl: persistedThumbnail && !persistedThumbnail.startsWith('blob:') ? persistedThumbnail : '',
         caption: caption.trim() || 'New Reel',
         category: parsedCategory,
         audioTitle: finalAudioTitle,

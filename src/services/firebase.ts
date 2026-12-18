@@ -48,7 +48,11 @@ import rawConfig from '../../firebase-applet-config.json';
 import { Post, User, Comment, Conversation, Message } from '../types';
 import { ADMIN_EMAIL, isSuperAdmin } from '../constants/admin';
 import { getItemTimestamp } from './recommendationEngine';
-import { saveBlobToIndexedDB } from '../utils/persistentMediaStore';
+import {
+  saveBlobToIndexedDB,
+  normalizePlayableUrl,
+  sanitizeCrossUserPostUrls,
+} from '../utils/persistentMediaStore';
 import { moderationService } from './moderationService';
 
 // Silence Firebase internal logs and connection retry noise completely
@@ -195,6 +199,67 @@ function isFirestorePermissionError(error: unknown): boolean {
     msg.includes('permission-denied') ||
     msg.includes('missing or insufficient permissions')
   );
+}
+
+function isFirestoreNotFoundError(error: unknown): boolean {
+  const code = String((error as any)?.code || '').toLowerCase();
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return code === 'not-found' || msg.includes('no document to update');
+}
+
+function buildPostCandidateIds(postId: string): string[] {
+  const raw = String(postId || '').trim();
+  if (!raw) return [];
+  const cleanId = raw
+    .replace(/^(?:reel|post)-/i, '')
+    .replace(/^(?:reel|post)-/i, '')
+    .trim();
+  return Array.from(
+    new Set(
+      [raw, cleanId, `post-${cleanId}`, `reel-${cleanId}`, `reel-post-${cleanId}`].filter(Boolean)
+    )
+  );
+}
+
+async function resolveExistingPostDocRefs(postId: string) {
+  const candidateIds = buildPostCandidateIds(postId);
+  if (candidateIds.length === 0) return [];
+
+  const existingRefs = new Map<string, ReturnType<typeof doc>>();
+
+  for (const id of candidateIds) {
+    try {
+      const ref = doc(db, 'posts', id);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        existingRefs.set(snap.id, ref);
+      }
+    } catch {
+      // Skip unreadable or missing candidate
+    }
+  }
+
+  if (existingRefs.size === 0) {
+    try {
+      const q = query(
+        collection(db, 'posts'),
+        where('id', 'in', candidateIds.slice(0, 10)),
+        limit(5)
+      );
+      const snap = await getDocs(q);
+      snap.docs.forEach((docSnap) => {
+        existingRefs.set(docSnap.id, docSnap.ref);
+      });
+    } catch {
+      // Safe fallback
+    }
+  }
+
+  return Array.from(existingRefs.entries()).map(([id, ref]) => ({
+    id,
+    ref,
+    path: `posts/${id}`,
+  }));
 }
 
 export function handleFirestoreError(
@@ -1079,8 +1144,46 @@ export async function savePostToFirestore(post: Post): Promise<void> {
         ? new Date(resolvedCreatedAt).toISOString()
         : new Date().toISOString());
 
+    // Strictly ensure NO ephemeral blob: or localhost URL is ever written to Firestore
+    const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
+    const normMedia = normalizePlayableUrl(post.mediaUrl);
+    const normDownload = normalizePlayableUrl(post.downloadURL);
+    const normVideo = normalizePlayableUrl((post as any).videoUrl);
+    const normThumb = normalizePlayableUrl(post.thumbnailUrl);
+
+    const permanentCandidate =
+      [normDownload, normMedia, normVideo].find(
+        (u) => Boolean(u) && !u.startsWith('blob:')
+      ) || '';
+
+    const finalSafeMediaUrl =
+      post.mediaType === 'video'
+        ? permanentCandidate || (cleanId ? `/api/media/post-${cleanId}.mp4` : '')
+        : (normMedia && !normMedia.startsWith('blob:')
+            ? normMedia
+            : permanentCandidate || (normThumb && !normThumb.startsWith('blob:') ? normThumb : ''));
+
+    const finalSafeDownloadUrl =
+      (normDownload && !normDownload.startsWith('blob:') ? normDownload : finalSafeMediaUrl) || '';
+
+    const finalSafeThumb =
+      normThumb && !normThumb.startsWith('blob:')
+        ? normThumb
+        : post.mediaType === 'video'
+        ? ''
+        : finalSafeMediaUrl;
+
     const rawData: Record<string, any> = {
       ...post,
+      mediaUrl: finalSafeMediaUrl,
+      downloadURL: finalSafeDownloadUrl,
+      thumbnailUrl: finalSafeThumb,
+      ...((post as any).videoUrl !== undefined
+        ? {
+            videoUrl:
+              normVideo && !normVideo.startsWith('blob:') ? normVideo : finalSafeMediaUrl,
+          }
+        : {}),
       userId: finalUserId || post.userId,
       authorId: finalUserId || post.authorId || post.userId,
       creatorId: finalUserId || post.creatorId || post.userId,
@@ -1118,19 +1221,23 @@ export async function updatePostPrivacyInFirestore(
   postId: string,
   privacy: 'public' | 'private'
 ): Promise<void> {
-  const path = `posts/${postId}`;
-  try {
-    const postRef = doc(db, 'posts', postId);
-    await updateDoc(postRef, {
-      privacy,
-      isPrivate: privacy === 'private',
-      updatedAtIso: new Date().toISOString(),
-    });
-  } catch (error) {
+  const targets = await resolveExistingPostDocRefs(postId);
+  if (targets.length === 0) return;
+
+  for (const target of targets) {
     try {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    } catch {
-      // Fallback handled
+      await updateDoc(target.ref, {
+        privacy,
+        isPrivate: privacy === 'private',
+        updatedAtIso: new Date().toISOString(),
+      });
+    } catch (error) {
+      if (isFirestoreNotFoundError(error)) continue;
+      try {
+        handleFirestoreError(error, OperationType.UPDATE, target.path);
+      } catch {
+        // Fallback handled
+      }
     }
   }
 }
@@ -1177,14 +1284,14 @@ export async function loadUserPostsFromFirestore(
           if (moderationService.isPermanentlyDeleted(resolvedId) || moderationService.isPermanentlyDeleted(docSnap.id)) {
             return;
           }
-          const d: Post = {
+          const d: Post = sanitizeCrossUserPostUrls({
             ...(raw as any),
             id: resolvedId,
             comments: Array.isArray(raw.comments) ? raw.comments : [],
             likedBy: Array.isArray(raw.likedBy) ? raw.likedBy : [],
             privacy: raw.privacy || (raw.isPrivate ? 'private' : 'public'),
             isPrivate: raw.isPrivate ?? raw.privacy === 'private',
-          };
+          });
           userPosts.push(d);
         }
       }
@@ -1219,16 +1326,12 @@ export function subscribeToFirestorePosts(callback: (posts: Post[]) => void) {
             if (moderationService.isPermanentlyDeleted(resolvedId) || moderationService.isPermanentlyDeleted(docSnap.id)) {
               return;
             }
-            const d: Post = {
+            const d: Post = sanitizeCrossUserPostUrls({
               ...(raw as any),
               id: resolvedId,
-            };
-            if (!Array.isArray(d.comments)) {
-              d.comments = [];
-            }
-            if (!Array.isArray(d.likedBy)) {
-              d.likedBy = [];
-            }
+              comments: Array.isArray(raw.comments) ? raw.comments : [],
+              likedBy: Array.isArray(raw.likedBy) ? raw.likedBy : [],
+            });
             posts.push(d);
           }
         });
@@ -1273,16 +1376,12 @@ export async function loadPostsFromFirestore(): Promise<Post[]> {
         if (moderationService.isPermanentlyDeleted(resolvedId) || moderationService.isPermanentlyDeleted(docSnap.id)) {
           return;
         }
-        const d: Post = {
+        const d: Post = sanitizeCrossUserPostUrls({
           ...(raw as any),
           id: resolvedId,
-        };
-        if (!Array.isArray(d.comments)) {
-          d.comments = [];
-        }
-        if (!Array.isArray(d.likedBy)) {
-          d.likedBy = [];
-        }
+          comments: Array.isArray(raw.comments) ? raw.comments : [],
+          likedBy: Array.isArray(raw.likedBy) ? raw.likedBy : [],
+        });
         posts.push(d);
       }
     });
@@ -1309,40 +1408,44 @@ export async function toggleLikeInFirestore(
   username?: string
 ): Promise<void> {
   const cleanPostId = postId.replace(/^reel-/, '');
-  const candidateIds = Array.from(new Set([postId, cleanPostId, `reel-${cleanPostId}`]));
+  const targets = await resolveExistingPostDocRefs(postId);
 
   const userIdsToTrack: string[] = [];
   if (userId) userIdsToTrack.push(userId);
   if (username && username !== userId) userIdsToTrack.push(username);
 
-  for (const id of candidateIds) {
-    const path = `posts/${id}`;
+  for (const target of targets) {
     try {
-      const postRef = doc(db, 'posts', id);
       const updatePayload: Record<string, any> = {
         likesCount: increment(isLiked ? 1 : -1),
         updatedAtIso: new Date().toISOString(),
       };
       if (userIdsToTrack.length > 0) {
-        updatePayload.likedBy = isLiked ? arrayUnion(...userIdsToTrack) : arrayRemove(...userIdsToTrack);
+        updatePayload.likedBy = isLiked
+          ? arrayUnion(...userIdsToTrack)
+          : arrayRemove(...userIdsToTrack);
       }
-      await updateDoc(postRef, updatePayload);
+      await updateDoc(target.ref, updatePayload);
     } catch (error) {
+      if (isFirestoreNotFoundError(error)) continue;
       try {
-        handleFirestoreError(error, OperationType.UPDATE, path);
+        handleFirestoreError(error, OperationType.UPDATE, target.path);
       } catch {
         // Handled in client state
       }
     }
   }
 
-  // Also persist liked status in current user's profile document if available
+  // Also persist liked status in current user's profile document if it exists
   if (userId) {
     try {
       const userRef = doc(db, 'users', userId);
-      await updateDoc(userRef, {
-        likedPosts: isLiked ? arrayUnion(cleanPostId) : arrayRemove(cleanPostId),
-      });
+      const userSnap = await getDoc(userRef);
+      if (userSnap.exists()) {
+        await updateDoc(userRef, {
+          likedPosts: isLiked ? arrayUnion(cleanPostId) : arrayRemove(cleanPostId),
+        });
+      }
     } catch {
       // User doc updated optionally
     }
@@ -1373,19 +1476,16 @@ export async function incrementViewCountInFirestore(
     return;
   }
 
-  const cleanPostId = postId.replace(/^reel-/, '');
-  const candidateIds = Array.from(new Set([postId, cleanPostId, `reel-${cleanPostId}`]));
-
-  for (const id of candidateIds) {
+  const targets = await resolveExistingPostDocRefs(postId);
+  for (const target of targets) {
     try {
-      const postRef = doc(db, 'posts', id);
-      await updateDoc(postRef, {
+      await updateDoc(target.ref, {
         viewsCount: increment(1),
         updatedAtIso: new Date().toISOString(),
       });
       return;
     } catch {
-      // Try next candidate id
+      // Try next existing candidate ref
     }
   }
 }
@@ -1394,27 +1494,77 @@ export async function incrementViewCountInFirestore(
  * Permanently save comment directly into post's Firestore document
  */
 export async function addCommentToFirestore(postId: string, comment: Comment): Promise<void> {
-  const cleanPostId = postId.replace(/^reel-/, '');
-  const candidateIds = Array.from(new Set([postId, cleanPostId, `reel-${cleanPostId}`]));
-
-  for (const id of candidateIds) {
-    const path = `posts/${id}`;
+  const targets = await resolveExistingPostDocRefs(postId);
+  for (const target of targets) {
     try {
-      const postRef = doc(db, 'posts', id);
-      await updateDoc(postRef, {
+      await updateDoc(target.ref, {
         comments: arrayUnion(comment),
         commentsCount: increment(1),
         updatedAtIso: new Date().toISOString(),
       });
       return;
     } catch (error) {
+      if (isFirestoreNotFoundError(error)) continue;
       try {
-        handleFirestoreError(error, OperationType.UPDATE, path);
+        handleFirestoreError(error, OperationType.UPDATE, target.path);
       } catch {
         // Safe fallback
       }
     }
   }
+}
+
+function isMockFollowEntry(idVal: unknown, usernameVal?: unknown): boolean {
+  const idLower = String(idVal || '').trim().toLowerCase();
+  const unameLower = String(usernameVal || '').replace(/^@/, '').trim().toLowerCase();
+  if (!idLower && !unameLower) return true;
+  return (
+    idLower === 'guest' ||
+    idLower.startsWith('guest') ||
+    idLower.startsWith('mock') ||
+    idLower.startsWith('dummy') ||
+    unameLower === 'guest' ||
+    unameLower.startsWith('guest') ||
+    unameLower.startsWith('mock') ||
+    unameLower.startsWith('dummy')
+  );
+}
+
+function dedupeFollowUsers(users: User[], selfUserId?: string, selfUsername?: string): User[] {
+  const seenIds = new Set<string>();
+  const seenUsernames = new Set<string>();
+  const cleanSelfId = String(selfUserId || '').trim().toLowerCase();
+  const cleanSelfUname = String(selfUsername || '').replace(/^@/, '').trim().toLowerCase();
+
+  const out: User[] = [];
+  for (const u of users) {
+    if (!u) continue;
+    const rawId = String(u.id || '').trim();
+    const cleanUname = String(u.username || rawId).replace(/^@/, '').trim();
+    const idLower = rawId.toLowerCase();
+    const unameLower = cleanUname.toLowerCase();
+
+    if (isMockFollowEntry(rawId, cleanUname)) continue;
+    if (cleanSelfId && idLower && idLower === cleanSelfId) continue;
+    if (cleanSelfUname && unameLower && unameLower === cleanSelfUname) continue;
+    if ((idLower && seenIds.has(idLower)) || (unameLower && seenUsernames.has(unameLower))) {
+      continue;
+    }
+
+    if (idLower) seenIds.add(idLower);
+    if (unameLower) seenUsernames.add(unameLower);
+
+    out.push({
+      ...u,
+      id: rawId || cleanUname,
+      username: cleanUname || rawId,
+      name: (u.name || cleanUname || 'Creator').trim(),
+      avatar:
+        u.avatar ||
+        `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(cleanUname || rawId)}`,
+    });
+  }
+  return out;
 }
 
 /**
@@ -1425,7 +1575,13 @@ export async function toggleFollowUserInFirestore(
   currentUsername: string,
   targetUsername: string,
   targetUserId?: string,
-  isFollowing: boolean = true
+  isFollowing: boolean = true,
+  currentUserInfo?: {
+    name?: string;
+    avatar?: string;
+    bio?: string;
+    isVerified?: boolean;
+  }
 ): Promise<void> {
   if (!currentUserId || (!targetUsername && !targetUserId)) return;
   const cleanTargetUsername = (targetUsername || '').replace(/^@/, '').trim();
@@ -1439,6 +1595,7 @@ export async function toggleFollowUserInFirestore(
     if (cleanTargetUsername) {
       map[cleanTargetUsername] = isFollowing;
       map[`@${cleanTargetUsername}`] = isFollowing;
+      map[cleanTargetUsername.toLowerCase()] = isFollowing;
     }
     if (targetUserId) map[targetUserId] = isFollowing;
     localStorage.setItem(localKey, JSON.stringify(map));
@@ -1449,6 +1606,7 @@ export async function toggleFollowUserInFirestore(
     if (cleanTargetUsername) {
       globalMap[cleanTargetUsername] = isFollowing;
       globalMap[`@${cleanTargetUsername}`] = isFollowing;
+      globalMap[cleanTargetUsername.toLowerCase()] = isFollowing;
     }
     if (targetUserId) globalMap[targetUserId] = isFollowing;
     localStorage.setItem('ig_followed_users', JSON.stringify(globalMap));
@@ -1486,35 +1644,107 @@ export async function toggleFollowUserInFirestore(
   // 2. Update current user document & subcollection in Firestore
   try {
     const currentUserRef = doc(db, 'users', currentUserId);
-    const followingKeys = [cleanTargetUsername, resolvedTargetId].filter(Boolean);
+    const followingSubCol = collection(db, 'users', currentUserId, 'following');
+    const followingSubRef = doc(db, 'users', currentUserId, 'following', resolvedTargetId);
+
+    if (isFollowing) {
+      // Remove any legacy username-keyed duplicate before writing canonical doc
+      if (cleanTargetUsername && cleanTargetUsername !== resolvedTargetId) {
+        await deleteDoc(doc(db, 'users', currentUserId, 'following', cleanTargetUsername)).catch(() => {});
+      }
+      await setDoc(
+        followingSubRef,
+        {
+          id: resolvedTargetId,
+          username: cleanTargetUsername || targetData?.username || resolvedTargetId,
+          name: targetData?.name || cleanTargetUsername || 'Creator',
+          avatar:
+            targetData?.avatar ||
+            `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(
+              cleanTargetUsername || resolvedTargetId
+            )}`,
+          bio: targetData?.bio || '',
+          isVerified: Boolean(targetData?.isVerified),
+          followedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } else {
+      // Delete canonical ref and any username/case/duplicate variant in the following subcollection
+      const candidateSubIds = Array.from(
+        new Set(
+          [
+            resolvedTargetId,
+            targetUserId,
+            cleanTargetUsername,
+            cleanTargetUsername.toLowerCase(),
+            `@${cleanTargetUsername}`,
+          ].filter(Boolean) as string[]
+        )
+      );
+      if (candidateSubIds.length > 0) {
+        await setDoc(
+          currentUserRef,
+          { following: arrayRemove(...candidateSubIds) },
+          { merge: true }
+        ).catch(() => {});
+      }
+      await Promise.all(
+        candidateSubIds.map((subId) =>
+          deleteDoc(doc(db, 'users', currentUserId, 'following', subId)).catch(() => {})
+        )
+      );
+      try {
+        const subSnap = await getDocs(query(followingSubCol, limit(200)));
+        const lowerTarget = cleanTargetUsername.toLowerCase();
+        for (const d of subSnap.docs) {
+          const data = d.data();
+          const dUname = String(data?.username || d.id).replace(/^@/, '').trim().toLowerCase();
+          if (
+            d.id === resolvedTargetId ||
+            (targetUserId && d.id === targetUserId) ||
+            (lowerTarget && dUname === lowerTarget)
+          ) {
+            await deleteDoc(d.ref).catch(() => {});
+          }
+        }
+      } catch {}
+    }
+
+    // Recalculate exact following list & count from subcollection so count ALWAYS matches list
+    let syncedFollowingList: User[] = [];
+    try {
+      const subSnap = await getDocs(query(followingSubCol, limit(200)));
+      const rawUsers: User[] = subSnap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: data.id || d.id,
+          username: data.username || d.id,
+          name: data.name || data.username || 'Creator',
+          avatar: data.avatar || '',
+          bio: data.bio || '',
+          isVerified: Boolean(data.isVerified),
+          postsCount: Number(data.postsCount) || 0,
+          followersCount: Number(data.followersCount) || 0,
+          followingCount: Number(data.followingCount) || 0,
+        };
+      });
+      syncedFollowingList = dedupeFollowUsers(rawUsers, currentUserId, cleanCurrentUsername);
+    } catch {}
+
+    const followingUsernames = syncedFollowingList
+      .map((u) => u.username || u.id)
+      .filter(Boolean);
 
     await setDoc(
       currentUserRef,
       {
-        following: isFollowing
-          ? arrayUnion(...followingKeys)
-          : arrayRemove(...followingKeys),
-        followingCount: increment(isFollowing ? 1 : -1),
+        following: followingUsernames,
+        followingCount: syncedFollowingList.length,
         updatedAt: new Date().toISOString(),
       },
       { merge: true }
     );
-
-    // Write to following subcollection for instant list queries
-    const followingSubRef = doc(db, 'users', currentUserId, 'following', resolvedTargetId);
-    if (isFollowing) {
-      await setDoc(followingSubRef, {
-        id: resolvedTargetId,
-        username: cleanTargetUsername || targetData?.username || resolvedTargetId,
-        name: targetData?.name || cleanTargetUsername || 'Creator',
-        avatar: targetData?.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${cleanTargetUsername || resolvedTargetId}`,
-        bio: targetData?.bio || '',
-        isVerified: Boolean(targetData?.isVerified),
-        followedAt: new Date().toISOString(),
-      }, { merge: true });
-    } else {
-      await deleteDoc(followingSubRef).catch(() => {});
-    }
   } catch (err) {
     console.warn('[Firebase] Follow update currentUser notice:', err);
   }
@@ -1523,37 +1753,115 @@ export async function toggleFollowUserInFirestore(
   if (resolvedTargetId && resolvedTargetId !== currentUserId) {
     try {
       const targetUserRef = doc(db, 'users', resolvedTargetId);
-      const followerKeys = [cleanCurrentUsername, currentUserId].filter(Boolean);
+      const followerSubCol = collection(db, 'users', resolvedTargetId, 'followers');
+      const followerSubRef = doc(db, 'users', resolvedTargetId, 'followers', currentUserId);
+
+      if (isFollowing) {
+        if (cleanCurrentUsername && cleanCurrentUsername !== currentUserId) {
+          await deleteDoc(doc(db, 'users', resolvedTargetId, 'followers', cleanCurrentUsername)).catch(() => {});
+        }
+        await setDoc(
+          followerSubRef,
+          {
+            id: currentUserId,
+            username: cleanCurrentUsername,
+            name: currentUserInfo?.name || auth.currentUser?.displayName || cleanCurrentUsername,
+            avatar:
+              currentUserInfo?.avatar ||
+              auth.currentUser?.photoURL ||
+              `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(
+                cleanCurrentUsername || currentUserId
+              )}`,
+            bio: currentUserInfo?.bio || '',
+            isVerified: Boolean(currentUserInfo?.isVerified),
+            followedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+      } else {
+        const candidateFollowerIds = Array.from(
+          new Set([currentUserId, cleanCurrentUsername, cleanCurrentUsername.toLowerCase()].filter(Boolean))
+        );
+        if (candidateFollowerIds.length > 0) {
+          await setDoc(
+            targetUserRef,
+            { followers: arrayRemove(...candidateFollowerIds) },
+            { merge: true }
+          ).catch(() => {});
+        }
+        await Promise.all(
+          candidateFollowerIds.map((fid) =>
+            deleteDoc(doc(db, 'users', resolvedTargetId!, 'followers', fid)).catch(() => {})
+          )
+        );
+        try {
+          const subSnap = await getDocs(query(followerSubCol, limit(200)));
+          const lowerCurrent = cleanCurrentUsername.toLowerCase();
+          for (const d of subSnap.docs) {
+            const data = d.data();
+            const dUname = String(data?.username || d.id).replace(/^@/, '').trim().toLowerCase();
+            if (d.id === currentUserId || (lowerCurrent && dUname === lowerCurrent)) {
+              await deleteDoc(d.ref).catch(() => {});
+            }
+          }
+        } catch {}
+      }
+
+      // Sync exact followersCount & followers array from subcollection
+      let syncedFollowersList: User[] = [];
+      try {
+        const subSnap = await getDocs(query(followerSubCol, limit(200)));
+        const rawUsers: User[] = subSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: data.id || d.id,
+            username: data.username || d.id,
+            name: data.name || data.username || 'Creator',
+            avatar: data.avatar || '',
+            bio: data.bio || '',
+            isVerified: Boolean(data.isVerified),
+            postsCount: Number(data.postsCount) || 0,
+            followersCount: Number(data.followersCount) || 0,
+            followingCount: Number(data.followingCount) || 0,
+          };
+        });
+        syncedFollowersList = dedupeFollowUsers(rawUsers, resolvedTargetId, cleanTargetUsername);
+      } catch {}
 
       await setDoc(
         targetUserRef,
         {
-          followers: isFollowing
-            ? arrayUnion(...followerKeys)
-            : arrayRemove(...followerKeys),
-          followersCount: increment(isFollowing ? 1 : -1),
+          followers: syncedFollowersList.map((u) => u.username || u.id).filter(Boolean),
+          followersCount: syncedFollowersList.length,
           updatedAt: new Date().toISOString(),
         },
         { merge: true }
       );
-
-      // Write to followers subcollection for instant list queries
-      const followerSubRef = doc(db, 'users', resolvedTargetId, 'followers', currentUserId);
-      if (isFollowing) {
-        await setDoc(followerSubRef, {
-          id: currentUserId,
-          username: cleanCurrentUsername,
-          name: cleanCurrentUsername,
-          avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${cleanCurrentUsername || currentUserId}`,
-          followedAt: new Date().toISOString(),
-        }, { merge: true });
-      } else {
-        await deleteDoc(followerSubRef).catch(() => {});
-      }
     } catch (err) {
       console.warn('[Firebase] Follow update targetUser notice:', err);
     }
   }
+}
+
+/**
+ * Resolve the canonical Firestore user document ID from userId or username
+ */
+async function resolveFirestoreUserId(userId: string, username?: string): Promise<string> {
+  const cleanId = (userId || '').trim();
+  const cleanUsername = (username || '').replace(/^@/, '').trim();
+  if (cleanId && !cleanId.startsWith('user-')) return cleanId;
+
+  if (cleanUsername) {
+    try {
+      const q = query(collection(db, 'users'), where('username', '==', cleanUsername), limit(1));
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        return snap.docs[0].id;
+      }
+    } catch {}
+  }
+
+  return cleanId || cleanUsername;
 }
 
 /**
@@ -1563,61 +1871,61 @@ export async function loadFollowedUsersFromFirestore(userId: string): Promise<st
   if (!userId) return [];
   const followedSet = new Set<string>();
 
-  // 1. From local storage first (instant synchronous cache)
+  // 1. From Firestore following subcollection (source of truth when present)
+  let hasSubcollectionDocs = false;
   try {
-    const localKey = `ig_following_${userId}`;
-    const raw = localStorage.getItem(localKey);
-    if (raw) {
-      const map = JSON.parse(raw);
-      Object.keys(map).forEach((k) => {
-        if (map[k]) {
-          followedSet.add(k);
-          followedSet.add(k.replace(/^@/, '').toLowerCase());
-        }
-      });
-    }
-    const globalRaw = localStorage.getItem('ig_followed_users');
-    if (globalRaw) {
-      const globalMap = JSON.parse(globalRaw);
-      Object.keys(globalMap).forEach((k) => {
-        if (globalMap[k]) {
-          followedSet.add(k);
-          followedSet.add(k.replace(/^@/, '').toLowerCase());
+    const subCol = collection(db, 'users', userId, 'following');
+    const snap = await getDocs(query(subCol, limit(200)));
+    if (!snap.empty) {
+      hasSubcollectionDocs = true;
+      snap.forEach((d) => {
+        const data = d.data();
+        const uname = String(data?.username || d.id || '').replace(/^@/, '').trim();
+        if (isMockFollowEntry(d.id, uname)) return;
+        followedSet.add(d.id);
+        if (uname) {
+          followedSet.add(uname);
+          followedSet.add(uname.toLowerCase());
         }
       });
     }
   } catch {}
 
-  // 2. From Firestore user document
-  try {
-    const userRef = doc(db, 'users', userId);
-    const snap = await getDoc(userRef);
-    if (snap.exists()) {
-      const data = snap.data();
-      if (Array.isArray(data.following)) {
-        data.following.forEach((f: string) => {
-          if (f) {
-            followedSet.add(f);
-            followedSet.add(f.replace(/^@/, '').toLowerCase());
+  // 2. From Firestore user document if subcollection was empty
+  if (!hasSubcollectionDocs) {
+    try {
+      const userRef = doc(db, 'users', userId);
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        const data = snap.data();
+        if (Array.isArray(data.following)) {
+          data.following.forEach((f: string) => {
+            if (f && !isMockFollowEntry(f, f)) {
+              followedSet.add(f);
+              followedSet.add(f.replace(/^@/, '').toLowerCase());
+            }
+          });
+        }
+      }
+    } catch {}
+  }
+
+  // 3. Fallback to local storage only if Firestore returned nothing
+  if (followedSet.size === 0) {
+    try {
+      const localKey = `ig_following_${userId}`;
+      const raw = localStorage.getItem(localKey);
+      if (raw) {
+        const map = JSON.parse(raw);
+        Object.keys(map).forEach((k) => {
+          if (map[k] && !isMockFollowEntry(k, k)) {
+            followedSet.add(k);
+            followedSet.add(k.replace(/^@/, '').toLowerCase());
           }
         });
       }
-    }
-  } catch {}
-
-  // 3. From Firestore following subcollection
-  try {
-    const subCol = collection(db, 'users', userId, 'following');
-    const snap = await getDocs(subCol);
-    snap.forEach((d) => {
-      followedSet.add(d.id);
-      const data = d.data();
-      if (data?.username) {
-        followedSet.add(data.username);
-        followedSet.add(data.username.replace(/^@/, '').toLowerCase());
-      }
-    });
-  } catch {}
+    } catch {}
+  }
 
   return Array.from(followedSet);
 }
@@ -1626,54 +1934,48 @@ export async function loadFollowedUsersFromFirestore(userId: string): Promise<st
  * Load followers list of users for a profile from Firestore
  */
 export async function loadFollowersListFromFirestore(userId: string, username?: string): Promise<User[]> {
-  const result: User[] = [];
-  const seenIds = new Set<string>();
+  const effectiveId = await resolveFirestoreUserId(userId, username);
+  if (!effectiveId) return [];
+
+  const rawUsers: User[] = [];
 
   // 1. Check subcollection
-  if (userId) {
-    try {
-      const subCol = collection(db, 'users', userId, 'followers');
-      const snap = await getDocs(subCol);
-      snap.forEach((d) => {
-        const data = d.data();
-        const id = data.id || d.id;
-        if (!seenIds.has(id)) {
-          seenIds.add(id);
-          result.push({
-            id,
-            username: data.username || id,
-            name: data.name || data.username || 'Creator',
-            avatar: data.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${data.username || id}`,
-            bio: data.bio || '',
-            isVerified: Boolean(data.isVerified),
-            postsCount: Number(data.postsCount) || 0,
-            followersCount: Number(data.followersCount) || 0,
-            followingCount: Number(data.followingCount) || 0,
-          });
-        }
+  try {
+    const subCol = collection(db, 'users', effectiveId, 'followers');
+    const snap = await getDocs(query(subCol, limit(200)));
+    snap.forEach((d) => {
+      const data = d.data();
+      const id = data.id || d.id;
+      rawUsers.push({
+        id,
+        username: data.username || id,
+        name: data.name || data.username || 'Creator',
+        avatar: data.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(data.username || id)}`,
+        bio: data.bio || '',
+        isVerified: Boolean(data.isVerified),
+        postsCount: Number(data.postsCount) || 0,
+        followersCount: Number(data.followersCount) || 0,
+        followingCount: Number(data.followingCount) || 0,
       });
-    } catch {}
-  }
+    });
+  } catch {}
 
-  // 2. If subcollection didn't have enough, check document's followers array
-  if (userId && result.length === 0) {
+  // 2. Fallback: check document's followers array only if subcollection is empty
+  if (rawUsers.length === 0) {
     try {
-      const userRef = doc(db, 'users', userId);
+      const userRef = doc(db, 'users', effectiveId);
       const snap = await getDoc(userRef);
       if (snap.exists()) {
         const data = snap.data();
         if (Array.isArray(data.followers)) {
           for (const u of data.followers) {
             const uStr = String(u || '').trim();
-            const uLower = uStr.toLowerCase();
-            const isMock = uLower === 'guest' || uLower.startsWith('guest') || uLower.startsWith('mock') || uLower.startsWith('dummy');
-            if (uStr && !isMock && !seenIds.has(uStr)) {
-              seenIds.add(uStr);
-              result.push({
+            if (uStr && !isMockFollowEntry(uStr, uStr)) {
+              rawUsers.push({
                 id: uStr,
                 username: uStr,
                 name: uStr.replace(/^user-/, ''),
-                avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${uStr}`,
+                avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(uStr)}`,
                 bio: 'Creator on Jhalak Reels 🇮🇳',
                 postsCount: 0,
                 followersCount: 0,
@@ -1686,65 +1988,56 @@ export async function loadFollowersListFromFirestore(userId: string, username?: 
     } catch {}
   }
 
-  return result;
+  return dedupeFollowUsers(rawUsers, effectiveId, username);
 }
 
 /**
  * Load following list of users for a profile from Firestore
  */
 export async function loadFollowingListFromFirestore(userId: string, username?: string): Promise<User[]> {
-  const result: User[] = [];
-  const seenIds = new Set<string>();
+  const effectiveId = await resolveFirestoreUserId(userId, username);
+  if (!effectiveId) return [];
+
+  const rawUsers: User[] = [];
 
   // 1. Check subcollection
-  if (userId) {
-    try {
-      const subCol = collection(db, 'users', userId, 'following');
-      const snap = await getDocs(subCol);
-      snap.forEach((d) => {
-        const data = d.data();
-        const id = data.id || d.id;
-        const uname = data.username || id;
-        const idLower = String(id || '').toLowerCase();
-        const unameLower = String(uname || '').toLowerCase();
-        const isMock = idLower === 'guest' || idLower.startsWith('guest') || idLower.startsWith('mock') || unameLower.startsWith('guest') || unameLower.startsWith('mock');
-        if (!isMock && !seenIds.has(id)) {
-          seenIds.add(id);
-          result.push({
-            id,
-            username: uname,
-            name: data.name || uname || 'Creator',
-            avatar: data.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${uname}`,
-            bio: data.bio || '',
-            isVerified: Boolean(data.isVerified),
-            postsCount: Number(data.postsCount) || 0,
-            followersCount: Number(data.followersCount) || 0,
-            followingCount: Number(data.followingCount) || 0,
-          });
-        }
+  try {
+    const subCol = collection(db, 'users', effectiveId, 'following');
+    const snap = await getDocs(query(subCol, limit(200)));
+    snap.forEach((d) => {
+      const data = d.data();
+      const id = data.id || d.id;
+      const uname = data.username || id;
+      rawUsers.push({
+        id,
+        username: uname,
+        name: data.name || uname || 'Creator',
+        avatar: data.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(uname)}`,
+        bio: data.bio || '',
+        isVerified: Boolean(data.isVerified),
+        postsCount: Number(data.postsCount) || 0,
+        followersCount: Number(data.followersCount) || 0,
+        followingCount: Number(data.followingCount) || 0,
       });
-    } catch {}
-  }
+    });
+  } catch {}
 
-  // 2. Check document's following array
-  if (userId && result.length === 0) {
+  // 2. Fallback: check document's following array only if subcollection is empty
+  if (rawUsers.length === 0) {
     try {
-      const userRef = doc(db, 'users', userId);
+      const userRef = doc(db, 'users', effectiveId);
       const snap = await getDoc(userRef);
       if (snap.exists()) {
         const data = snap.data();
         if (Array.isArray(data.following)) {
           for (const u of data.following) {
             const uStr = String(u || '').trim();
-            const uLower = uStr.toLowerCase();
-            const isMock = uLower === 'guest' || uLower.startsWith('guest') || uLower.startsWith('mock') || uLower.startsWith('dummy');
-            if (uStr && !isMock && !seenIds.has(uStr)) {
-              seenIds.add(uStr);
-              result.push({
+            if (uStr && !isMockFollowEntry(uStr, uStr)) {
+              rawUsers.push({
                 id: uStr,
                 username: uStr,
                 name: uStr.replace(/^user-/, ''),
-                avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${uStr}`,
+                avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(uStr)}`,
                 bio: 'Creator on Jhalak Reels 🇮🇳',
                 postsCount: 0,
                 followersCount: 0,
@@ -1757,7 +2050,152 @@ export async function loadFollowingListFromFirestore(userId: string, username?: 
     } catch {}
   }
 
-  return result;
+  return dedupeFollowUsers(rawUsers, effectiveId, username);
+}
+
+/**
+ * Subscribe in real time to a user's followers list in Firestore
+ */
+export function subscribeToFollowersList(
+  userId: string,
+  callback: (users: User[]) => void,
+  username?: string
+): () => void {
+  let active = true;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  resolveFirestoreUserId(userId, username)
+    .then((effectiveId) => {
+      if (!active || !effectiveId) {
+        if (active) callback([]);
+        return;
+      }
+
+      const subCol = collection(db, 'users', effectiveId, 'followers');
+      unsubscribeSnapshot = onSnapshot(
+        query(subCol, limit(200)),
+        async (snapshot) => {
+          if (!active) return;
+          if (!snapshot.empty) {
+            const rawUsers: User[] = snapshot.docs.map((d) => {
+              const data = d.data();
+              const id = data.id || d.id;
+              return {
+                id,
+                username: data.username || id,
+                name: data.name || data.username || 'Creator',
+                avatar:
+                  data.avatar ||
+                  `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(
+                    data.username || id
+                  )}`,
+                bio: data.bio || '',
+                isVerified: Boolean(data.isVerified),
+                postsCount: Number(data.postsCount) || 0,
+                followersCount: Number(data.followersCount) || 0,
+                followingCount: Number(data.followingCount) || 0,
+              };
+            });
+            callback(dedupeFollowUsers(rawUsers, effectiveId, username));
+          } else {
+            const fallbackList = await loadFollowersListFromFirestore(effectiveId, username);
+            if (active) callback(fallbackList);
+          }
+        },
+        (error) => {
+          if (isFirestorePermissionError(error)) {
+            try {
+              handleFirestoreError(error, OperationType.LIST, `users/${effectiveId}/followers`);
+            } catch {}
+          }
+          if (active) callback([]);
+        }
+      );
+    })
+    .catch(() => {
+      if (active) callback([]);
+    });
+
+  return () => {
+    active = false;
+    if (unsubscribeSnapshot) {
+      try {
+        unsubscribeSnapshot();
+      } catch {}
+    }
+  };
+}
+
+/**
+ * Subscribe in real time to a user's following list in Firestore
+ */
+export function subscribeToFollowingList(
+  userId: string,
+  callback: (users: User[]) => void,
+  username?: string
+): () => void {
+  let active = true;
+  let unsubscribeSnapshot: (() => void) | null = null;
+
+  resolveFirestoreUserId(userId, username)
+    .then((effectiveId) => {
+      if (!active || !effectiveId) {
+        if (active) callback([]);
+        return;
+      }
+
+      const subCol = collection(db, 'users', effectiveId, 'following');
+      unsubscribeSnapshot = onSnapshot(
+        query(subCol, limit(200)),
+        async (snapshot) => {
+          if (!active) return;
+          if (!snapshot.empty) {
+            const rawUsers: User[] = snapshot.docs.map((d) => {
+              const data = d.data();
+              const id = data.id || d.id;
+              const uname = data.username || id;
+              return {
+                id,
+                username: uname,
+                name: data.name || uname || 'Creator',
+                avatar:
+                  data.avatar ||
+                  `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(uname)}`,
+                bio: data.bio || '',
+                isVerified: Boolean(data.isVerified),
+                postsCount: Number(data.postsCount) || 0,
+                followersCount: Number(data.followersCount) || 0,
+                followingCount: Number(data.followingCount) || 0,
+              };
+            });
+            callback(dedupeFollowUsers(rawUsers, effectiveId, username));
+          } else {
+            const fallbackList = await loadFollowingListFromFirestore(effectiveId, username);
+            if (active) callback(fallbackList);
+          }
+        },
+        (error) => {
+          if (isFirestorePermissionError(error)) {
+            try {
+              handleFirestoreError(error, OperationType.LIST, `users/${effectiveId}/following`);
+            } catch {}
+          }
+          if (active) callback([]);
+        }
+      );
+    })
+    .catch(() => {
+      if (active) callback([]);
+    });
+
+  return () => {
+    active = false;
+    if (unsubscribeSnapshot) {
+      try {
+        unsubscribeSnapshot();
+      } catch {}
+    }
+  };
 }
 
 /**
@@ -1872,11 +2310,14 @@ export async function decrementUserPostsCount(userId: string): Promise<void> {
   const path = `users/${userId}`;
   try {
     const userRef = doc(db, 'users', userId);
+    const userSnap = await getDoc(userRef);
+    if (!userSnap.exists()) return;
     await updateDoc(userRef, {
       postsCount: increment(-1),
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
+    if (isFirestoreNotFoundError(error)) return;
     try {
       handleFirestoreError(error, OperationType.UPDATE, path);
     } catch {
@@ -1893,6 +2334,8 @@ export async function logWatchTimeInFirestore(userId: string, secondsWatched: nu
   const hours = Number((secondsWatched / 3600).toFixed(4));
   try {
     const userRef = doc(db, 'users', userId);
+    const userSnap = await getDoc(userRef);
+    if (!userSnap.exists()) return;
     await updateDoc(userRef, {
       watchHours: increment(hours),
       updatedAt: new Date().toISOString(),
@@ -2019,7 +2462,8 @@ export async function uploadMediaToStorage(
   folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
   onProgress?: (percent: number) => void,
   mediaId?: string,
-  ownerId?: string
+  ownerId?: string,
+  skipServerFallback: boolean = false
 ): Promise<string> {
   const MAX_LIMIT = 105 * 1024 * 1024;
   if (fileOrBlob.size > MAX_LIMIT) {
@@ -2104,11 +2548,18 @@ export async function uploadMediaToStorage(
 
     const triggerFallback = async (reason: string) => {
       if (finished) return;
-      console.warn(`[Firebase Storage] Using robust offline/blob fallback (${reason})`);
+      console.warn(`[Firebase Storage] Using fallback (${reason})`);
       if (uploadTask) {
         try {
           uploadTask.cancel();
         } catch {}
+      }
+      if (skipServerFallback) {
+        finished = true;
+        if (connectionTimeout) clearTimeout(connectionTimeout);
+        if (totalTimeout) clearTimeout(totalTimeout);
+        resolve('');
+        return;
       }
       const url = await fallbackLocalPersistence();
       safeFinish(url);
@@ -2475,10 +2926,14 @@ export async function markNotificationsAsReadInFirestore(
     } catch {}
   }
 
-  // Update Firestore
+  // Update Firestore only for existing notification docs
   for (const id of notificationIds) {
     try {
-      await updateDoc(doc(db, 'notifications', id), { read: true });
+      const notifRef = doc(db, 'notifications', id);
+      const snap = await getDoc(notifRef);
+      if (snap.exists()) {
+        await updateDoc(notifRef, { read: true });
+      }
     } catch {}
   }
 }

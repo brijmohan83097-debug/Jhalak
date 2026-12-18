@@ -342,6 +342,214 @@ export async function deleteMediaFromIndexedDB(id: string): Promise<void> {
   });
 }
 
+export const STANDARD_VIDEO_FALLBACK =
+  'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+
+/**
+ * Extracts <filename> from any /api/media/<filename> URL (strips query/hash).
+ */
+export function extractApiMediaFilename(url?: string): string {
+  if (!url || typeof url !== 'string') return '';
+  const match = url.match(/\/api\/media\/([^?#\s]+)/i);
+  return match?.[1] ? match[1].trim() : '';
+}
+
+/**
+ * Normalizes a stored media URL so malformed proxy headers ("https,http://...") or
+ * developer-local "http://localhost:3000/api/media/..." URLs are converted into
+ * valid, cross-user accessible URLs.
+ */
+export function normalizePlayableUrl(url?: string): string {
+  if (!url || typeof url !== 'string') return '';
+  let trimmed = url.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('blob:') || trimmed.startsWith('data:')) return trimmed;
+
+  // Fix accidental comma-joined schemes from proxy headers e.g. "https,http://host/..."
+  const commaScheme = trimmed.match(/^(https?)\s*,\s*https?:\/\/(.+)$/i);
+  if (commaScheme) {
+    trimmed = `${commaScheme[1].toLowerCase()}://${commaScheme[2]}`;
+  }
+
+  // Rewrite localhost / 127.0.0.1 server media URLs to current origin / relative path
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?\//i.test(trimmed)) {
+    const mediaFile = extractApiMediaFilename(trimmed);
+    if (mediaFile) {
+      if (typeof window !== 'undefined' && window.location?.origin && !/^https?:\/\/(localhost|127\.0\.0\.1)/i.test(window.location.origin)) {
+        return `${window.location.origin}/api/media/${mediaFile}`;
+      }
+      return `/api/media/${mediaFile}`;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch {
+      return trimmed;
+    }
+  }
+
+  // Relative /api/media/ path
+  if (trimmed.startsWith('/api/media/')) {
+    return trimmed;
+  }
+
+  return trimmed;
+}
+
+function isNonVideoAssetUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.startsWith('data:image/') ||
+    /\.(jpg|jpeg|png|webp|gif|avif|svg)(\?|#|$)/i.test(lower)
+  );
+}
+
+/**
+ * Strips dead/foreign blob: URLs and localhost URLs from posts/reels loaded from
+ * Firestore or localStorage so another user never receives an unplayable URL.
+ */
+export function sanitizeCrossUserPostUrls<
+  T extends {
+    id: string;
+    mediaType?: string;
+    mediaUrl?: string;
+    videoUrl?: string;
+    downloadURL?: string;
+    thumbnailUrl?: string;
+  }
+>(item: T): T {
+  if (!item || !item.id) return item;
+  const cleanId = item.id.replace(/^reel-/, '').replace(/^post-/, '');
+  const isVideo =
+    item.mediaType === 'video' ||
+    Boolean(item.videoUrl && !item.mediaType) ||
+    item.id.startsWith('reel-');
+
+  let mediaUrl = normalizePlayableUrl(item.mediaUrl);
+  let videoUrl = normalizePlayableUrl(item.videoUrl);
+  let downloadURL = normalizePlayableUrl(item.downloadURL);
+  let thumbnailUrl = normalizePlayableUrl(item.thumbnailUrl);
+
+  // Never keep blob: URLs in persisted/state fields — active session blobs are resolved via getActiveMediaBlobUrl(id)
+  if (mediaUrl.startsWith('blob:')) mediaUrl = '';
+  if (videoUrl.startsWith('blob:')) videoUrl = '';
+  if (downloadURL.startsWith('blob:')) downloadURL = '';
+  if (thumbnailUrl.startsWith('blob:')) thumbnailUrl = '';
+
+  const validStreamCandidate =
+    [downloadURL, mediaUrl, videoUrl].find(
+      (u) => u && !u.startsWith('blob:') && !isNonVideoAssetUrl(u)
+    ) ||
+    [downloadURL, mediaUrl, videoUrl].find((u) => Boolean(u)) ||
+    '';
+
+  if (isVideo) {
+    const defaultExt = item.id.includes('cam-') ? 'webm' : 'mp4';
+    const fallbackServerUrl = cleanId ? `/api/media/post-${cleanId}.${defaultExt}` : '';
+    const bestVideoUrl = validStreamCandidate || fallbackServerUrl;
+    if (!mediaUrl && 'mediaUrl' in item) mediaUrl = bestVideoUrl;
+    if (!videoUrl && 'videoUrl' in item) videoUrl = bestVideoUrl;
+    if (!downloadURL) downloadURL = bestVideoUrl;
+  } else {
+    const bestImgUrl =
+      [mediaUrl, downloadURL, thumbnailUrl].find((u) => Boolean(u) && !u.startsWith('blob:')) || '';
+    if (!mediaUrl && bestImgUrl) mediaUrl = bestImgUrl;
+    if (!downloadURL && bestImgUrl) downloadURL = bestImgUrl;
+    if (!thumbnailUrl && bestImgUrl) thumbnailUrl = bestImgUrl;
+  }
+
+  return {
+    ...item,
+    ...(item.mediaUrl !== undefined || mediaUrl ? { mediaUrl } : {}),
+    ...(item.videoUrl !== undefined || videoUrl ? { videoUrl } : {}),
+    downloadURL,
+    ...(thumbnailUrl !== undefined ? { thumbnailUrl } : {}),
+  };
+}
+
+/**
+ * Returns a deduplicated, prioritized list of playable video URLs for any post/reel,
+ * ensuring cross-user playback cascades cleanly across CDN, cross-origin server URLs,
+ * same-origin /api/media routes, .mp4/.webm extension variants, and safe fallback.
+ */
+export function getVideoPlaybackCandidates(item: {
+  id: string;
+  mediaUrl?: string;
+  videoUrl?: string;
+  downloadURL?: string;
+}): string[] {
+  if (!item?.id) return [STANDARD_VIDEO_FALLBACK];
+
+  const ordered: string[] = [];
+  const pushUnique = (u?: string | null) => {
+    if (!u || typeof u !== 'string') return;
+    const t = u.trim();
+    if (!t || ordered.includes(t)) return;
+    ordered.push(t);
+  };
+
+  // 1. Active in-memory session blob URL (current browser session uploader only)
+  const activeBlob = getActiveMediaBlobUrl(item.id);
+  if (activeBlob) pushUnique(activeBlob);
+
+  const rawSources = [item.downloadURL, item.mediaUrl, item.videoUrl]
+    .map((s) => normalizePlayableUrl(s))
+    .filter((s) => s.length > 0 && !s.startsWith('blob:') && !isNonVideoAssetUrl(s));
+
+  // 2. Permanent external HTTPS/data URLs (e.g. Firebase Cloud Storage, excluding Mixkit fallback)
+  rawSources.forEach((src) => {
+    if (
+      (src.startsWith('https://') || src.startsWith('data:video/')) &&
+      !src.includes('/api/media/') &&
+      src !== STANDARD_VIDEO_FALLBACK
+    ) {
+      pushUnique(src);
+    }
+  });
+
+  // 3. Stored server /api/media/ URLs (cross-origin HTTPS or same-origin)
+  rawSources.forEach((src) => {
+    if (src.includes('/api/media/') && src !== STANDARD_VIDEO_FALLBACK) {
+      pushUnique(src);
+    }
+  });
+
+  // 4. Same-origin /api/media/<extractedFilename> for any stored server URL
+  rawSources.forEach((src) => {
+    const fn = extractApiMediaFilename(src);
+    if (fn) {
+      pushUnique(`/api/media/${fn}`);
+      if (fn.endsWith('.mp4')) {
+        pushUnique(`/api/media/${fn.replace(/\.mp4$/i, '.webm')}`);
+      } else if (fn.endsWith('.webm')) {
+        pushUnique(`/api/media/${fn.replace(/\.webm$/i, '.mp4')}`);
+      }
+    }
+  });
+
+  // 5. Canonical post/reel server routes (.webm fallback prioritized when mediaUrl/downloadURL missing or dead blob:)
+  const cleanId = item.id.replace(/^(?:reel|post)-/i, '').trim();
+  const rawId = item.id.trim();
+  if (cleanId) {
+    pushUnique(`/api/media/${cleanId}.webm`);
+  }
+  if (rawId && rawId !== cleanId) {
+    pushUnique(`/api/media/${rawId}.webm`);
+  }
+  if (cleanId) {
+    pushUnique(`/api/media/post-${cleanId}.webm`);
+    pushUnique(`/api/media/post-${cleanId}.mp4`);
+    pushUnique(`/api/media/${cleanId}.mp4`);
+  }
+  if (rawId && rawId !== cleanId) {
+    pushUnique(`/api/media/${rawId}.mp4`);
+  }
+
+  // 6. Reliable fallback stream as last resort
+  pushUnique(STANDARD_VIDEO_FALLBACK);
+  return ordered;
+}
+
 /**
  * Resolves a reliable, playable media stream URL for a given post/reel.
  */
@@ -357,18 +565,21 @@ export async function resolvePlayableMediaUrl(id: string, mediaUrl: string): Pro
     }
   }
 
-  // 2. Direct permanent Firebase Cloud Storage or CDN URLs
+  const normalized = normalizePlayableUrl(mediaUrl);
+
+  // 2. Direct permanent Firebase Cloud Storage, CDN, or server media URLs (skip dead/foreign blob: URLs)
   if (
-    mediaUrl &&
-    (mediaUrl.startsWith('https://') ||
-      mediaUrl.startsWith('http://') ||
-      mediaUrl.startsWith('data:video/') ||
-      mediaUrl.startsWith('data:image/'))
+    normalized &&
+    !normalized.startsWith('blob:') &&
+    (normalized.startsWith('https://') ||
+      normalized.startsWith('http://') ||
+      normalized.startsWith('data:video/') ||
+      normalized.startsWith('data:image/'))
   ) {
-    return mediaUrl;
+    return normalized;
   }
 
-  // 3. Check IndexedDB fallback store
+  // 3. Check IndexedDB fallback store (for uploader on same browser after refresh)
   try {
     const cachedBlob = await getBlobFromIndexedDB(id);
     if (cachedBlob) {
@@ -381,16 +592,13 @@ export async function resolvePlayableMediaUrl(id: string, mediaUrl: string): Pro
   } catch {}
 
   // 4. Server-side media route
-  if (mediaUrl && mediaUrl.startsWith('/api/')) {
-    return mediaUrl;
+  if (normalized && normalized.startsWith('/api/')) {
+    return normalized;
   }
 
   if (cleanId) {
     return `/api/media/post-${cleanId}.mp4`;
   }
 
-  return (
-    mediaUrl ||
-    'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
-  );
+  return STANDARD_VIDEO_FALLBACK;
 }

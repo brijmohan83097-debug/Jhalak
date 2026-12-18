@@ -1912,18 +1912,21 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setIsSharing(true);
 
     const newPostId = `post-cam-${now}`;
-    const ext = recordedVideoBlob?.type?.includes('webm') ? 'webm' : 'mp4';
+    const isPhotoCapture = !isVideo;
+    const ext = isPhotoCapture ? 'jpg' : (recordedVideoBlob?.type?.includes('webm') ? 'webm' : 'mp4');
     const finalFilename = `${newPostId}.${ext}`;
     const serverStreamUrl = `/api/media/${finalFilename}`;
 
-    const STANDARD_REEL_VIDEO_URL =
-      'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+    const initialPermanentUrl = isVideo
+      ? serverStreamUrl
+      : capturedPhotoUrl && !capturedPhotoUrl.startsWith('blob:')
+      ? capturedPhotoUrl
+      : serverStreamUrl;
 
-    const initialPlayableUrl = isVideo
-      ? recordedVideoUrl || serverStreamUrl || STANDARD_REEL_VIDEO_URL
+    const previewMediaUrl = isVideo
+      ? recordedVideoUrl || serverStreamUrl
       : capturedPhotoUrl || createPhotoFallbackDataUrl(postCaption || 'Jhalak Post 📸');
 
-    const mediaUrl = initialPlayableUrl;
     const author = currentUser || {
       id: 'current_user',
       username: 'bhojpuri_creator',
@@ -1935,16 +1938,61 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       followingCount: 0,
     };
 
-    // If STORY mode: directly add to stories
+    // If STORY mode: upload media first so story slides never persist ephemeral blob: URLs
     if (mode === 'STORY' && onAddStory) {
-      if (isVideo && recordedVideoBlob) {
-        registerActiveMediaBlob(newPostId, recordedVideoBlob);
-        saveBlobToIndexedDB(newPostId, recordedVideoBlob).catch(() => {});
-      } else if (!isVideo && capturedPhotoBlob) {
-        registerActiveMediaBlob(newPostId, capturedPhotoBlob);
-        saveBlobToIndexedDB(newPostId, capturedPhotoBlob).catch(() => {});
+      const uploadBlob = isVideo ? recordedVideoBlob : capturedPhotoBlob;
+      const storyShell: Post = {
+        id: newPostId,
+        userId: author.id,
+        authorId: author.id,
+        creatorId: author.id,
+        userEmail: (author as any).email || '',
+        username: author.username,
+        userAvatar: author.avatar,
+        mediaUrl: initialPermanentUrl,
+        downloadURL: serverStreamUrl,
+        thumbnailUrl: '',
+        mediaType: isVideo ? 'video' : 'image',
+        caption: postCaption.trim() || 'Story moment 🌟',
+        tags: [],
+        likesCount: 0,
+        isLiked: false,
+        isSaved: false,
+        comments: [],
+        timestamp: 'Just now',
+        createdAt: now,
+      };
+      const abortCtrl = new AbortController();
+      uploadAbortRef.current = abortCtrl;
+      const storyUpload = await runStepByStepMediaUpload({
+        post: storyShell,
+        file: uploadBlob,
+        isVideo,
+        knownDurationSec: isVideo
+          ? actualRecordedDurationRef.current || videoDuration || undefined
+          : undefined,
+        skipFirestoreSave: true,
+        uploadFolder: 'stories',
+        onProgress: (prog) => setUploadStepProgress(prog),
+        signal: abortCtrl.signal,
+      });
+      uploadAbortRef.current = null;
+      setUploadStepProgress(null);
+
+      if (storyUpload.cancelled) {
+        setIsSharing(false);
+        return;
       }
-      onAddStory(mediaUrl, isVideo ? 'video' : 'image', postCaption || 'Story moment 🌟');
+      if (!storyUpload.success) {
+        setIsSharing(false);
+        setMediaValidationError({
+          title: 'Story Upload Failed',
+          message: storyUpload.error || 'Story upload complete nahi ho saka.',
+        });
+        return;
+      }
+
+      onAddStory(storyUpload.mediaUrl || serverStreamUrl, isVideo ? 'video' : 'image', postCaption || 'Story moment 🌟');
       if (onShowToast) onShowToast('Story added successfully! 🌟');
       setIsSharing(false);
       onClose();
@@ -1955,7 +2003,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       ? `${selectedAudio.title} • ${selectedAudio.artist || 'Bhojpuri'}`
       : 'Original Audio';
 
-    const effectiveThumbnail = videoThumbnail || (!isVideo ? mediaUrl : '');
+    const effectiveThumbnail =
+      videoThumbnail && !videoThumbnail.startsWith('blob:')
+        ? videoThumbnail
+        : !isVideo && initialPermanentUrl && !initialPermanentUrl.startsWith('blob:')
+        ? initialPermanentUrl
+        : '';
 
     const newPost: Post = {
       id: newPostId,
@@ -1966,7 +2019,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       username: author.username,
       userAvatar: author.avatar,
       isVerified: author.isVerified || false,
-      mediaUrl: mediaUrl,
+      mediaUrl: initialPermanentUrl,
       downloadURL: serverStreamUrl,
       mediaType: isVideo ? 'video' : 'image',
       thumbnailUrl: effectiveThumbnail,
@@ -2003,7 +2056,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         username: author.username,
         userAvatar: author.avatar,
         isVerified: author.isVerified || false,
-        videoUrl: initialPlayableUrl,
+        videoUrl: initialPermanentUrl,
         downloadURL: serverStreamUrl,
         thumbnailUrl: effectiveThumbnail,
         caption: newPost.caption,
@@ -2035,12 +2088,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       if (isVideo && onCaptureVideo && recordedVideoBlob) {
         onCaptureVideo(
           recordedVideoBlob,
-          recordedVideoUrl || mediaUrl,
+          recordedVideoUrl || previewMediaUrl,
           videoThumbnail || undefined,
           effectiveAudioLabel
         );
       } else if (!isVideo && onCapturePhoto && capturedPhotoBlob) {
-        onCapturePhoto(capturedPhotoBlob, capturedPhotoUrl || mediaUrl, capturedPhotoUrl || mediaUrl);
+        onCapturePhoto(capturedPhotoBlob, capturedPhotoUrl || previewMediaUrl, capturedPhotoUrl || previewMediaUrl);
       }
       setIsSharing(false);
       onClose();

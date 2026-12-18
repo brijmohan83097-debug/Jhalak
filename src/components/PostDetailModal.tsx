@@ -30,7 +30,11 @@ import {
 import { safeEncodeURIComponent } from '../utils/safeEncoding';
 import { auth } from '../services/firebase';
 import { isPostOwnedByUser } from '../utils/ownership';
-import { resolvePlayableMediaUrl } from '../utils/persistentMediaStore';
+import {
+  resolvePlayableMediaUrl,
+  getVideoPlaybackCandidates,
+  getBlobFromIndexedDB,
+} from '../utils/persistentMediaStore';
 
 interface PostDetailModalProps {
   post: Post;
@@ -81,22 +85,35 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   const [selectedMedia, setSelectedMedia] = useState<{ url: string; type: 'image' | 'gif' } | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [videoError, setVideoError] = useState(false);
-  const [resolvedUrl, setResolvedUrl] = useState<string>(post.mediaUrl);
+  const candidateIdxRef = useRef(0);
+  const checkedIdbRef = useRef(false);
+  const [resolvedUrl, setResolvedUrl] = useState<string>(() =>
+    post.mediaType === 'video' ? getVideoPlaybackCandidates(post)[0] : post.mediaUrl
+  );
   const [isPlaying, setIsPlaying] = useState(true);
 
   React.useEffect(() => {
     let active = true;
-    if (post.mediaType === 'video' && post.mediaUrl) {
-      resolvePlayableMediaUrl(post.id, post.mediaUrl).then((url) => {
-        if (active && url) {
+    candidateIdxRef.current = 0;
+    checkedIdbRef.current = false;
+    setVideoError(false);
+    setIsPlaying(true);
+
+    if (post.mediaType === 'video') {
+      const candidates = getVideoPlaybackCandidates(post);
+      setResolvedUrl(candidates[0]);
+      resolvePlayableMediaUrl(post.id, post.downloadURL || post.mediaUrl || '').then((url) => {
+        if (active && url && !candidates.includes(url)) {
           setResolvedUrl(url);
         }
       });
+    } else {
+      setResolvedUrl(post.mediaUrl);
     }
     return () => {
       active = false;
     };
-  }, [post.id, post.mediaUrl, post.mediaType]);
+  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType]);
   const [likedComments, setLikedComments] = useState<Record<string, boolean>>({});
   const [showProductModal, setShowProductModal] = useState(false);
   const [showOptionsMenu, setShowOptionsMenu] = useState(false);
@@ -228,7 +245,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
         {/* Media Side */}
         <div className="relative w-full md:w-3/5 bg-black flex items-center justify-center overflow-hidden aspect-square md:aspect-auto group">
           {post.mediaType === 'video' ? (
-            videoError || (!post.mediaUrl && !post.thumbnailUrl) ? (
+            videoError ? (
               <div
                 className="relative w-full h-full flex items-center justify-center bg-black cursor-pointer"
                 onClick={() => onOpenFullScreen && onOpenFullScreen(post)}
@@ -257,22 +274,13 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             ) : (
               <div className="relative w-full h-full flex items-center justify-center bg-black">
                 {(() => {
-                  const sources = [
-                    post.downloadURL,
-                    post.mediaUrl,
-                    (post as any).videoUrl,
-                    resolvedUrl,
-                  ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-
-                  const cleanId = (post.id || '').replace(/^reel-/, '').replace(/^post-/, '');
-                  const permanentSrc = sources.find((s) =>
-                    s.startsWith('/api/media/') ||
-                    s.startsWith('https://') ||
-                    s.startsWith('http://') ||
-                    s.startsWith('data:video/')
-                  );
-                  const blobSrc = sources.find((s) => s.startsWith('blob:'));
-                  const videoSrc = permanentSrc || blobSrc || (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) || 'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+                  const candidates = getVideoPlaybackCandidates({
+                    id: post.id,
+                    mediaUrl: post.mediaUrl,
+                    videoUrl: (post as any).videoUrl,
+                    downloadURL: post.downloadURL,
+                  });
+                  const videoSrc = resolvedUrl || candidates[0];
 
                   return (
                     <video
@@ -298,7 +306,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                       preload="auto"
                       autoPlay
                       loop
-                      poster={post.thumbnailUrl || ''}
+                      poster={post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:') ? post.thumbnailUrl : ''}
                       className="w-full h-full object-cover cursor-pointer"
                       muted={isMuted}
                       onPlay={() => setIsPlaying(true)}
@@ -311,18 +319,40 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                         }
                       }}
                       onError={async (e) => {
-                        console.warn("Video failed, attempting storage URL fallback", post.downloadURL);
-                        if (post.downloadURL && e.currentTarget.src !== post.downloadURL) {
-                          e.currentTarget.src = post.downloadURL;
+                        const vid = e.currentTarget;
+                        if (!checkedIdbRef.current) {
+                          checkedIdbRef.current = true;
+                          try {
+                            const cachedBlob = await getBlobFromIndexedDB(post.id);
+                            if (cachedBlob) {
+                              const freshUrl = URL.createObjectURL(cachedBlob);
+                              setResolvedUrl(freshUrl);
+                              return;
+                            }
+                          } catch {}
+                        }
+
+                        const list = getVideoPlaybackCandidates({
+                          id: post.id,
+                          mediaUrl: post.mediaUrl,
+                          videoUrl: (post as any).videoUrl,
+                          downloadURL: post.downloadURL,
+                        });
+                        let nextIdx = candidateIdxRef.current + 1;
+                        let nextUrl = '';
+                        while (nextIdx < list.length) {
+                          const candidate = list[nextIdx];
+                          if (candidate && candidate !== vid.getAttribute('src') && candidate !== resolvedUrl) {
+                            nextUrl = candidate;
+                            break;
+                          }
+                          nextIdx += 1;
+                        }
+                        if (nextUrl) {
+                          candidateIdxRef.current = nextIdx;
+                          setResolvedUrl(nextUrl);
                           return;
                         }
-                        try {
-                          const restored = await resolvePlayableMediaUrl(post.id, post.mediaUrl);
-                          if (restored && restored !== resolvedUrl) {
-                            setResolvedUrl(restored);
-                            return;
-                          }
-                        } catch {}
                         setVideoError(true);
                       }}
                       onClick={togglePlayPause}

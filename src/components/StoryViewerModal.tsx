@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { X, ChevronLeft, ChevronRight, Play, Pause, Heart, Send, Volume2, VolumeX } from 'lucide-react';
 import { StoryGroup } from '../types';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
+import { getVideoPlaybackCandidates } from '../utils/persistentMediaStore';
 
 interface StoryViewerModalProps {
   stories: StoryGroup[];
@@ -31,8 +32,19 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
   const currentSlideIdxRef = useRef(currentSlideIdx);
   const storiesRef = useRef(stories);
 
+  const storyVideoRef = useRef<HTMLVideoElement | null>(null);
+  const storyVideoCandidateIdxRef = useRef(0);
+
   useEffect(() => {
     isPausedRef.current = isPaused;
+    const vid = storyVideoRef.current;
+    if (vid) {
+      if (isPaused) {
+        try { vid.pause(); } catch {}
+      } else {
+        vid.play().catch(() => {});
+      }
+    }
   }, [isPaused]);
 
   useEffect(() => {
@@ -263,12 +275,63 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
           onTouchStart={() => setIsPaused(true)}
           onTouchEnd={() => setIsPaused(false)}
         >
-          <img
-            src={currentSlide.mediaUrl}
-            alt={currentSlide.caption || 'Story media'}
-            className="w-full h-full object-cover select-none"
-            draggable={false}
-          />
+          {(() => {
+            const isVideoSlide =
+              currentSlide.mediaType === 'video' ||
+              /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(currentSlide.mediaUrl || '');
+
+            if (isVideoSlide) {
+              const videoCandidates = getVideoPlaybackCandidates({
+                id: currentSlide.id,
+                mediaUrl: currentSlide.mediaUrl,
+              });
+              const src = videoCandidates[0];
+              return (
+                <video
+                  key={currentSlide.id}
+                  ref={(el) => {
+                    storyVideoRef.current = el;
+                    storyVideoCandidateIdxRef.current = 0;
+                    if (el) {
+                      el.muted = isMuted;
+                      if (!isPaused) {
+                        el.play().catch(() => {
+                          el.muted = true;
+                          el.play().catch(() => {});
+                        });
+                      }
+                    }
+                  }}
+                  src={src}
+                  playsInline
+                  webkit-playsinline="true"
+                  autoPlay
+                  loop
+                  muted={isMuted}
+                  className="w-full h-full object-cover select-none"
+                  onError={(e) => {
+                    const vid = e.currentTarget;
+                    const nextIdx = storyVideoCandidateIdxRef.current + 1;
+                    if (nextIdx < videoCandidates.length) {
+                      storyVideoCandidateIdxRef.current = nextIdx;
+                      vid.src = videoCandidates[nextIdx];
+                      vid.load();
+                      if (!isPaused) vid.play().catch(() => {});
+                    }
+                  }}
+                />
+              );
+            }
+
+            return (
+              <img
+                src={currentSlide.mediaUrl}
+                alt={currentSlide.caption || 'Story media'}
+                className="w-full h-full object-cover select-none"
+                draggable={false}
+              />
+            );
+          })()}
 
           {/* Left tap area */}
           <div

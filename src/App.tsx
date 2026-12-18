@@ -64,6 +64,8 @@ import {
   addCommentToFirestore,
   toggleFollowUserInFirestore,
   loadFollowedUsersFromFirestore,
+  subscribeToFollowersList,
+  subscribeToFollowingList,
   createNotificationInFirestore,
   fetchUserNotificationsFromFirestore,
   logOutFirebase,
@@ -76,7 +78,12 @@ import {
 import { ADMIN_EMAIL, isSuperAdmin } from './constants/admin';
 import { isPostOwnedByUser, isSameUserProfile } from './utils/ownership';
 import { pauseAllMedia } from './utils/mediaCoordinator';
-import { getActiveMediaBlobUrl, deleteMediaFromIndexedDB } from './utils/persistentMediaStore';
+import {
+  getActiveMediaBlobUrl,
+  deleteMediaFromIndexedDB,
+  sanitizeCrossUserPostUrls,
+  normalizePlayableUrl,
+} from './utils/persistentMediaStore';
 
 const getCanonicalMediaId = (id?: string): string =>
   String(id || '').replace(/^(?:reel|post)-/i, '').trim();
@@ -204,31 +211,34 @@ export default function App() {
     'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
   const ensurePermanentPostOnReload = (p: Post): Post => {
-    let mediaUrl = p.mediaUrl || '';
-    let downloadURL = p.downloadURL || '';
-    let thumb = p.thumbnailUrl || '';
+    const sanitized = sanitizeCrossUserPostUrls(p);
+    let mediaUrl = sanitized.mediaUrl || '';
+    let downloadURL = sanitized.downloadURL || '';
+    let thumb = sanitized.thumbnailUrl || '';
 
-    if (p.mediaType === 'video') {
-      const cleanId = p.id.replace(/^reel-/, '').replace(/^post-/, '');
-      if (mediaUrl.startsWith('blob:') || !mediaUrl) {
+    if (sanitized.mediaType === 'video') {
+      const cleanId = sanitized.id.replace(/^reel-/, '').replace(/^post-/, '');
+      const defaultExt = sanitized.id.includes('cam-') ? 'webm' : 'mp4';
+      const defaultFilename = cleanId.startsWith('cam-') ? `${cleanId}.${defaultExt}` : `post-${cleanId}.${defaultExt}`;
+      if (!mediaUrl || (mediaUrl.startsWith('blob:') && !getActiveMediaBlobUrl(sanitized.id))) {
         if (downloadURL && !downloadURL.startsWith('blob:')) {
           mediaUrl = downloadURL;
-        } else {
-          mediaUrl = `/api/media/post-${cleanId}.mp4`;
+        } else if (cleanId) {
+          mediaUrl = `/api/media/${defaultFilename}`;
         }
       }
-      if (!downloadURL || downloadURL.startsWith('blob:')) {
+      if (!downloadURL || (downloadURL.startsWith('blob:') && !getActiveMediaBlobUrl(sanitized.id))) {
         downloadURL = mediaUrl;
       }
     } else {
       // Photo / image post: ensure persistent data URL or image path so it never turns black
-      if (mediaUrl.startsWith('blob:') || !mediaUrl) {
+      if (!mediaUrl || (mediaUrl.startsWith('blob:') && !getActiveMediaBlobUrl(sanitized.id))) {
         if (downloadURL && !downloadURL.startsWith('blob:')) {
           mediaUrl = downloadURL;
         } else if (thumb && !thumb.startsWith('blob:')) {
           mediaUrl = thumb;
         } else {
-          mediaUrl = createPhotoFallbackDataUrl(p.caption || 'Photo Post 📸');
+          mediaUrl = createPhotoFallbackDataUrl(sanitized.caption || 'Photo Post 📸');
         }
       }
       if (!downloadURL || downloadURL.startsWith('blob:')) {
@@ -240,7 +250,7 @@ export default function App() {
     }
 
     return {
-      ...p,
+      ...sanitized,
       mediaUrl,
       downloadURL,
       thumbnailUrl: thumb,
@@ -248,25 +258,28 @@ export default function App() {
   };
 
   const ensurePermanentReelOnReload = (r: Reel): Reel => {
-    let videoUrl = r.videoUrl || '';
-    let downloadURL = r.downloadURL || '';
-    let thumb = r.thumbnailUrl || '';
+    const sanitized = sanitizeCrossUserPostUrls(r);
+    let videoUrl = sanitized.videoUrl || '';
+    let downloadURL = sanitized.downloadURL || '';
+    const thumb = sanitized.thumbnailUrl || '';
 
-    const cleanId = r.id.replace(/^reel-/, '').replace(/^post-/, '');
-    if (videoUrl.startsWith('blob:') || !videoUrl) {
+    const cleanId = sanitized.id.replace(/^reel-/, '').replace(/^post-/, '');
+    const defaultExt = sanitized.id.includes('cam-') ? 'webm' : 'mp4';
+    const defaultFilename = cleanId.startsWith('cam-') ? `${cleanId}.${defaultExt}` : `post-${cleanId}.${defaultExt}`;
+    if (!videoUrl || (videoUrl.startsWith('blob:') && !getActiveMediaBlobUrl(sanitized.id))) {
       if (downloadURL && !downloadURL.startsWith('blob:')) {
         videoUrl = downloadURL;
-      } else {
-        videoUrl = `/api/media/post-${cleanId}.mp4`;
+      } else if (cleanId) {
+        videoUrl = `/api/media/${defaultFilename}`;
       }
     }
 
-    if (!downloadURL || downloadURL.startsWith('blob:')) {
+    if (!downloadURL || (downloadURL.startsWith('blob:') && !getActiveMediaBlobUrl(sanitized.id))) {
       downloadURL = videoUrl;
     }
 
     return {
-      ...r,
+      ...sanitized,
       videoUrl,
       downloadURL,
       thumbnailUrl: thumb,
@@ -507,7 +520,9 @@ export default function App() {
 
     const currentlyFollowing = Boolean(
       followedUsers[cleanTarget] ||
+        followedUsers[cleanTarget.toLowerCase()] ||
         followedUsers[`@${cleanTarget}`] ||
+        followedUsers[`@${cleanTarget.toLowerCase()}`] ||
         (targetUserId && followedUsers[targetUserId])
     );
     const nextFollowing = !currentlyFollowing;
@@ -516,7 +531,9 @@ export default function App() {
       const updated = {
         ...prev,
         [cleanTarget]: nextFollowing,
+        [cleanTarget.toLowerCase()]: nextFollowing,
         [`@${cleanTarget}`]: nextFollowing,
+        [`@${cleanTarget.toLowerCase()}`]: nextFollowing,
       };
       if (targetUserId) {
         updated[targetUserId] = nextFollowing;
@@ -527,13 +544,51 @@ export default function App() {
       return updated;
     });
 
+    // Optimistically sync currentUser.followingCount
+    setCurrentUser((prev) => {
+      const nextCount = Math.max(0, (prev.followingCount || 0) + (nextFollowing ? 1 : -1));
+      const updatedUser = { ...prev, followingCount: nextCount };
+      try {
+        safeSetItem('ig_current_user', JSON.stringify(updatedUser));
+      } catch {}
+      return updatedUser;
+    });
+
+    // Optimistically sync selectedProfileUser counts if viewing target or self
+    setSelectedProfileUser((prev) => {
+      if (!prev) return prev;
+      const prevClean = (prev.username || '').replace(/^@/, '').trim().toLowerCase();
+      const targetLower = cleanTarget.toLowerCase();
+      const isTargetProfile =
+        (targetUserId && prev.id === targetUserId) || (targetLower && prevClean === targetLower);
+      if (isTargetProfile) {
+        return {
+          ...prev,
+          followersCount: Math.max(0, (prev.followersCount || 0) + (nextFollowing ? 1 : -1)),
+        };
+      }
+      if (prev.id === currentUser.id) {
+        return {
+          ...prev,
+          followingCount: Math.max(0, (prev.followingCount || 0) + (nextFollowing ? 1 : -1)),
+        };
+      }
+      return prev;
+    });
+
     // Save follow state directly to Firestore
     toggleFollowUserInFirestore(
       currentUser.id,
       currentUser.username,
       cleanTarget,
       targetUserId,
-      nextFollowing
+      nextFollowing,
+      {
+        name: currentUser.name,
+        avatar: currentUser.avatar,
+        bio: currentUser.bio,
+        isVerified: currentUser.isVerified,
+      }
     ).catch(() => {});
 
     // Send real Firestore notification if following
@@ -552,6 +607,70 @@ export default function App() {
 
     showToast(nextFollowing ? `Following @${cleanTarget} ✨` : `Unfollowed @${cleanTarget}`);
   };
+
+  // Real-time sync for currentUser's Followers & Following lists and counts with Firestore
+  useEffect(() => {
+    if (!currentUser.id || currentUser.id === 'user-me' || currentUser.id.startsWith('guest')) {
+      return;
+    }
+
+    const unsubFollowing = subscribeToFollowingList(
+      currentUser.id,
+      (followingUsers) => {
+        const syncedMap: Record<string, boolean> = {};
+        followingUsers.forEach((u) => {
+          const clean = (u.username || '').replace(/^@/, '').trim();
+          if (clean) {
+            syncedMap[clean] = true;
+            syncedMap[clean.toLowerCase()] = true;
+            syncedMap[`@${clean}`] = true;
+            syncedMap[`@${clean.toLowerCase()}`] = true;
+          }
+          if (u.id) syncedMap[u.id] = true;
+        });
+
+        setFollowedUsers(syncedMap);
+        try {
+          localStorage.setItem('ig_followed_users', JSON.stringify(syncedMap));
+          localStorage.setItem(`ig_following_${currentUser.id}`, JSON.stringify(syncedMap));
+        } catch {}
+
+        setCurrentUser((prev) => {
+          if (prev.id !== currentUser.id || prev.followingCount === followingUsers.length) {
+            return prev;
+          }
+          const updatedUser = { ...prev, followingCount: followingUsers.length };
+          try {
+            safeSetItem('ig_current_user', JSON.stringify(updatedUser));
+          } catch {}
+          return updatedUser;
+        });
+      },
+      currentUser.username
+    );
+
+    const unsubFollowers = subscribeToFollowersList(
+      currentUser.id,
+      (followerUsers) => {
+        setCurrentUser((prev) => {
+          if (prev.id !== currentUser.id || prev.followersCount === followerUsers.length) {
+            return prev;
+          }
+          const updatedUser = { ...prev, followersCount: followerUsers.length };
+          try {
+            safeSetItem('ig_current_user', JSON.stringify(updatedUser));
+          } catch {}
+          return updatedUser;
+        });
+      },
+      currentUser.username
+    );
+
+    return () => {
+      unsubFollowing();
+      unsubFollowers();
+    };
+  }, [currentUser.id, currentUser.username]);
 
   const t = translations[currentLanguage];
 
@@ -843,7 +962,8 @@ export default function App() {
     }
 
     const postMap = new Map<string, Post>();
-    realLive.forEach((lp) => {
+    realLive.forEach((rawLp) => {
+      const lp = ensurePermanentPostOnReload(rawLp);
       const cleanId = lp.id.replace(/^reel-/, '');
       const isLiked = Boolean(
         (currentUser?.id && lp.likedBy?.includes(currentUser.id)) ||
@@ -888,8 +1008,9 @@ export default function App() {
       });
     });
 
-    localUploads.forEach((up) => {
-      if (!up || !up.id || moderationService.isPermanentlyDeleted(up.id)) return;
+    localUploads.forEach((rawUp) => {
+      if (!rawUp || !rawUp.id || moderationService.isPermanentlyDeleted(rawUp.id)) return;
+      const up = ensurePermanentPostOnReload(rawUp);
       const cleanId = getCanonicalMediaId(up.id);
       const alreadyExists = Array.from(postMap.values()).some((p) => isSameMediaId(p.id, up.id));
       if (!alreadyExists) {
@@ -987,7 +1108,8 @@ export default function App() {
     const FALLBACK_URL =
       'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
-    const addReelIfUnique = (r: Reel) => {
+    const addReelIfUnique = (rawReel: Reel) => {
+      const r = ensurePermanentReelOnReload(rawReel);
       if (!r || !r.id || moderationService.isPermanentlyDeleted(r.id)) return;
       const cleanId = getCanonicalMediaId(r.id);
       const rawId = String(r.id).trim();
@@ -995,11 +1117,23 @@ export default function App() {
 
       const existing = reelMap.get(rawId) || (cleanId ? reelMap.get(cleanId) : undefined);
       if (existing) {
-        // Merge permanent HTTPS cloud URL from Firestore if existing entry only had a blob/relative URL
-        const betterUrl = [r.downloadURL, r.videoUrl].find(
-          (u) => typeof u === 'string' && (u.startsWith('https://') || u.startsWith('http://'))
-        );
-        if (betterUrl && (!existing.downloadURL || !existing.downloadURL.startsWith('http'))) {
+        // Merge permanent HTTPS cloud/server URL from Firestore if existing entry only had a blob/relative URL
+        const betterUrl = [r.downloadURL, r.videoUrl]
+          .map((u) => normalizePlayableUrl(u))
+          .find(
+            (u) =>
+              typeof u === 'string' &&
+              !u.startsWith('blob:') &&
+              !u.includes('localhost') &&
+              !u.includes('127.0.0.1') &&
+              (u.startsWith('https://') || u.startsWith('/api/media/'))
+          );
+        if (
+          betterUrl &&
+          (!existing.downloadURL ||
+            existing.downloadURL.startsWith('blob:') ||
+            (!existing.downloadURL.startsWith('https://') && betterUrl.startsWith('https://')))
+        ) {
           existing.downloadURL = betterUrl;
           existing.videoUrl = betterUrl;
         }
@@ -1024,20 +1158,23 @@ export default function App() {
     const finalReels = Array.from(new Set(reelMap.values()))
       .filter((r) => !moderationService.isPermanentlyDeleted(r.id))
       .map((r) => {
-        const cId = getCanonicalMediaId(r.id);
+        const sanitized = ensurePermanentReelOnReload(r);
+        const cId = getCanonicalMediaId(sanitized.id);
         const liked = Boolean(
-          (currentUser?.id && r.likedBy?.includes(currentUser.id)) ||
-          (currentUser?.username && r.likedBy?.includes(currentUser.username)) ||
-          userLikedSet.has(r.id) ||
+          (currentUser?.id && sanitized.likedBy?.includes(currentUser.id)) ||
+          (currentUser?.username && sanitized.likedBy?.includes(currentUser.username)) ||
+          userLikedSet.has(sanitized.id) ||
           userLikedSet.has(cId) ||
-          r.isLiked
+          sanitized.isLiked
         );
         const saved = Boolean(
-          userSavedSet.has(r.id) ||
+          userSavedSet.has(sanitized.id) ||
           userSavedSet.has(cId) ||
-          r.isSaved
+          sanitized.isSaved
         );
-        return liked === r.isLiked && saved === r.isSaved ? r : { ...r, isLiked: liked, isSaved: saved };
+        return liked === sanitized.isLiked && saved === sanitized.isSaved
+          ? sanitized
+          : { ...sanitized, isLiked: liked, isSaved: saved };
       });
     finalReels.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
     setReels(finalReels);
@@ -1221,25 +1358,94 @@ export default function App() {
   // Open Immersive Full-Screen Media Viewer
   const handleOpenFullScreen = (post: Post, postList?: Post[], fromOwnProfile = false) => {
     const list = postList && postList.length > 0 ? postList : sortedFeedPosts;
-    const isVideo = post.mediaType === 'video';
+    const isVideoItem = (item?: Post | null): boolean => {
+      if (!item) return false;
+      if (item.mediaType === 'video') return true;
+      const url = String(item.mediaUrl || item.downloadURL || (item as any).videoUrl || '');
+      return (
+        Boolean((item as any).videoUrl) ||
+        /\.(mp4|webm|mov|m4v|3gp)(\?|$)/i.test(url) ||
+        String(item.id || '').startsWith('reel-')
+      );
+    };
+
+    const normalizeViewerPost = (item: Post, notifyIfFallback = false): Post => {
+      const isVid = isVideoItem(item);
+      if (!isVid) return item;
+
+      const cleanId = getCanonicalMediaId(item.id) || item.id;
+      const rawMedia = String(item.mediaUrl || '').trim();
+      const rawDownload = String(item.downloadURL || '').trim();
+      const rawVideo = String((item as any).videoUrl || '').trim();
+
+      const normMedia = normalizePlayableUrl(rawMedia);
+      const normDownload = normalizePlayableUrl(rawDownload);
+      const normVideo = normalizePlayableUrl(rawVideo);
+
+      const validPermanent = [normDownload, normMedia, normVideo].find(
+        (u) => Boolean(u) && !u.startsWith('blob:')
+      );
+      const fallbackWebm = `/api/media/${cleanId}.webm`;
+      const resolvedUrl = validPermanent || fallbackWebm;
+
+      const mediaMissingOrBlob = !rawMedia || rawMedia.startsWith('blob:');
+      const downloadMissingOrBlob = !rawDownload || rawDownload.startsWith('blob:');
+
+      if (mediaMissingOrBlob || downloadMissingOrBlob) {
+        if (notifyIfFallback) {
+          console.warn('[JhalakReels] Profile/Feed thumbnail missing or blob URL; applying fallback:', {
+            postId: item.id,
+            rawMedia,
+            rawDownload,
+            resolvedUrl,
+          });
+          if (!validPermanent) {
+            showToast('Video URL missing/blob — /api/media fallback se chalu ho raha hai 🎬');
+          }
+        }
+        return {
+          ...item,
+          mediaType: 'video',
+          mediaUrl: mediaMissingOrBlob ? resolvedUrl : normMedia,
+          downloadURL: downloadMissingOrBlob ? resolvedUrl : normDownload,
+        };
+      }
+
+      return item.mediaType === 'video' ? item : { ...item, mediaType: 'video' };
+    };
+
+    const normalizedPost = normalizeViewerPost(post, true);
+    const isVideo = isVideoItem(normalizedPost);
 
     // If opening a video reel, ensure the viewer scrolls seamlessly across all video reels starting at that exact video
     let targetList = list;
     if (isVideo) {
-      const videoItems = list.filter((p) => p.mediaType === 'video');
-      if (videoItems.some((p) => p.id === post.id)) {
+      const videoItems = list.filter((p) => isVideoItem(p));
+      if (videoItems.some((p) => isSameMediaId(p.id, normalizedPost.id))) {
         targetList = videoItems;
       }
     }
 
-    const updatedList = targetList.map((p) =>
-      p.id === post.id ? { ...p, mediaUrl: post.mediaUrl || p.mediaUrl } : p
-    );
-    const finalList = updatedList.some((p) => p.id === post.id) ? updatedList : [post, ...updatedList];
+    const updatedList = targetList.map((p) => {
+      const norm = normalizeViewerPost(p, false);
+      if (isSameMediaId(p.id, normalizedPost.id)) {
+        return {
+          ...norm,
+          mediaUrl: normalizedPost.mediaUrl || norm.mediaUrl,
+          downloadURL: normalizedPost.downloadURL || norm.downloadURL,
+        };
+      }
+      return norm;
+    });
+
+    const matchedTarget = updatedList.find((p) => isSameMediaId(p.id, normalizedPost.id));
+    const finalList = matchedTarget ? updatedList : [normalizedPost, ...updatedList];
+    const initialId = matchedTarget ? matchedTarget.id : normalizedPost.id;
+
     pauseAllMedia();
     setFullScreenViewerState({
       isOpen: true,
-      initialPostId: post.id,
+      initialPostId: initialId,
       posts: finalList,
       fromOwnProfile,
     });
@@ -1248,20 +1454,37 @@ export default function App() {
   // Immediately redirect to full-screen ReelsView for video post
   const handleOpenReelFromPost = (post: Post) => {
     pauseAllMedia();
-    const cleanPostId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-    const activeBlob =
-      getActiveMediaBlobUrl(post.id) ||
-      (post.mediaUrl?.startsWith('blob:') ? post.mediaUrl : null) ||
-      (post.downloadURL?.startsWith('blob:') ? post.downloadURL : null);
+    const cleanPostId = getCanonicalMediaId(post.id) || post.id;
+    const rawDownload = String(post.downloadURL || '').trim();
+    const rawMedia = String(post.mediaUrl || '').trim();
+    const rawVideo = String((post as any).videoUrl || '').trim();
 
-    const cdnUrl =
-      post.mediaUrl && (post.mediaUrl.startsWith('https://') || post.mediaUrl.startsWith('http://') || post.mediaUrl.startsWith('data:video/'))
-        ? post.mediaUrl
-        : post.downloadURL && (post.downloadURL.startsWith('https://') || post.downloadURL.startsWith('http://'))
-        ? post.downloadURL
-        : null;
+    const normDownload = normalizePlayableUrl(rawDownload);
+    const normMedia = normalizePlayableUrl(rawMedia);
+    const normVideo = normalizePlayableUrl(rawVideo);
 
-    const cleanMediaUrl = activeBlob || cdnUrl || post.mediaUrl || `/api/media/post-${cleanPostId}.mp4`;
+    const validPermanent = [normDownload, normMedia, normVideo].find(
+      (u) => Boolean(u) && !u.startsWith('blob:')
+    );
+    const fallbackWebm = `/api/media/${cleanPostId}.webm`;
+    const permanentUrl = validPermanent || fallbackWebm;
+
+    if (
+      !rawMedia ||
+      rawMedia.startsWith('blob:') ||
+      !rawDownload ||
+      rawDownload.startsWith('blob:')
+    ) {
+      console.warn('[JhalakReels] handleOpenReelFromPost fallback applied:', {
+        postId: post.id,
+        rawMedia,
+        rawDownload,
+        permanentUrl,
+      });
+      if (!validPermanent) {
+        showToast('Video URL missing/blob — /api/media fallback se chalu ho raha hai 🎬');
+      }
+    }
 
     // Check if matching reel exists
     const matchedReel = reels.find(
@@ -1269,21 +1492,26 @@ export default function App() {
         r.id === post.id ||
         r.id === `reel-${post.id}` ||
         r.id === `reel-${cleanPostId}` ||
-        (typeof r.id === 'string' && r.id.replace(/^reel-/, '').replace(/^post-/, '') === cleanPostId) ||
-        (post.mediaUrl && (r.videoUrl === post.mediaUrl || r.downloadURL === post.mediaUrl))
+        (typeof r.id === 'string' && getCanonicalMediaId(r.id) === cleanPostId) ||
+        (permanentUrl && (r.videoUrl === permanentUrl || r.downloadURL === permanentUrl))
     );
 
     const activeReelId = matchedReel ? matchedReel.id : (post.id.startsWith('reel-') ? post.id : `reel-${cleanPostId}`);
 
     if (matchedReel) {
-      if (activeBlob || cdnUrl) {
+      if (
+        !matchedReel.videoUrl ||
+        matchedReel.videoUrl.startsWith('blob:') ||
+        !matchedReel.downloadURL ||
+        matchedReel.downloadURL.startsWith('blob:')
+      ) {
         setReels((prev) =>
           prev.map((r) =>
             r.id === matchedReel.id
               ? {
                   ...r,
-                  videoUrl: activeBlob || cdnUrl || r.videoUrl,
-                  downloadURL: cdnUrl || r.downloadURL,
+                  videoUrl: permanentUrl,
+                  downloadURL: normDownload && !normDownload.startsWith('blob:') ? normDownload : permanentUrl,
                 }
               : r
           )
@@ -1295,9 +1523,9 @@ export default function App() {
         userId: post.userId || currentUser.id,
         username: post.username || currentUser.username,
         userAvatar: post.userAvatar || currentUser.avatar,
-        videoUrl: cleanMediaUrl,
-        downloadURL: post.downloadURL || cleanMediaUrl,
-        thumbnailUrl: post.thumbnailUrl,
+        videoUrl: permanentUrl,
+        downloadURL: normDownload && !normDownload.startsWith('blob:') ? normDownload : permanentUrl,
+        thumbnailUrl: post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:') ? post.thumbnailUrl : '',
         caption: post.caption || '',
         category: post.category || 'Vlogging',
         audioTitle: post.audioTitle || 'Original Audio',
@@ -2482,15 +2710,22 @@ export default function App() {
     const now = Date.now();
     const inferredCat = newPost.category || inferCategory(newPost);
 
-    // Ensure mediaUrl is valid and persistent (never empty or black)
+    // Ensure mediaUrl & downloadURL are valid and never write a dead blob: or localhost URL to Firestore
+    const cleanMediaId = newPost.id.replace(/^reel-/, '').replace(/^post-/, '');
+    const defaultExt = newPost.id.includes('cam-') ? 'webm' : 'mp4';
+    const defaultFilename = cleanMediaId.startsWith('cam-')
+      ? `${cleanMediaId}.${defaultExt}`
+      : `post-${cleanMediaId}.${defaultExt}`;
+    const normDownload = normalizePlayableUrl(newPost.downloadURL);
+    const normMedia = normalizePlayableUrl(newPost.mediaUrl);
+    const permanentStreamUrl =
+      [normDownload, normMedia].find((u) => Boolean(u) && !u.startsWith('blob:')) ||
+      (newPost.mediaType === 'video' ? `/api/media/${defaultFilename}` : '');
+
     const validMediaUrl =
-      (newPost.mediaUrl && newPost.mediaUrl.trim().length > 0)
-        ? newPost.mediaUrl
-        : (newPost.downloadURL && newPost.downloadURL.trim().length > 0)
-        ? newPost.downloadURL
-        : (newPost.thumbnailUrl && newPost.thumbnailUrl.trim().length > 0)
-        ? newPost.thumbnailUrl
-        : createPhotoFallbackDataUrl(newPost.caption || 'Jhalak Post 📸');
+      permanentStreamUrl ||
+      (newPost.thumbnailUrl && !newPost.thumbnailUrl.startsWith('blob:') ? newPost.thumbnailUrl : '') ||
+      createPhotoFallbackDataUrl(newPost.caption || 'Jhalak Post 📸');
 
     // 1. Tag post with currentUser's unique credentials
     const stampedPost: Post = {
@@ -2503,8 +2738,14 @@ export default function App() {
       userAvatar: currentUser.avatar,
       isVerified: currentUser.isVerified,
       mediaUrl: validMediaUrl,
-      downloadURL: newPost.downloadURL || validMediaUrl,
-      thumbnailUrl: newPost.thumbnailUrl || validMediaUrl,
+      downloadURL:
+        normDownload && !normDownload.startsWith('blob:') ? normDownload : validMediaUrl,
+      thumbnailUrl:
+        newPost.thumbnailUrl && !newPost.thumbnailUrl.startsWith('blob:')
+          ? newPost.thumbnailUrl
+          : newPost.mediaType === 'video'
+          ? ''
+          : validMediaUrl,
       createdAt: newPost.createdAt || now,
       createdAtIso: newPost.createdAtIso || new Date(newPost.createdAt || now).toISOString(),
       timestamp: 'Just now',
@@ -2598,6 +2839,9 @@ export default function App() {
       const stampedReel: Reel = {
         ...effectiveReel,
         id: stampedPost.id,
+        videoUrl: stampedPost.mediaUrl,
+        downloadURL: stampedPost.downloadURL || stampedPost.mediaUrl,
+        thumbnailUrl: stampedPost.thumbnailUrl,
         userId: currentUser.id,
         authorId: currentUser.id,
         creatorId: currentUser.id,
@@ -3359,8 +3603,8 @@ export default function App() {
       avatar: avatar,
       bio: matchingFromList?.bio || `Creator on Jhalak ✨ Bhojpuri & Hindi Reels | @${cleanUsername}`,
       postsCount: matchingFromList?.postsCount || 0,
-      followersCount: matchingFromList?.followersCount ?? 1420,
-      followingCount: matchingFromList?.followingCount ?? 88,
+      followersCount: matchingFromList?.followersCount ?? 0,
+      followingCount: matchingFromList?.followingCount ?? 0,
       isVerified: isVerified,
     };
 
@@ -3507,6 +3751,7 @@ export default function App() {
               isVerified: r.isVerified,
               location: r.location,
               mediaUrl: r.videoUrl,
+              downloadURL: r.downloadURL || r.videoUrl,
               thumbnailUrl: r.thumbnailUrl || r.videoUrl,
               mediaType: 'video',
               caption: r.caption,
@@ -3666,7 +3911,7 @@ export default function App() {
 
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none">
+        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-[150] bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none">
           {toastMessage}
         </div>
       )}
@@ -3955,17 +4200,26 @@ export default function App() {
               savedPosts={savedPosts}
               onOpenEditProfile={() => setIsEditProfileOpen(true)}
               onOpenSettings={() => setIsSettingsModalOpen(true)}
-              onSelectPost={(p) => {
+              onSelectPost={(p, contextList) => {
                 const isOwnItem = isPostOwnedByUser(
                   p,
                   currentUser,
                   auth.currentUser?.uid,
                   auth.currentUser?.email
                 );
-                if (p.mediaType === 'video' && !isOwnItem) {
+                const isVid =
+                  p.mediaType === 'video' ||
+                  Boolean((p as any).videoUrl) ||
+                  /\.(mp4|webm|mov|m4v|3gp)(\?|$)/i.test(p.mediaUrl || p.downloadURL || '') ||
+                  String(p.id || '').startsWith('reel-');
+                const fallbackList =
+                  contextList && contextList.length > 0
+                    ? contextList
+                    : [...userPosts, ...savedPosts];
+                if (isVid && !isOwnItem) {
                   handleOpenReelFromPost(p);
                 } else {
-                  handleOpenFullScreen(p, [...userPosts, ...savedPosts], true);
+                  handleOpenFullScreen(p, fallbackList, isOwnItem);
                 }
               }}
               onDeletePost={(postId) => handleDeletePost(postId, { source: 'profile' })}
@@ -4070,32 +4324,39 @@ export default function App() {
 
       {/* MODAL: Full-Screen Media Viewer (Reels / TikTok Vertical Scroll) */}
       {fullScreenViewerState && fullScreenViewerState.isOpen && (
-        <FullScreenMediaViewer
-          posts={fullScreenViewerState.posts}
-          initialPostId={fullScreenViewerState.initialPostId}
-          currentUser={currentUser}
-          onClose={() => setFullScreenViewerState(null)}
-          onToggleLike={handleToggleLike}
-          onToggleSave={handleToggleSave}
-          onAddComment={handleAddComment}
-          onShare={(p) => setSharePost(p)}
-          onViewUser={handleViewUser}
-          onReportPost={(p) => {
-            setFullScreenViewerState(null);
-            handleQuickReportPost(p);
-          }}
-          onBlockUser={(u) => {
-            setFullScreenViewerState(null);
-            handleUserBlocked(u);
-          }}
-          canDelete={Boolean(fullScreenViewerState.fromOwnProfile)}
-          onDeletePost={
-            fullScreenViewerState.fromOwnProfile
-              ? (postId) => handleDeletePost(postId, { source: 'profile' })
-              : undefined
-          }
-          onUpdatePostPrivacy={handleUpdatePostPrivacy}
-        />
+        <ErrorBoundary
+          compact
+          fallbackTitle="Video Player"
+          onReset={() => setFullScreenViewerState(null)}
+        >
+          <FullScreenMediaViewer
+            posts={fullScreenViewerState.posts}
+            initialPostId={fullScreenViewerState.initialPostId}
+            currentUser={currentUser}
+            onClose={() => setFullScreenViewerState(null)}
+            onToggleLike={handleToggleLike}
+            onToggleSave={handleToggleSave}
+            onAddComment={handleAddComment}
+            onShare={(p) => setSharePost(p)}
+            onViewUser={handleViewUser}
+            onReportPost={(p) => {
+              setFullScreenViewerState(null);
+              handleQuickReportPost(p);
+            }}
+            onBlockUser={(u) => {
+              setFullScreenViewerState(null);
+              handleUserBlocked(u);
+            }}
+            canDelete={Boolean(fullScreenViewerState.fromOwnProfile)}
+            onDeletePost={
+              fullScreenViewerState.fromOwnProfile
+                ? (postId) => handleDeletePost(postId, { source: 'profile' })
+                : undefined
+            }
+            onUpdatePostPrivacy={handleUpdatePostPrivacy}
+            onShowToast={showToast}
+          />
+        </ErrorBoundary>
       )}
 
       {/* MODAL 4: Share Modal */}
@@ -4457,12 +4718,21 @@ export default function App() {
                   savedPosts={[]}
                   onOpenEditProfile={() => setIsEditProfileOpen(true)}
                   onOpenSettings={() => setIsSettingsModalOpen(true)}
-                  onSelectPost={(p) => {
-                    if (p.mediaType === 'video' && !isSelf) {
+                  onSelectPost={(p, contextList) => {
+                    const isVid =
+                      p.mediaType === 'video' ||
+                      Boolean((p as any).videoUrl) ||
+                      /\.(mp4|webm|mov|m4v|3gp)(\?|$)/i.test(p.mediaUrl || p.downloadURL || '') ||
+                      String(p.id || '').startsWith('reel-');
+                    const fallbackList =
+                      contextList && contextList.length > 0
+                        ? contextList
+                        : selectedUserPosts;
+                    if (isVid && !isSelf) {
                       setSelectedProfileUser(null);
                       handleOpenReelFromPost(p);
                     } else {
-                      handleOpenFullScreen(p, selectedUserPosts, isSelf);
+                      handleOpenFullScreen(p, fallbackList, isSelf);
                     }
                   }}
                   onOpenStoryModal={() => {

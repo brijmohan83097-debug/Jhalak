@@ -22,6 +22,7 @@ import {
   realAudioPlayer,
 } from '../services/audioApiService';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
+import { getVideoPlaybackCandidates } from '../utils/persistentMediaStore';
 
 interface AudioDetailSheetProps {
   isOpen: boolean;
@@ -210,10 +211,14 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
       matchingReels.find((r) => r.audioUrl)?.audioUrl ||
       '';
 
-    const reelVideoFallback =
-      matchingReels.find((r) => r.downloadURL || r.videoUrl)?.downloadURL ||
-      matchingReels.find((r) => r.videoUrl)?.videoUrl ||
-      '';
+    const firstReelWithVideo = matchingReels.find((r) => r.downloadURL || r.videoUrl);
+    const reelVideoFallback = firstReelWithVideo
+      ? getVideoPlaybackCandidates({
+          id: firstReelWithVideo.id,
+          videoUrl: firstReelWithVideo.videoUrl,
+          downloadURL: firstReelWithVideo.downloadURL,
+        })[0]
+      : '';
 
     return {
       url: directAudioUrl || reelVideoFallback,
@@ -663,7 +668,12 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
                   const isCurrent = reel.id === currentReelId;
                   const viewsCount = reelViewsMap[reel.id] ?? reel.viewsCount ?? 0;
                   const hasThumbImg = isImageUrl(reel.thumbnailUrl);
-                  const videoThumbSrc = reel.downloadURL || reel.videoUrl || '';
+                  const videoCandidates = getVideoPlaybackCandidates({
+                    id: reel.id,
+                    videoUrl: reel.videoUrl,
+                    downloadURL: reel.downloadURL,
+                  });
+                  const videoThumbSrc = videoCandidates[0] || '';
 
                   return (
                     <button
@@ -698,6 +708,16 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
                           playsInline
                           preload="metadata"
                           poster={reel.userAvatar}
+                          onError={(e) => {
+                            const vid = e.currentTarget;
+                            const currIdx = Number(vid.dataset.candidateIdx || '0');
+                            const nextIdx = currIdx + 1;
+                            if (nextIdx < videoCandidates.length) {
+                              vid.dataset.candidateIdx = String(nextIdx);
+                              vid.src = `${videoCandidates[nextIdx]}#t=0.1`;
+                              vid.load();
+                            }
+                          }}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 pointer-events-none"
                         />
                       ) : (

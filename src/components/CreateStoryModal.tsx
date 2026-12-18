@@ -323,6 +323,8 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
     uploadAbortRef.current = abortCtrl;
     const storyId = `story-${Date.now()}`;
     const ext = mediaType === 'video' ? (pendingFile?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
+    const storyStreamUrl =
+      mediaUrl && !mediaUrl.startsWith('blob:') ? mediaUrl : `/api/media/${storyId}.${ext}`;
 
     try {
       const storyPostShell: Post = {
@@ -330,9 +332,9 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
         userId: currentUser?.id || 'me',
         username: currentUser?.username || 'creator',
         userAvatar: currentUser?.avatar || '',
-        mediaUrl,
-        downloadURL: mediaUrl,
-        thumbnailUrl: mediaUrl,
+        mediaUrl: storyStreamUrl,
+        downloadURL: storyStreamUrl,
+        thumbnailUrl: mediaUrl && !mediaUrl.startsWith('blob:') ? mediaUrl : '',
         mediaType,
         caption: caption.trim() || 'Story',
         tags: [],
@@ -371,7 +373,10 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
         return;
       }
 
-      const finalMediaUrl = result.mediaUrl || mediaUrl;
+      const finalMediaUrl =
+        result.mediaUrl && !result.mediaUrl.startsWith('blob:')
+          ? result.mediaUrl
+          : storyStreamUrl;
       const addFn = onAddStory || onAddSlide;
       if (addFn) {
         addFn(finalMediaUrl, mediaType, caption.trim());

@@ -18,11 +18,13 @@ if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
-// Enable CORS and JSON parsing
+// Enable CORS, Cross-Origin-Resource-Policy, and JSON parsing
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
+  res.header('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS, PUT, DELETE');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization, X-Post-Id, X-Filename, X-Owner-Id');
+  res.header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, Content-Type');
+  res.header('Cross-Origin-Resource-Policy', 'cross-origin');
   if (req.method === 'OPTIONS') {
     res.sendStatus(204);
     return;
@@ -93,10 +95,23 @@ app.post('/api/media/upload', upload.single('media'), (req, res) => {
       } catch {}
     }
 
-    const host = req.get('host') || `localhost:${PORT}`;
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+    const rawForwardedProto = typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : '';
+    const rawForwardedHost = typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+
+    const host = rawForwardedHost || req.get('host') || `localhost:${PORT}`;
+    const isLocalHost = host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('0.0.0.0');
+    const protocol = rawForwardedProto || req.protocol || 'http';
     const relativeUrl = `/api/media/${req.file.filename}`;
-    const absoluteUrl = `${protocol}://${host}${relativeUrl}`;
+
+    let absoluteUrl = `${protocol}://${host}${relativeUrl}`;
+    if (isLocalHost && rawOrigin && (rawOrigin.startsWith('https://') || rawOrigin.startsWith('http://'))) {
+      absoluteUrl = `${rawOrigin.replace(/\/$/, '')}${relativeUrl}`;
+    }
 
     res.json({
       success: true,
@@ -112,25 +127,30 @@ app.post('/api/media/upload', upload.single('media'), (req, res) => {
   }
 });
 
-// API endpoint to stream media with full HTTP 206 Byte Range support (critical for mobile Safari & Chrome)
-app.get('/api/media/:filename', (req, res) => {
+// Shared handler for GET & HEAD /api/media/:filename with full HTTP 206 Byte Range support
+const handleStreamMedia = (req: express.Request, res: express.Response) => {
   try {
-    const rawFilename = path.basename(req.params.filename);
+    const rawFilename = path.basename(req.params.filename || '');
+    if (!rawFilename) {
+      res.status(400).json({ error: 'Invalid filename' });
+      return;
+    }
+
     let filePath = path.resolve(UPLOADS_DIR, rawFilename);
 
-    // If exact file does not exist, look for any matching file in uploads directory by base ID
+    // If exact file does not exist, look for any matching media file in uploads directory by base ID
     if (!fs.existsSync(filePath)) {
       const baseNameWithoutExt = rawFilename.replace(/\.[^/.]+$/, '');
-      const cleanId = baseNameWithoutExt.replace(/^reel-/, '').replace(/^post-/, '');
+      const cleanId = baseNameWithoutExt.replace(/^reel-/i, '').replace(/^post-/i, '');
       try {
         const files = fs.readdirSync(UPLOADS_DIR);
         const match = files.find((f) => {
+          if (f.endsWith('.meta.json')) return false;
           const fClean = f.replace(/\.[^/.]+$/, '');
           return (
             f === rawFilename ||
             fClean === baseNameWithoutExt ||
-            fClean.includes(baseNameWithoutExt) ||
-            (cleanId.length > 3 && fClean.includes(cleanId))
+            (cleanId.length > 3 && (fClean === cleanId || fClean === `post-${cleanId}` || fClean === `reel-${cleanId}` || fClean.includes(cleanId)))
           );
         });
         if (match) {
@@ -140,79 +160,116 @@ app.get('/api/media/:filename', (req, res) => {
     }
 
     if (!fs.existsSync(filePath)) {
-      const isVideoReq =
-        rawFilename.endsWith('.mp4') ||
-        rawFilename.endsWith('.webm') ||
-        rawFilename.endsWith('.mov') ||
-        rawFilename.endsWith('.m4v');
-      if (isVideoReq) {
-        res.redirect(
-          307,
-          'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
-        );
-        return;
-      }
-      res.redirect(307, 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800');
+      res.status(404).json({ error: 'Media file not found on server' });
       return;
     }
 
     const stat = fs.statSync(filePath);
     const fileSize = stat.size;
-    const range = req.headers.range;
+    if (fileSize <= 0) {
+      res.status(404).json({ error: 'Media file is empty' });
+      return;
+    }
 
+    const range = req.headers.range;
     const ext = path.extname(filePath).toLowerCase();
     const mimeTypes: Record<string, string> = {
       '.mp4': 'video/mp4',
       '.webm': 'video/webm',
       '.mov': 'video/quicktime',
       '.m4v': 'video/mp4',
+      '.3gp': 'video/3gpp',
+      '.mkv': 'video/x-matroska',
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
       '.png': 'image/png',
       '.webp': 'image/webp',
+      '.gif': 'image/gif',
     };
     const contentType = mimeTypes[ext] || 'application/octet-stream';
 
-    // Handle range request for smooth, seekable video streaming
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    const commonHeaders: Record<string, string | number> = {
+      'Accept-Ranges': 'bytes',
+      'Content-Type': contentType,
+      'Content-Disposition': 'inline',
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, Content-Type',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    };
 
-      if (start >= fileSize) {
-        res.status(416).send(`Requested range not satisfiable\n${start} >= ${fileSize}`);
+    if (req.method === 'HEAD') {
+      res.writeHead(200, {
+        ...commonHeaders,
+        'Content-Length': fileSize,
+      });
+      res.end();
+      return;
+    }
+
+    // Handle HTTP Byte Range requests for seekable video playback across Chrome, Safari, iOS & Android
+    if (range && typeof range === 'string' && range.startsWith('bytes=')) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      let start = parts[0] ? parseInt(parts[0], 10) : 0;
+      let end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+      // Handle suffix byte range e.g. bytes=-500
+      if (!parts[0] && parts[1]) {
+        const suffixLen = parseInt(parts[1], 10);
+        if (!isNaN(suffixLen) && suffixLen > 0) {
+          start = Math.max(0, fileSize - suffixLen);
+          end = fileSize - 1;
+        }
+      }
+
+      if (isNaN(start) || start < 0) start = 0;
+      if (isNaN(end) || end >= fileSize) end = fileSize - 1;
+
+      if (start >= fileSize || start > end) {
+        res.writeHead(416, {
+          ...commonHeaders,
+          'Content-Range': `bytes */${fileSize}`,
+        });
+        res.end();
         return;
       }
 
       const chunksize = end - start + 1;
       const file = fs.createReadStream(filePath, { start, end });
-      const head = {
+      file.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        }
+      });
+      res.writeHead(206, {
+        ...commonHeaders,
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
         'Content-Length': chunksize,
-        'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'Access-Control-Allow-Origin': '*',
-      };
-
-      res.writeHead(206, head);
+      });
       file.pipe(res);
     } else {
-      const head = {
+      const file = fs.createReadStream(filePath);
+      file.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        }
+      });
+      res.writeHead(200, {
+        ...commonHeaders,
         'Content-Length': fileSize,
-        'Content-Type': contentType,
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'Access-Control-Allow-Origin': '*',
-      };
-      res.writeHead(200, head);
-      fs.createReadStream(filePath).pipe(res);
+      });
+      file.pipe(res);
     }
   } catch (err: any) {
     console.error('[Server] Streaming error:', err);
-    res.status(500).send('Streaming error');
+    if (!res.headersSent) {
+      res.status(500).send('Streaming error');
+    }
   }
-});
+};
+
+app.get('/api/media/:filename', handleStreamMedia);
+app.head('/api/media/:filename', handleStreamMedia);
 
 // API endpoint to delete locally uploaded media files when a post/reel is deleted (owner-verified)
 app.delete('/api/media/:postId', (req, res) => {

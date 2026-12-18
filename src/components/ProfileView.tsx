@@ -28,8 +28,8 @@ import { isSuperAdmin } from '../constants/admin';
 import { moderationService } from '../services/moderationService';
 import {
   auth,
-  loadFollowersListFromFirestore,
-  loadFollowingListFromFirestore,
+  subscribeToFollowersList,
+  subscribeToFollowingList,
   toggleFollowUserInFirestore,
   loadUserPostsFromFirestore,
 } from '../services/firebase';
@@ -38,7 +38,10 @@ import {
   createVideoFallbackDataUrl,
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
-import { deleteMediaFromIndexedDB } from '../utils/persistentMediaStore';
+import {
+  deleteMediaFromIndexedDB,
+  getVideoPlaybackCandidates,
+} from '../utils/persistentMediaStore';
 import { JhalakLogo } from './JhalakLogo';
 
 interface ProfileViewProps {
@@ -55,7 +58,7 @@ interface ProfileViewProps {
   savedPosts: Post[];
   onOpenEditProfile: () => void;
   onOpenSettings: () => void;
-  onSelectPost: (post: Post) => void;
+  onSelectPost: (post: Post, contextList?: Post[]) => void;
   onDeletePost?: (postId: string) => void;
   onUpdatePostPrivacy?: (postId: string, privacy: 'public' | 'private') => void;
   onOpenStoryModal?: () => void;
@@ -93,65 +96,68 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   currentLanguage = 'en',
 }) => {
   const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged'>('posts');
-  // Follower & Following Modal List state
+  // Follower & Following live synced state
   const [activeListModal, setActiveListModal] = useState<'followers' | 'following' | null>(null);
-  const [modalUsers, setModalUsers] = useState<User[]>([]);
-  const [isLoadingModalList, setIsLoadingModalList] = useState(false);
+  const [followersList, setFollowersList] = useState<User[]>([]);
+  const [followingList, setFollowingList] = useState<User[]>([]);
+  const [hasLoadedFollowers, setHasLoadedFollowers] = useState(false);
+  const [hasLoadedFollowing, setHasLoadedFollowing] = useState(false);
   const [listSearchQuery, setListSearchQuery] = useState('');
   const [localFollowedMap, setLocalFollowedMap] = useState<Record<string, boolean>>({});
 
-  // Load followers/following list when modal opens or tab changes
+  // Real-time Firestore subscription for both Followers and Following lists so header counts & modal list always match
   useEffect(() => {
-    if (!activeListModal) {
-      setModalUsers([]);
-      setListSearchQuery('');
+    const targetUserId = user?.id || '';
+    const targetUsername = user?.username || '';
+    if (!targetUserId && !targetUsername) {
+      setFollowersList([]);
+      setFollowingList([]);
+      setHasLoadedFollowers(true);
+      setHasLoadedFollowing(true);
       return;
     }
 
-    let isMounted = true;
-    setIsLoadingModalList(true);
-    setListSearchQuery('');
+    setHasLoadedFollowers(false);
+    setHasLoadedFollowing(false);
 
-    const targetUserId = user?.id || '';
-    const targetUsername = user?.username || '';
+    const unsubFollowers = subscribeToFollowersList(
+      targetUserId,
+      (users) => {
+        setFollowersList(users || []);
+        setHasLoadedFollowers(true);
+      },
+      targetUsername
+    );
 
-    const fetchPromise =
-      activeListModal === 'followers'
-        ? loadFollowersListFromFirestore(targetUserId, targetUsername)
-        : loadFollowingListFromFirestore(targetUserId, targetUsername);
-
-    fetchPromise
-      .then((users) => {
-        if (!isMounted) return;
-        setModalUsers(users || []);
-        // Seed local followed map from parent followedUsers or defaults
-        const initialMap: Record<string, boolean> = {};
-        (users || []).forEach((u) => {
-          const clean = (u.username || '').replace(/^@/, '').toLowerCase().trim();
-          if (followedUsers) {
-            initialMap[u.username] = Boolean(
-              followedUsers[u.username] ||
-                (clean && followedUsers[clean]) ||
-                (clean && followedUsers[`@${clean}`]) ||
-                (u.id && followedUsers[u.id])
-            );
-          } else if (activeListModal === 'following' && isOwnProfile) {
-            initialMap[u.username] = true;
-          }
-        });
-        setLocalFollowedMap((prev) => ({ ...prev, ...initialMap }));
-      })
-      .catch((err) => {
-        console.warn('Error loading followers/following list:', err);
-      })
-      .finally(() => {
-        if (isMounted) setIsLoadingModalList(false);
-      });
+    const unsubFollowing = subscribeToFollowingList(
+      targetUserId,
+      (users) => {
+        setFollowingList(users || []);
+        setHasLoadedFollowing(true);
+      },
+      targetUsername
+    );
 
     return () => {
-      isMounted = false;
+      unsubFollowers();
+      unsubFollowing();
     };
-  }, [activeListModal, user?.id, user?.username, isOwnProfile, followedUsers]);
+  }, [user?.id, user?.username]);
+
+  // Reset search when switching/closing modal
+  useEffect(() => {
+    setListSearchQuery('');
+  }, [activeListModal]);
+
+  const modalUsers = React.useMemo(() => {
+    if (activeListModal === 'followers') return followersList;
+    if (activeListModal === 'following') return followingList;
+    return [];
+  }, [activeListModal, followersList, followingList]);
+
+  const isLoadingModalList =
+    (activeListModal === 'followers' && !hasLoadedFollowers) ||
+    (activeListModal === 'following' && !hasLoadedFollowing);
 
   const filteredModalUsers = React.useMemo(() => {
     if (!listSearchQuery.trim()) return modalUsers;
@@ -163,18 +169,42 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   }, [modalUsers, listSearchQuery]);
 
+  const checkIsUserFollowed = React.useCallback(
+    (targetUser: User): boolean => {
+      const rawUname = (targetUser.username || '').trim();
+      const clean = rawUname.replace(/^@/, '').toLowerCase();
+      if (followedUsers) {
+        if (
+          rawUname in followedUsers ||
+          clean in followedUsers ||
+          `@${clean}` in followedUsers ||
+          (targetUser.id && targetUser.id in followedUsers)
+        ) {
+          return Boolean(
+            followedUsers[rawUname] ||
+              (clean && followedUsers[clean]) ||
+              (clean && followedUsers[`@${clean}`]) ||
+              (targetUser.id && followedUsers[targetUser.id])
+          );
+        }
+      }
+      if (rawUname in localFollowedMap || (clean && clean in localFollowedMap)) {
+        return Boolean(localFollowedMap[rawUname] ?? (clean && localFollowedMap[clean]));
+      }
+      if (isOwnProfile) {
+        return followingList.some((fu) => {
+          const fuClean = (fu.username || '').replace(/^@/, '').toLowerCase().trim();
+          return (clean && fuClean === clean) || (targetUser.id && fu.id === targetUser.id);
+        });
+      }
+      return false;
+    },
+    [followedUsers, localFollowedMap, isOwnProfile, followingList]
+  );
+
   const handleToggleFollowInModal = (targetUser: User) => {
     const clean = (targetUser.username || '').replace(/^@/, '').toLowerCase().trim();
-    const isCurrentlyFollowing = Boolean(
-      localFollowedMap[targetUser.username] ??
-        (clean && localFollowedMap[clean]) ??
-        (followedUsers &&
-          (followedUsers[targetUser.username] ||
-            (clean && followedUsers[clean]) ||
-            (clean && followedUsers[`@${clean}`]) ||
-            (targetUser.id && followedUsers[targetUser.id])))
-    );
-
+    const isCurrentlyFollowing = checkIsUserFollowed(targetUser);
     const nextFollowing = !isCurrentlyFollowing;
 
     if (nextFollowing && moderationService.isUserBlocked(clean)) {
@@ -190,6 +220,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ...(targetUser.id ? { [targetUser.id]: nextFollowing } : {}),
     }));
 
+    // Optimistically sync own profile's followingList so Following (N) and list stay identical immediately
+    if (isOwnProfile) {
+      setFollowingList((prev) => {
+        const matchesTarget = (u: User) => {
+          const uClean = (u.username || '').replace(/^@/, '').toLowerCase().trim();
+          return (clean && uClean === clean) || (targetUser.id && u.id === targetUser.id);
+        };
+        if (nextFollowing) {
+          if (prev.some(matchesTarget)) return prev;
+          return [targetUser, ...prev];
+        }
+        return prev.filter((u) => !matchesTarget(u));
+      });
+    }
+
     if (onToggleFollow) {
       onToggleFollow(targetUser.username, targetUser.id);
     } else if (currentUser?.id) {
@@ -198,7 +243,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         currentUser.username || 'creator',
         targetUser.username,
         targetUser.id,
-        nextFollowing
+        nextFollowing,
+        {
+          name: currentUser.name,
+          avatar: currentUser.avatar,
+          bio: currentUser.bio,
+          isVerified: currentUser.isVerified,
+        }
       ).catch(() => {});
     }
 
@@ -481,13 +532,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
 
   const effectivePostsCount = safeResolvedPosts.length;
-  const effectiveFollowersCount =
-    (user?.followersCount || 0) + (!isOwnProfile && isActuallyFollowing ? 1 : 0);
+  const effectiveFollowersCount = hasLoadedFollowers
+    ? followersList.length
+    : Math.max(0, user?.followersCount || 0);
+  const effectiveFollowingCount = hasLoadedFollowing
+    ? followingList.length
+    : Math.max(0, user?.followingCount || 0);
+
+  const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
+
+  const isVideoPost = React.useCallback((p?: Post | null): boolean => {
+    if (!p) return false;
+    if (p.mediaType === 'video') return true;
+    if ((p as any).videoUrl) return true;
+    const candidate = `${p.mediaUrl || ''} ${p.downloadURL || ''}`;
+    if (/\.(mp4|webm|mov|m4v)(\?|$)/i.test(candidate)) return true;
+    return String(p.id || '').startsWith('reel-');
+  }, []);
 
   const videoPosts = React.useMemo(() => {
-    const list = safeResolvedPosts.filter((p) => p.mediaType === 'video');
+    const list = safeResolvedPosts.filter((p) => isVideoPost(p));
     return Array.from(new Map(list.map((p) => [p.id, p])).values());
-  }, [safeResolvedPosts]);
+  }, [safeResolvedPosts, isVideoPost]);
 
   const displayPosts =
     activeTab === 'posts'
@@ -497,6 +563,73 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       : activeTab === 'saved'
       ? safeSavedPosts
       : [];
+
+  const handleThumbnailClick = (clickedPost: Post) => {
+    const isVid = isVideoPost(clickedPost) || activeTab === 'reels' || activeTab === 'videos';
+    const cleanId = String(clickedPost.id || '').replace(/^(?:reel|post)-/i, '').trim() || clickedPost.id;
+    const rawMedia = String(clickedPost.mediaUrl || '').trim();
+    const rawDownload = String(clickedPost.downloadURL || '').trim();
+    const rawVideo = String((clickedPost as any).videoUrl || '').trim();
+
+    const fallbackWebm = `/api/media/${cleanId}.webm`;
+    let normalizedPost: Post = isVid
+      ? { ...clickedPost, mediaType: 'video' }
+      : { ...clickedPost };
+
+    const isMediaMissingOrBlob = !rawMedia || rawMedia.startsWith('blob:');
+    const isDownloadMissingOrBlob = !rawDownload || rawDownload.startsWith('blob:');
+    const isVideoMissingOrBlob = !rawVideo || rawVideo.startsWith('blob:');
+
+    if (isVid && isMediaMissingOrBlob && isDownloadMissingOrBlob && isVideoMissingOrBlob) {
+      console.warn('[ProfileView] Video mediaUrl & downloadURL missing or dead blob:, opening player with fallback:', {
+        postId: clickedPost.id,
+        fallbackWebm,
+        mediaUrl: rawMedia,
+        downloadURL: rawDownload,
+      });
+      setToastMsg('Video URL missing/blob tha — /api/media fallback se chalu ho raha hai 🎬');
+      setTimeout(() => setToastMsg(null), 3000);
+      normalizedPost = {
+        ...normalizedPost,
+        mediaUrl: fallbackWebm,
+        downloadURL: fallbackWebm,
+      };
+    } else if (isVid && (isMediaMissingOrBlob || isDownloadMissingOrBlob)) {
+      const safeUrl =
+        (!isDownloadMissingOrBlob ? rawDownload : '') ||
+        (!isMediaMissingOrBlob ? rawMedia : '') ||
+        (!isVideoMissingOrBlob ? rawVideo : '') ||
+        fallbackWebm;
+      console.warn('[ProfileView] Video URL missing/blob: detected, normalized to playable fallback:', {
+        postId: clickedPost.id,
+        safeUrl,
+      });
+      if (isMediaMissingOrBlob) {
+        setToastMsg('Purana blob/missing URL mila — permanent link se play ho raha hai 🎬');
+        setTimeout(() => setToastMsg(null), 2600);
+      }
+      normalizedPost = {
+        ...normalizedPost,
+        mediaUrl: !isMediaMissingOrBlob ? rawMedia : safeUrl,
+        downloadURL: !isDownloadMissingOrBlob ? rawDownload : safeUrl,
+      };
+    }
+
+    const normalizedContext = (displayPosts || []).map((item) => {
+      if (item.id === normalizedPost.id) return normalizedPost;
+      return isVideoPost(item) && item.mediaType !== 'video'
+        ? { ...item, mediaType: 'video' as const }
+        : item;
+    });
+
+    if (onSelectPost) {
+      onSelectPost(normalizedPost, normalizedContext);
+    } else {
+      console.error('[ProfileView] onSelectPost handler is missing for post:', normalizedPost.id);
+      setToastMsg('Player open karne ke liye handler unavailable hai ⚠️');
+      setTimeout(() => setToastMsg(null), 2600);
+    }
+  };
 
   const handleAddHighlight = () => {
     let title: string | null = null;
@@ -622,7 +755,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 {/* Follow / Following Button */}
                 <button
                   id={`profile-follow-btn-${user?.username}`}
-                  onClick={() => onToggleFollow && onToggleFollow(user.username, user.id)}
+                  onClick={() => {
+                    const nextFollow = !isActuallyFollowing;
+                    if (!isOwnProfile && currentUser?.id) {
+                      const selfClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
+                      setFollowersList((prev) => {
+                        const matchesSelf = (u: User) => {
+                          const uClean = (u.username || '').replace(/^@/, '').toLowerCase().trim();
+                          return (selfClean && uClean === selfClean) || (currentUser.id && u.id === currentUser.id);
+                        };
+                        if (nextFollow) {
+                          if (prev.some(matchesSelf)) return prev;
+                          return [currentUser, ...prev];
+                        }
+                        return prev.filter((u) => !matchesSelf(u));
+                      });
+                    }
+                    if (onToggleFollow) onToggleFollow(user.username, user.id);
+                  }}
                   className={`px-5 py-2 rounded-xl text-xs sm:text-sm font-bold transition active:scale-95 cursor-pointer shadow-sm flex items-center gap-1.5 ${
                     isActuallyFollowing
                       ? 'bg-neutral-100 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-200 border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-200 dark:hover:bg-neutral-700'
@@ -733,7 +883,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               className="text-left hover:opacity-75 transition cursor-pointer group"
             >
               <span className="font-bold text-neutral-900 dark:text-white group-hover:underline">
-                {(user?.followingCount || 0).toLocaleString()}
+                {effectiveFollowingCount.toLocaleString()}
               </span>{' '}
               <span className="text-neutral-500 dark:text-neutral-400">{t.following}</span>
             </button>
@@ -796,7 +946,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           className="cursor-pointer active:scale-95 transition text-center"
         >
           <div className="font-bold text-neutral-900 dark:text-white">
-            {(user?.followingCount || 0).toLocaleString()}
+            {effectiveFollowingCount.toLocaleString()}
           </div>
           <div className="text-xs text-neutral-500">{t.following}</div>
         </button>
@@ -930,16 +1080,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ) : (
         <div className="grid grid-cols-3 gap-1 md:gap-4">
           {(displayPosts || []).map((post, idx) => {
-            // Compute real permanent video URL
-            const cleanPostId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-            const permanentVideoUrl =
-              (post.downloadURL && (post.downloadURL.startsWith('http') || post.downloadURL.startsWith('/api/')))
-                ? post.downloadURL
-                : (post.mediaUrl && (post.mediaUrl.startsWith('http') || post.mediaUrl.startsWith('/api/')))
-                ? post.mediaUrl
-                : ((post as any).videoUrl && ((post as any).videoUrl.startsWith('http') || (post as any).videoUrl.startsWith('/api/')))
-                ? (post as any).videoUrl
-                : (post.downloadURL?.startsWith('blob:') ? post.downloadURL : (post.mediaUrl?.startsWith('blob:') ? post.mediaUrl : `/api/media/post-${cleanPostId}.mp4`));
+            const isVideoItem = isVideoPost(post) || activeTab === 'reels' || activeTab === 'videos';
+            const videoCandidates =
+              isVideoItem
+                ? getVideoPlaybackCandidates({
+                    id: post.id,
+                    mediaUrl: post.mediaUrl,
+                    videoUrl: (post as any).videoUrl,
+                    downloadURL: post.downloadURL,
+                  })
+                : [];
+            const permanentVideoUrl = videoCandidates[0] || '';
 
             // Compute real photo URL, avoiding purple abstract placeholder
             const realPhotoUrl =
@@ -958,27 +1109,36 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 : post.mediaUrl || createPhotoFallbackDataUrl(post.caption);
 
             const hasValidImageThumb =
-              post.thumbnailUrl &&
-              !post.thumbnailUrl.startsWith('blob:') &&
-              !post.thumbnailUrl.endsWith('.mp4') &&
-              !post.thumbnailUrl.includes('sample/ForBiggerBlazes');
+              Boolean(post.thumbnailUrl) &&
+              !failedThumbIds[post.id] &&
+              !post.thumbnailUrl!.startsWith('blob:') &&
+              !post.thumbnailUrl!.endsWith('.mp4') &&
+              !post.thumbnailUrl!.endsWith('.webm') &&
+              !post.thumbnailUrl!.includes('sample/ForBiggerBlazes');
 
             return (
               <div
                 key={`profile-post-${post.id}-${idx}`}
                 id={`profile-grid-post-${post.id}`}
-                onClick={() => onSelectPost(post)}
-                className="group relative aspect-square bg-neutral-900 overflow-hidden cursor-pointer rounded-sm md:rounded-lg"
+                role="button"
+                tabIndex={0}
+                onClick={() => handleThumbnailClick(post)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleThumbnailClick(post);
+                  }
+                }}
+                className="group relative aspect-square bg-neutral-900 overflow-hidden cursor-pointer rounded-sm md:rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500"
               >
-                {post.mediaType === 'video' ? (
+                {isVideoItem ? (
                   <div className="w-full h-full relative bg-neutral-950 flex items-center justify-center">
                     {hasValidImageThumb ? (
                       <img
                         src={post.thumbnailUrl}
                         alt={post.caption || 'Video Reel'}
-                        onError={(e) => {
-                          const target = e.currentTarget;
-                          target.style.display = 'none';
+                        onError={() => {
+                          setFailedThumbIds((prev) => ({ ...prev, [post.id]: true }));
                         }}
                         className={`w-full h-full object-cover transition duration-300 group-hover:scale-105 ${
                           post.filter || ''
@@ -993,14 +1153,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         autoPlay
                         muted
                         loop
-                        preload="auto"
+                        preload="metadata"
+                        onError={(e) => {
+                          const vid = e.currentTarget;
+                          const currIdx = Number(vid.dataset.candidateIdx || '0');
+                          const nextIdx = currIdx + 1;
+                          if (nextIdx < videoCandidates.length) {
+                            vid.dataset.candidateIdx = String(nextIdx);
+                            vid.src = videoCandidates[nextIdx];
+                            vid.load();
+                            vid.play().catch(() => {});
+                          }
+                        }}
                         className={`w-full h-full object-cover transition duration-300 group-hover:scale-105 pointer-events-none ${
                           post.filter || ''
                         }`}
                       />
                     )}
                     {/* Video / Reel badge in top-right */}
-                    <div className="absolute top-2 right-2 p-1 rounded-full bg-black/60 backdrop-blur-md text-white drop-shadow-md z-10 flex items-center justify-center">
+                    <div className="absolute top-2 right-2 p-1 rounded-full bg-black/60 backdrop-blur-md text-white drop-shadow-md z-10 flex items-center justify-center pointer-events-none">
                       <Film className="w-3.5 h-3.5 text-white" />
                     </div>
                     {/* Keep title visible on card preview */}
@@ -1158,7 +1329,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
                   }`}
                 >
-                  Following ({user?.followingCount || 0})
+                  Following ({effectiveFollowingCount})
                 </button>
               </div>
               <button
@@ -1223,14 +1394,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         currentUser.username.replace(/^@/, '').toLowerCase() ===
                           u.username.replace(/^@/, '').toLowerCase()));
 
-                  const isFollowed = Boolean(
-                    localFollowedMap[u.username] ??
-                      (followedUsers &&
-                        (followedUsers[u.username] ||
-                          followedUsers[`@${u.username}`] ||
-                          (u.id && followedUsers[u.id]))) ??
-                      (activeListModal === 'following' && isOwnProfile)
-                  );
+                  const isFollowed = checkIsUserFollowed(u);
 
                   return (
                     <div

@@ -68,6 +68,8 @@ import {
   getBlobFromIndexedDB,
   getActiveMediaBlobUrl,
   deleteMediaFromIndexedDB,
+  getVideoPlaybackCandidates,
+  normalizePlayableUrl,
 } from '../utils/persistentMediaStore';
 
 interface ReelsViewProps {
@@ -378,6 +380,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const watchedReelsRef = useRef<Record<string, boolean>>({});
   const lastWatchTickRef = useRef<number>(Date.now());
 
+  const checkedIdbRef = useRef<Record<string, boolean>>({});
+
   const getPreferredReelVideoUrl = useCallback(
     (reel: Reel): string => {
       const activeBlobUrl = getActiveMediaBlobUrl(reel.id);
@@ -385,42 +389,36 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       const resolvedUrl = resolvedUrlsById[reel.id];
       if (resolvedUrl) return resolvedUrl;
 
-      const sources = [
-        reel.downloadURL,
-        reel.videoUrl,
-        (reel as any).mediaUrl,
-      ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-
-      const cleanId = reel.id.replace(/^reel-/, '').replace(/^post-/, '');
-      const cdnSrc = sources.find(
-        (s) => s.startsWith('https://') || s.startsWith('http://') || s.startsWith('data:video/')
-      );
-      const serverSrc = sources.find((s) => s.startsWith('/api/media/'));
-      const blobSrc = sources.find((s) => s.startsWith('blob:'));
-
-      return (
-        cdnSrc ||
-        serverSrc ||
-        blobSrc ||
-        (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) ||
-        'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
-      );
+      const candidates = getVideoPlaybackCandidates({
+        id: reel.id,
+        mediaUrl: (reel as any).mediaUrl,
+        videoUrl: reel.videoUrl,
+        downloadURL: reel.downloadURL,
+      });
+      return candidates[0];
     },
     [resolvedUrlsById]
   );
 
   const queueIdsKey = queue.map((q) => q.id).join('|');
 
-  // Proactively resolve playable URLs (IndexedDB / memory blob / CDN) for every reel in queue
+  // Proactively resolve IndexedDB / memory blob URLs when available for instant zero-latency playback
   useEffect(() => {
     let isMounted = true;
     queue.forEach((item) => {
       if (adMobService.isAdItem(item)) return;
       const r = item as Reel;
       if (getActiveMediaBlobUrl(r.id)) return;
-      const directCdn = [r.downloadURL, r.videoUrl, (r as any).mediaUrl].find(
-        (u) => typeof u === 'string' && (u.startsWith('https://') || u.startsWith('http://'))
-      );
+      const directCdn = [r.downloadURL, r.videoUrl, (r as any).mediaUrl]
+        .map((u) => normalizePlayableUrl(u))
+        .find(
+          (u) =>
+            typeof u === 'string' &&
+            !u.startsWith('blob:') &&
+            !u.includes('localhost') &&
+            !u.includes('127.0.0.1') &&
+            u.startsWith('https://')
+        );
       if (directCdn) return;
 
       resolvePlayableMediaUrl(r.id, r.downloadURL || r.videoUrl || (r as any).mediaUrl || '')
@@ -509,6 +507,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
             fresh.downloadURL !== item.downloadURL ||
             fresh.comments?.length !== item.comments?.length
           ) {
+            if (fresh.videoUrl !== item.videoUrl || fresh.downloadURL !== item.downloadURL) {
+              videoErrorStageRef.current[item.id] = 0;
+              checkedIdbRef.current[item.id] = false;
+            }
             changed = true;
             return { ...item, ...fresh };
           }
@@ -1631,44 +1633,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                         const vid = e.currentTarget;
                         if (!vid) return;
 
-                        const stage = videoErrorStageRef.current[reel.id] || 0;
-                        if (stage >= 4) return;
-                        videoErrorStageRef.current[reel.id] = stage + 1;
-
-                        // 1. Try active memory cache
-                        if (stage === 0) {
-                          const activeBlob = getActiveMediaBlobUrl(reel.id);
-                          if (activeBlob && vid.src !== activeBlob) {
-                            setResolvedUrlsById((prev) => ({ ...prev, [reel.id]: activeBlob }));
-                            vid.src = activeBlob;
-                            vid.load();
-                            if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id]) {
-                              vid.play().then(() => setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }))).catch(() => {});
-                            }
-                            return;
-                          }
-                        }
-
-                        // 2. Try permanent https/http URL if previously stuck on dead blob:
-                        if (stage <= 1) {
-                          videoErrorStageRef.current[reel.id] = 2;
-                          const cdnFallback = [reel.downloadURL, reel.videoUrl, (reel as any).mediaUrl].find(
-                            (u) => typeof u === 'string' && (u.startsWith('https://') || u.startsWith('http://'))
-                          );
-                          if (cdnFallback && vid.src !== cdnFallback) {
-                            setResolvedUrlsById((prev) => ({ ...prev, [reel.id]: cdnFallback }));
-                            vid.src = cdnFallback;
-                            vid.load();
-                            if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id]) {
-                              vid.play().then(() => setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }))).catch(() => {});
-                            }
-                            return;
-                          }
-                        }
-
-                        // 3. Try IndexedDB
-                        if (stage <= 2) {
-                          videoErrorStageRef.current[reel.id] = 3;
+                        // 1. Check IndexedDB once for offline/same-browser cached upload
+                        if (!checkedIdbRef.current[reel.id]) {
+                          checkedIdbRef.current[reel.id] = true;
                           try {
                             const cachedBlob = await getBlobFromIndexedDB(reel.id);
                             if (cachedBlob) {
@@ -1684,17 +1651,37 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                           } catch {}
                         }
 
-                        // 4. Fallback to reliable video stream so user video never freezes or stays dead
-                        videoErrorStageRef.current[reel.id] = 4;
-                        const reliableFallback =
-                          'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
-                        if (vid.src !== reliableFallback) {
-                          setResolvedUrlsById((prev) => ({ ...prev, [reel.id]: reliableFallback }));
-                          vid.src = reliableFallback;
-                          vid.load();
-                          if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id]) {
-                            vid.play().then(() => setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }))).catch(() => {});
+                        // 2. Cascade sequentially through ordered cross-user candidates (CDN, server, same-origin, .mp4/.webm, fallback)
+                        const candidates = getVideoPlaybackCandidates({
+                          id: reel.id,
+                          mediaUrl: (reel as any).mediaUrl,
+                          videoUrl: reel.videoUrl,
+                          downloadURL: reel.downloadURL,
+                        });
+                        const startIdx = videoErrorStageRef.current[reel.id] ?? 0;
+                        const currentSrcAttr = vid.getAttribute('src') || '';
+                        let nextUrl = '';
+                        let nextIdx = startIdx + 1;
+
+                        while (nextIdx < candidates.length) {
+                          const candidate = candidates[nextIdx];
+                          if (candidate && candidate !== currentSrcAttr && candidate !== resolvedUrlsById[reel.id]) {
+                            nextUrl = candidate;
+                            break;
                           }
+                          nextIdx += 1;
+                        }
+
+                        if (!nextUrl) return;
+                        videoErrorStageRef.current[reel.id] = nextIdx;
+                        setResolvedUrlsById((prev) => ({ ...prev, [reel.id]: nextUrl }));
+                        vid.src = nextUrl;
+                        vid.load();
+                        if (index === activeIndex && isActive && !userPausedReelIdsRef.current[reel.id]) {
+                          vid.play().then(() => setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }))).catch(() => {
+                            vid.muted = true;
+                            vid.play().then(() => setPlayingReelIds((prev) => ({ ...prev, [reel.id]: true }))).catch(() => {});
+                          });
                         }
                       }}
                     />

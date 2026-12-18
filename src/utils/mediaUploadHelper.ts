@@ -319,8 +319,10 @@ export async function runStepByStepMediaUpload({
   const ext = isVideo ? (file?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
   const filename = `${post.id}.${ext}`;
   const serverFallbackUrl = `/api/media/${filename}`;
-  let finalMediaUrl = post.mediaUrl || serverFallbackUrl;
-  let finalDownloadUrl = post.downloadURL || serverFallbackUrl;
+  let finalMediaUrl =
+    post.mediaUrl && !post.mediaUrl.startsWith('blob:') ? post.mediaUrl : serverFallbackUrl;
+  let finalDownloadUrl =
+    post.downloadURL && !post.downloadURL.startsWith('blob:') ? post.downloadURL : finalMediaUrl;
 
   if (file) {
     const effectiveOwnerId = (post.authorId || post.creatorId || post.userId || '').trim();
@@ -362,12 +364,14 @@ export async function runStepByStepMediaUpload({
     );
 
     const targetFolder = uploadFolder || (isVideo ? 'reels' : 'photos');
+    // skipServerFallback = true prevents Firebase Storage failure from firing a duplicate POST /api/media/upload
     const cloudPromise = uploadMediaToStorage(
       file,
       targetFolder,
       (pct) => updateUploadProgress(pct),
       post.id,
-      effectiveOwnerId
+      effectiveOwnerId,
+      true
     ).catch(() => '');
 
     const serverResult = await serverPromise;
@@ -375,15 +379,28 @@ export async function runStepByStepMediaUpload({
       return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
     }
 
-    if (serverResult.ok && (serverResult.relativeUrl || serverResult.url)) {
-      const srvUrl = serverResult.relativeUrl || serverResult.url || serverFallbackUrl;
-      finalMediaUrl = srvUrl;
-      finalDownloadUrl = srvUrl;
+    const isLocalHost =
+      typeof window !== 'undefined' &&
+      /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(window.location.hostname);
+    const relPath = serverResult.relativeUrl || serverFallbackUrl;
+    const accessibleServerUrl =
+      serverResult.url &&
+      serverResult.url.startsWith('https://') &&
+      !serverResult.url.includes('localhost') &&
+      !serverResult.url.includes('127.0.0.1')
+        ? serverResult.url
+        : typeof window !== 'undefined' && window.location.protocol === 'https:' && !isLocalHost
+        ? `${window.location.origin}${relPath}`
+        : relPath;
+
+    if (serverResult.ok) {
+      finalMediaUrl = accessibleServerUrl;
+      finalDownloadUrl = accessibleServerUrl;
     }
 
     // Smoothly step through uploading percentage if local server responded very fast
     while (maxProgressPct < 82 && !signal?.aborted) {
-      maxProgressPct = Math.min(82, maxProgressPct + 12);
+      maxProgressPct = Math.min(82, maxProgressPct + 14);
       const simLoaded = Math.round(((maxProgressPct - 36) / 48) * totalBytes);
       emit(
         'uploading',
@@ -392,29 +409,43 @@ export async function runStepByStepMediaUpload({
         totalBytes > 0 ? `${formatBytes(simLoaded)} / ${formatBytes(totalBytes)}` : 'Finalizing transfer...',
         simLoaded
       );
-      await wait(180, signal);
+      await wait(160, signal);
     }
 
-    // Give Firebase Cloud Storage up to 3.5s extra to return CDN URL synchronously, else continue finishing in background
+    // Give Firebase Cloud Storage up to 2.5s extra to return CDN URL synchronously (returns immediately on 404)
     const cloudUrl = await Promise.race([
       cloudPromise,
-      wait(3500, signal).then(() => ''),
+      wait(2500, signal).then(() => ''),
     ]);
 
-    if (
+    const hasValidCloudUrl = Boolean(
       cloudUrl &&
       !cloudUrl.startsWith('blob:') &&
-      (cloudUrl.startsWith('http://') || cloudUrl.startsWith('https://'))
-    ) {
+      !cloudUrl.includes('localhost') &&
+      !cloudUrl.includes('127.0.0.1') &&
+      (cloudUrl.startsWith('https://') || cloudUrl.startsWith('http://'))
+    );
+
+    if (hasValidCloudUrl) {
       finalMediaUrl = cloudUrl;
       finalDownloadUrl = cloudUrl;
+    } else if (!serverResult.ok) {
+      // Never save a dead blob: URL to Firestore when both Cloud Storage and media server failed
+      return {
+        success: false,
+        error: 'Media server upload failed. Please check your internet connection and try again.',
+        mediaUrl: post.mediaUrl,
+        downloadURL: post.downloadURL || post.mediaUrl,
+      };
     } else {
-      // If cloud upload finishes shortly after, update Firestore & live feeds automatically
+      // If cloud upload finishes shortly after, upgrade Firestore & live feeds automatically
       cloudPromise.then((lateUrl) => {
         if (
           lateUrl &&
           !lateUrl.startsWith('blob:') &&
-          (lateUrl.startsWith('http://') || lateUrl.startsWith('https://'))
+          !lateUrl.includes('localhost') &&
+          !lateUrl.includes('127.0.0.1') &&
+          (lateUrl.startsWith('https://') || lateUrl.startsWith('http://'))
         ) {
           savePostToFirestore({
             ...post,
@@ -453,15 +484,20 @@ export async function runStepByStepMediaUpload({
   );
 
   if (!skipFirestoreSave) {
+    const safeThumb =
+      post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:')
+        ? post.thumbnailUrl
+        : '';
     const postToSave: Post = {
       ...post,
       mediaUrl: finalMediaUrl,
       downloadURL: finalDownloadUrl,
+      thumbnailUrl: safeThumb,
     };
 
     await Promise.race([
       savePostToFirestore(postToSave).catch(() => {}),
-      wait(4000, signal),
+      wait(5000, signal),
     ]);
   } else {
     await wait(350, signal);
@@ -490,9 +526,14 @@ export async function runStepByStepMediaUpload({
   );
   await wait(650, signal);
 
+  const safeReturnMediaUrl =
+    finalMediaUrl && !finalMediaUrl.startsWith('blob:') ? finalMediaUrl : serverFallbackUrl;
+  const safeReturnDownloadUrl =
+    finalDownloadUrl && !finalDownloadUrl.startsWith('blob:') ? finalDownloadUrl : safeReturnMediaUrl;
+
   return {
     success: true,
-    mediaUrl: finalMediaUrl,
-    downloadURL: finalDownloadUrl,
+    mediaUrl: safeReturnMediaUrl,
+    downloadURL: safeReturnDownloadUrl,
   };
 }

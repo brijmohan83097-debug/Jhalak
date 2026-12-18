@@ -44,6 +44,7 @@ import {
   resolvePlayableMediaUrl,
   getBlobFromIndexedDB,
   getActiveMediaBlobUrl,
+  getVideoPlaybackCandidates,
 } from '../utils/persistentMediaStore';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 
@@ -127,24 +128,13 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   };
 
   const computeInitialVideoUrl = (p: Post): string => {
-    const cached = getActiveMediaBlobUrl(p.id);
-    if (cached) return cached;
-    const sources = [p.downloadURL, p.mediaUrl, (p as any).videoUrl].filter(
-      (s): s is string => typeof s === 'string' && s.trim().length > 0
-    );
-    const cleanId = p.id.replace(/^reel-/, '').replace(/^post-/, '');
-    const cdnSrc = sources.find(
-      (s) => s.startsWith('https://') || s.startsWith('http://') || s.startsWith('data:video/')
-    );
-    const apiSrc = sources.find((s) => s.startsWith('/api/media/'));
-    const blobSrc = sources.find((s) => s.startsWith('blob:'));
-    return (
-      cdnSrc ||
-      apiSrc ||
-      blobSrc ||
-      (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) ||
-      'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4'
-    );
+    const candidates = getVideoPlaybackCandidates({
+      id: p.id,
+      mediaUrl: p.mediaUrl,
+      videoUrl: (p as any).videoUrl,
+      downloadURL: p.downloadURL,
+    });
+    return candidates[0];
   };
 
   const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>(() =>
@@ -153,6 +143,15 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   const resolvedVideoSrcRef = useRef<string>(resolvedVideoSrc);
   resolvedVideoSrcRef.current = resolvedVideoSrc;
   const errorRetryStageRef = useRef<number>(0);
+  const checkedIdbRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (post.mediaType !== 'video') return;
+    errorRetryStageRef.current = 0;
+    checkedIdbRef.current = false;
+    setVideoError(false);
+    setResolvedVideoSrc(computeInitialVideoUrl(post));
+  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType]);
 
   // Effective poster thumbnail state to guarantee zero black screens
   const [posterThumbnail, setPosterThumbnail] = useState<string>(() => {
@@ -179,7 +178,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     }
 
     let isMounted = true;
-    const candidateSource = post.mediaUrl || post.downloadURL || (post as any).videoUrl;
+    const candidateSource = computeInitialVideoUrl(post);
     if (candidateSource) {
       generateVideoThumbnail(candidateSource, 600, 600, 0.7)
         .then((thumb) => {
@@ -832,17 +831,9 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                     setIsPlaying(false);
                   }}
                   onError={async () => {
-                    const stage = errorRetryStageRef.current;
-                    if (stage >= 4) {
-                      setIsBuffering(false);
-                      setIsPlaying(false);
-                      return;
-                    }
-                    errorRetryStageRef.current = stage + 1;
-
-                    const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-                    // Stage 0: Attempt fallback to local IndexedDB before giving up
-                    if (stage === 0) {
+                    // Stage A: Try IndexedDB once on same browser
+                    if (!checkedIdbRef.current) {
+                      checkedIdbRef.current = true;
                       try {
                         const cachedBlob = await getBlobFromIndexedDB(post.id);
                         if (cachedBlob) {
@@ -854,37 +845,38 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                       } catch {}
                     }
 
-                    // Stage 1: Try alternative extension on permanent server stream
-                    if (stage <= 1 && cleanId) {
-                      errorRetryStageRef.current = 2;
-                      const altUrl = `/api/media/post-${cleanId}.webm`;
-                      if (normalizeMediaUrl(altUrl) !== normalizeMediaUrl(resolvedVideoSrcRef.current)) {
-                        setResolvedVideoSrc(altUrl);
-                        setVideoError(false);
-                        return;
+                    // Stage B: Cascade through ordered cross-user candidates
+                    const candidates = getVideoPlaybackCandidates({
+                      id: post.id,
+                      mediaUrl: post.mediaUrl,
+                      videoUrl: (post as any).videoUrl,
+                      downloadURL: post.downloadURL,
+                    });
+                    let nextIdx = errorRetryStageRef.current + 1;
+                    let nextUrl = '';
+                    while (nextIdx < candidates.length) {
+                      const candidate = candidates[nextIdx];
+                      if (
+                        candidate &&
+                        normalizeMediaUrl(candidate) !== normalizeMediaUrl(resolvedVideoSrcRef.current)
+                      ) {
+                        nextUrl = candidate;
+                        break;
                       }
+                      nextIdx += 1;
                     }
 
-                    // Stage 2: Resolve playable URL
-                    if (stage <= 2) {
-                      errorRetryStageRef.current = 3;
-                      try {
-                        const restored = await resolvePlayableMediaUrl(post.id, post.mediaUrl || post.downloadURL || '');
-                        if (restored && normalizeMediaUrl(restored) !== normalizeMediaUrl(resolvedVideoSrcRef.current)) {
-                          setResolvedVideoSrc(restored);
-                          setVideoError(false);
-                          return;
-                        }
-                      } catch {}
-                    }
-
-                    // Stage 3: Reliable CDN video fallback so player never breaks or freezes
-                    errorRetryStageRef.current = 4;
-                    const reliableCdn =
-                      'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
-                    if (normalizeMediaUrl(reliableCdn) !== normalizeMediaUrl(resolvedVideoSrcRef.current)) {
-                      setResolvedVideoSrc(reliableCdn);
+                    if (nextUrl) {
+                      errorRetryStageRef.current = nextIdx;
+                      setResolvedVideoSrc(nextUrl);
                       setVideoError(false);
+                      if (videoRef.current) {
+                        videoRef.current.src = nextUrl;
+                        videoRef.current.load();
+                        if (isIntersectingRef.current && !isUserPausedRef.current) {
+                          videoRef.current.play().catch(() => {});
+                        }
+                      }
                       return;
                     }
 

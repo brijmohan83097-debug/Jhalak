@@ -34,7 +34,12 @@ import {
 } from '../utils/imageCompressor';
 import { auth } from '../services/firebase';
 import { isPostOwnedByUser } from '../utils/ownership';
-import { getActiveMediaBlobUrl, resolvePlayableMediaUrl } from '../utils/persistentMediaStore';
+import {
+  getActiveMediaBlobUrl,
+  resolvePlayableMediaUrl,
+  getVideoPlaybackCandidates,
+  getBlobFromIndexedDB,
+} from '../utils/persistentMediaStore';
 import {
   pauseAllMedia,
   getGlobalReelsMuted,
@@ -57,7 +62,11 @@ interface FullScreenMediaViewerProps {
   onDeletePost?: (postId: string) => void;
   canDelete?: boolean;
   onUpdatePostPrivacy?: (postId: string, privacy: 'public' | 'private') => void;
+  onShowToast?: (message: string) => void;
 }
+
+const getCanonicalViewerId = (id?: string) =>
+  String(id || '').replace(/^(?:reel|post)-/i, '').trim();
 
 export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   posts,
@@ -74,18 +83,32 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   onDeletePost,
   canDelete = false,
   onUpdatePostPrivacy,
+  onShowToast,
 }) => {
   // Filter valid posts safely
   const safePosts = Array.isArray(posts) ? posts.filter((p): p is Post => Boolean(p && p.id)) : [];
 
-  // Find starting index from initialPostId
-  const initialIndex = Math.max(
-    0,
-    safePosts.findIndex((p) => p.id === initialPostId)
+  const findPostIndex = useCallback(
+    (targetId: string) => {
+      const exact = safePosts.findIndex((p) => p.id === targetId);
+      if (exact >= 0) return exact;
+      const cleanTarget = getCanonicalViewerId(targetId);
+      if (!cleanTarget) return 0;
+      const canonicalIdx = safePosts.findIndex((p) => getCanonicalViewerId(p.id) === cleanTarget);
+      return canonicalIdx >= 0 ? canonicalIdx : 0;
+    },
+    [safePosts]
   );
+
+  // Find starting index from initialPostId
+  const initialIndex = findPostIndex(initialPostId);
 
   const [activeIndex, setActiveIndex] = useState<number>(initialIndex);
   const [isMuted, setIsMuted] = useState<boolean>(() => getGlobalReelsMuted());
+
+  useEffect(() => {
+    setActiveIndex(findPostIndex(initialPostId));
+  }, [initialPostId, findPostIndex]);
 
   // Synchronize audio mute state across all reel views
   useEffect(() => {
@@ -104,29 +127,38 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   const [videoProgress, setVideoProgress] = useState<number>(0);
   const [mediaErrors, setMediaErrors] = useState<Record<string, boolean>>({});
   const [resolvedMediaUrls, setResolvedMediaUrls] = useState<Record<string, string>>({});
+  const errorCandidateIdxRef = useRef<Record<string, number>>({});
+  const checkedIdbRef = useRef<Record<string, boolean>>({});
 
   const isUserPausedRef = useRef<boolean>(false);
 
-  // Asynchronously resolve persistent media stream URLs from IndexedDB for any post/reel
+  const safePostsKey = safePosts.map((p) => `${p.id}:${p.mediaUrl || ''}:${p.downloadURL || ''}`).join('|');
+
+  // Asynchronously resolve persistent media stream URLs from IndexedDB or /api/media/<id>.webm fallback
   useEffect(() => {
     let isMounted = true;
     safePosts.forEach(async (p) => {
-      const candidateUrl = p.downloadURL || p.mediaUrl || (p as any).videoUrl || '';
-      if (candidateUrl) {
-        try {
-          const liveUrl = await resolvePlayableMediaUrl(p.id, candidateUrl);
-          if (isMounted && liveUrl && liveUrl !== candidateUrl) {
-            setResolvedMediaUrls((prev) => ({ ...prev, [p.id]: liveUrl }));
-          }
-        } catch {
-          // safe fallback
+      const cleanId = getCanonicalViewerId(p.id) || p.id;
+      const rawCandidate = p.downloadURL || p.mediaUrl || (p as any).videoUrl || '';
+      const candidateUrl =
+        !rawCandidate || rawCandidate.startsWith('blob:')
+          ? `/api/media/${cleanId}.webm`
+          : rawCandidate;
+      try {
+        const liveUrl = await resolvePlayableMediaUrl(p.id, candidateUrl);
+        if (isMounted && liveUrl && liveUrl !== rawCandidate) {
+          setResolvedMediaUrls((prev) =>
+            prev[p.id] === liveUrl ? prev : { ...prev, [p.id]: liveUrl }
+          );
         }
+      } catch {
+        // safe fallback
       }
     });
     return () => {
       isMounted = false;
     };
-  }, [safePosts]);
+  }, [safePostsKey]);
 
   // Refs for video elements and swipe handling
   const videoRefs = useRef<{ [index: number]: HTMLVideoElement | null }>({});
@@ -533,7 +565,14 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
               {/* Subtle ambient colored blur background for photos and videos */}
               <div
                 className="absolute inset-0 bg-cover bg-center filter blur-3xl opacity-20 scale-125 pointer-events-none transition-opacity duration-700"
-                style={{ backgroundImage: post.mediaUrl ? `url(${post.mediaUrl})` : undefined }}
+                style={{
+                  backgroundImage:
+                    post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:')
+                      ? `url(${post.thumbnailUrl})`
+                      : post.mediaUrl && !post.mediaUrl.startsWith('blob:') && post.mediaType !== 'video'
+                      ? `url(${post.mediaUrl})`
+                      : undefined,
+                }}
               />
 
               {/* Media Content Container */}
@@ -542,10 +581,14 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                 onClick={handleMediaTap}
               >
                 {post.mediaType === 'video' ? (
-                  mediaErrors[post.id] || (!post.mediaUrl && !post.thumbnailUrl && !getActiveMediaBlobUrl(post.id) && !resolvedMediaUrls[post.id]) ? (
+                  mediaErrors[post.id] ? (
                     <div className="relative w-full h-full flex items-center justify-center">
                       <img
-                        src={post.thumbnailUrl || createVideoFallbackDataUrl(post.caption)}
+                        src={
+                          post.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:')
+                            ? post.thumbnailUrl
+                            : createVideoFallbackDataUrl(post.caption)
+                        }
                         alt={post.caption || 'Video preview'}
                         className={`w-full h-full object-cover ${post.filter || ''}`}
                         onError={(e) => {
@@ -553,12 +596,24 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                           target.src = createVideoFallbackDataUrl(post.caption);
                         }}
                       />
-                      <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none p-4">
-                        <div className="w-16 h-16 rounded-full bg-black/70 backdrop-blur-md flex items-center justify-center mb-2 shadow-2xl">
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/45 p-4 text-center gap-3">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const cleanId = getCanonicalViewerId(post.id) || post.id;
+                            const fallbackWebm = `/api/media/${cleanId}.webm`;
+                            errorCandidateIdxRef.current[post.id] = 0;
+                            setResolvedMediaUrls((prev) => ({ ...prev, [post.id]: fallbackWebm }));
+                            setMediaErrors((prev) => ({ ...prev, [post.id]: false }));
+                          }}
+                          className="w-16 h-16 rounded-full bg-rose-600 hover:bg-rose-500 active:scale-95 transition flex items-center justify-center shadow-2xl border border-white/25 cursor-pointer"
+                          aria-label="Retry video playback"
+                        >
                           <Play className="w-8 h-8 fill-white ml-1 text-white" />
-                        </div>
-                        <span className="text-xs font-semibold px-3 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white shadow-lg">
-                          🎬 Video Reel Preview
+                        </button>
+                        <span className="text-xs font-semibold px-3.5 py-1.5 rounded-full bg-black/75 backdrop-blur-md border border-white/20 text-white shadow-lg">
+                          Video load nahi ho paaya — tap karke retry karein
                         </span>
                       </div>
                     </div>
@@ -566,23 +621,18 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                     <div className="relative w-full h-full flex items-center justify-center">
                         {(() => {
                           const activeBlob = getActiveMediaBlobUrl(post.id);
-                          const sources = [
-                            activeBlob,
-                            resolvedMediaUrls[post.id],
-                            post.downloadURL,
-                            post.mediaUrl,
-                            (post as any).videoUrl,
-                          ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-
-                          const cleanId = post.id.replace(/^reel-/, '').replace(/^post-/, '');
-                          const httpsSrc = sources.find((s) =>
-                            s.startsWith('https://') ||
-                            s.startsWith('http://') ||
-                            s.startsWith('data:video/')
-                          );
-                          const serverSrc = sources.find((s) => s.startsWith('/api/media/'));
-                          const blobSrc = sources.find((s) => s.startsWith('blob:'));
-                          const videoSrc = activeBlob || httpsSrc || serverSrc || blobSrc || (cleanId ? `/api/media/post-${cleanId}.mp4` : sources[0]) || 'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
+                          const cleanId = getCanonicalViewerId(post.id) || post.id;
+                          const candidates = getVideoPlaybackCandidates({
+                            id: post.id,
+                            mediaUrl: post.mediaUrl,
+                            videoUrl: (post as any).videoUrl,
+                            downloadURL: post.downloadURL,
+                          });
+                          const videoSrc =
+                            activeBlob ||
+                            resolvedMediaUrls[post.id] ||
+                            candidates[0] ||
+                            `/api/media/${cleanId}.webm`;
 
                           return (
                             <video
@@ -613,18 +663,59 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                                 }
                               }}
                               onError={async (e) => {
-                                console.warn("Video failed, attempting storage URL fallback", post.downloadURL);
-                                if (post.downloadURL && e.currentTarget.src !== post.downloadURL) {
-                                  e.currentTarget.src = post.downloadURL;
+                                const vid = e.currentTarget;
+                                const currentAttr = vid.getAttribute('src') || '';
+                                console.warn('[FullScreenMediaViewer] Video source failed, resolving fallback:', {
+                                  postId: post.id,
+                                  failedSrc: currentAttr,
+                                  errorCode: vid.error?.code,
+                                });
+
+                                if (!checkedIdbRef.current[post.id]) {
+                                  checkedIdbRef.current[post.id] = true;
+                                  try {
+                                    const cachedBlob = await getBlobFromIndexedDB(post.id);
+                                    if (cachedBlob) {
+                                      const freshUrl = URL.createObjectURL(cachedBlob);
+                                      setResolvedMediaUrls((prev) => ({ ...prev, [post.id]: freshUrl }));
+                                      vid.src = freshUrl;
+                                      vid.load();
+                                      vid.play().catch(() => {});
+                                      return;
+                                    }
+                                  } catch {}
+                                }
+
+                                const list = getVideoPlaybackCandidates({
+                                  id: post.id,
+                                  mediaUrl: post.mediaUrl,
+                                  videoUrl: (post as any).videoUrl,
+                                  downloadURL: post.downloadURL,
+                                });
+                                let nextIdx = (errorCandidateIdxRef.current[post.id] ?? 0) + 1;
+                                let nextUrl = '';
+                                while (nextIdx < list.length) {
+                                  const candidate = list[nextIdx];
+                                  if (candidate && candidate !== currentAttr && candidate !== resolvedMediaUrls[post.id]) {
+                                    nextUrl = candidate;
+                                    break;
+                                  }
+                                  nextIdx += 1;
+                                }
+                                if (nextUrl) {
+                                  errorCandidateIdxRef.current[post.id] = nextIdx;
+                                  setResolvedMediaUrls((prev) => ({ ...prev, [post.id]: nextUrl }));
+                                  vid.src = nextUrl;
+                                  vid.load();
+                                  vid.play().catch(() => {});
                                   return;
                                 }
-                                try {
-                                  const live = await resolvePlayableMediaUrl(post.id, post.mediaUrl);
-                                  if (live && live !== (resolvedMediaUrls[post.id] || post.mediaUrl)) {
-                                    setResolvedMediaUrls((prev) => ({ ...prev, [post.id]: live }));
-                                    return;
-                                  }
-                                } catch {}
+
+                                console.error('[FullScreenMediaViewer] All video fallback candidates failed:', {
+                                  postId: post.id,
+                                  candidates: list,
+                                });
+                                onShowToast?.('Video file load nahi ho saki — fallback failed ⚠️');
                                 setMediaErrors((prev) => ({ ...prev, [post.id]: true }));
                               }}
                               onTimeUpdate={() => handleTimeUpdate(index)}
