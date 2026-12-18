@@ -85,8 +85,11 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
   onUpdatePostPrivacy,
   onShowToast,
 }) => {
-  // Filter valid posts safely
-  const safePosts = Array.isArray(posts) ? posts.filter((p): p is Post => Boolean(p && p.id)) : [];
+  // Filter valid posts safely (memoized so references stay stable across renders)
+  const safePosts = React.useMemo(
+    () => (Array.isArray(posts) ? posts.filter((p): p is Post => Boolean(p && p.id)) : []),
+    [posts]
+  );
 
   const findPostIndex = useCallback(
     (targetId: string) => {
@@ -105,10 +108,16 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
 
   const [activeIndex, setActiveIndex] = useState<number>(initialIndex);
   const [isMuted, setIsMuted] = useState<boolean>(() => getGlobalReelsMuted());
+  const lastInitialPostIdRef = useRef<string>(initialPostId);
 
   useEffect(() => {
-    setActiveIndex(findPostIndex(initialPostId));
-  }, [initialPostId, findPostIndex]);
+    if (lastInitialPostIdRef.current !== initialPostId) {
+      lastInitialPostIdRef.current = initialPostId;
+      setActiveIndex(findPostIndex(initialPostId));
+    } else if (safePosts.length > 0 && activeIndex >= safePosts.length) {
+      setActiveIndex(Math.max(0, safePosts.length - 1));
+    }
+  }, [initialPostId, findPostIndex, safePosts.length, activeIndex]);
 
   // Synchronize audio mute state across all reel views
   useEffect(() => {
@@ -327,9 +336,16 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
         const vid = videoRefs.current[activeIndex];
         if (vid) {
           if (vid.paused) {
-            vid.play();
-            setIsPlaying(true);
-            setShowPlayPauseIcon('play');
+            vid.play().then(() => {
+              setIsPlaying(true);
+              setShowPlayPauseIcon('play');
+            }).catch(() => {
+              vid.muted = true;
+              vid.play().then(() => {
+                setIsPlaying(true);
+                setShowPlayPauseIcon('play');
+              }).catch(() => setIsPlaying(false));
+            });
           } else {
             vid.pause();
             setIsPlaying(false);
@@ -629,8 +645,8 @@ export const FullScreenMediaViewer: React.FC<FullScreenMediaViewerProps> = ({
                             downloadURL: post.downloadURL,
                           });
                           const videoSrc =
-                            activeBlob ||
                             resolvedMediaUrls[post.id] ||
+                            activeBlob ||
                             candidates[0] ||
                             `/api/media/${cleanId}.webm`;
 

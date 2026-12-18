@@ -2,6 +2,85 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function() {
+        function isViteHmrWsError(text, filename, reason) {
+          var combined = (String(text || '') + ' ' + String(filename || '')).toLowerCase();
+          if (
+            combined.indexOf('firestore error:') !== -1 ||
+            combined.indexOf('missing or insufficient permissions') !== -1
+          ) {
+            return false;
+          }
+          if (
+            combined.indexOf('websocket closed without opened') !== -1 ||
+            combined.indexOf('failed to connect to websocket') !== -1 ||
+            combined.indexOf('closed without opened') !== -1 ||
+            combined.indexOf('@vite/client') !== -1 ||
+            combined.indexOf('vite/client') !== -1 ||
+            combined.indexOf('vite:hmr') !== -1 ||
+            combined.indexOf('[vite]') !== -1 ||
+            (combined.indexOf('websocket') !== -1 &&
+              (combined.indexOf('vite') !== -1 ||
+                combined.indexOf('hmr') !== -1 ||
+                combined.indexOf('close') !== -1 ||
+                combined.indexOf('connection') !== -1 ||
+                combined.indexOf('ws://') !== -1 ||
+                combined.indexOf('wss://') !== -1))
+          ) {
+            return true;
+          }
+          try {
+            if (
+              reason &&
+              typeof reason === 'object' &&
+              typeof WebSocket !== 'undefined' &&
+              (reason instanceof WebSocket || reason.target instanceof WebSocket)
+            ) {
+              return true;
+            }
+          } catch (e) {}
+          return false;
+        }
+
+        window.addEventListener(
+          'unhandledrejection',
+          function(event) {
+            var reason = event.reason;
+            var text = '';
+            try {
+              text =
+                (reason && (reason.message || '') + ' ' + (reason.stack || '')) +
+                ' ' +
+                String(reason || '');
+            } catch (e) {}
+            if (isViteHmrWsError(text, '', reason)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+
+        window.addEventListener(
+          'error',
+          function(event) {
+            var text = '';
+            try {
+              text =
+                (event.message || '') +
+                ' ' +
+                (event.error && (event.error.message || '') + ' ' + (event.error.stack || ''));
+            } catch (e) {}
+            if (isViteHmrWsError(text, event.filename || '', event.error || event)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Jhalak Reels: Made in India</title>
     <meta name="description" content="Jhalak Reels: Made in India - Modern, responsive video and photo sharing platform with reels, stories, creator tools, and regional Indian content." />

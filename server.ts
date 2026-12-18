@@ -390,11 +390,13 @@ async function startServer() {
 
   if (!isProd) {
     let viteMiddlewares: express.RequestHandler | null = null;
+    let viteInitError: unknown = null;
     const vitePromise = (async () => {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
+          allowedHosts: true,
           hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
         },
         appType: 'spa',
@@ -402,8 +404,9 @@ async function startServer() {
       viteMiddlewares = vite.middlewares;
       return vite.middlewares;
     })().catch((err) => {
+      viteInitError = err;
       console.error('[Server] Vite initialization failed:', err);
-      throw err;
+      return null;
     });
 
     app.use(async (req, res, next) => {
@@ -411,11 +414,11 @@ async function startServer() {
         viteMiddlewares(req, res, next);
         return;
       }
-      try {
-        const mw = await vitePromise;
+      const mw = await vitePromise;
+      if (mw) {
         mw(req, res, next);
-      } catch (err) {
-        next(err);
+      } else {
+        next(viteInitError || new Error('Vite dev server failed to initialize'));
       }
     });
   } else {

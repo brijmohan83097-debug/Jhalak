@@ -349,7 +349,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
 
   // Helper to determine if a post belongs strictly to current profile user
-  const isMatchingUser = (p: any): boolean => {
+  const isMatchingUser = React.useCallback((p: any): boolean => {
     if (!p || typeof p !== 'object' || !p.id) return false;
     const targetUserId = (isOwnProfile ? (currentUser?.id || user?.id) : user?.id || '').trim().toLowerCase();
     const targetUsername = (isOwnProfile ? (currentUser?.username || user?.username) : user?.username || '').replace(/^@/, '').trim().toLowerCase();
@@ -371,7 +371,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return targetUsername === postUsername;
     }
     return false;
-  };
+  }, [isOwnProfile, currentUser?.id, currentUser?.username, currentUser?.email, user?.id, user?.username, user?.email]);
 
   // Load and display this profile user's uploaded posts (strictly filtered by current user)
   const resolvedUserPosts = React.useMemo(() => {
@@ -380,17 +380,32 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     const postMap = new Map<string, Post>();
 
     const getCanonicalId = (id?: string) => String(id || '').replace(/^(?:reel|post)-/i, '').trim();
+    const hasPermanentUrl = (p: any) => {
+      const m = String(p?.mediaUrl || '').trim();
+      const d = String(p?.downloadURL || '').trim();
+      return (Boolean(m) && !m.startsWith('blob:')) || (Boolean(d) && !d.startsWith('blob:'));
+    };
 
     const addIfMatching = (p: any) => {
       if (p && p.id && isMatchingUser(p) && !moderationService.isPermanentlyDeleted(p.id)) {
         const key = getCanonicalId(p.id) || p.id;
-        if (!postMap.has(key)) {
+        const existing = postMap.get(key);
+        if (!existing || (!hasPermanentUrl(existing) && hasPermanentUrl(p))) {
           postMap.set(key, p);
         }
       }
     };
 
-    // 1. Check user-specific localStorage key
+    // 1. Prefer fresh Firestore remote posts first so permanent URLs win over stale local cache
+    (firestoreUserPosts || []).forEach(addIfMatching);
+
+    // 2. Posts from props that match this user strictly
+    (userPosts || []).forEach(addIfMatching);
+
+    // 3. Posts directly attached to profile user object
+    (user.userPosts || user.posts || []).forEach(addIfMatching);
+
+    // 4. Check user-specific localStorage key
     try {
       const userPostsKey = `ig_user_posts_${targetUserId}`;
       const raw = localStorage.getItem(userPostsKey);
@@ -401,15 +416,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }
       }
     } catch {}
-
-    // 2. Check Firestore remote posts
-    (firestoreUserPosts || []).forEach(addIfMatching);
-
-    // 3. Posts from props that match this user strictly
-    (userPosts || []).forEach(addIfMatching);
-
-    // 4. Posts directly attached to profile user object
-    (user.userPosts || user.posts || []).forEach(addIfMatching);
 
     // 5. Global uploaded posts strictly matching target user ID
     try {
@@ -423,7 +429,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     } catch {}
 
     return Array.from(postMap.values());
-  }, [userPosts, user, currentUser, isOwnProfile, firestoreUserPosts]);
+  }, [userPosts, user, currentUser, isOwnProfile, firestoreUserPosts, isMatchingUser]);
 
   const [deletedPostIds, setDeletedPostIds] = useState<string[]>([]);
 
