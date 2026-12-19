@@ -426,17 +426,33 @@ export async function runStepByStepMediaUpload({
       finalDownloadUrl = cloudResult.url;
     } else {
       const cloudErrLabel = cloudResult.errorCode || 'storage/unknown';
-      console.warn('[Upload] Firebase Storage primary upload failed, trying /api/media fallback:', {
+      const cloudBucket = cloudResult.bucket ? ` [${cloudResult.bucket}]` : '';
+      const cloudStatus = cloudResult.statusCode !== undefined ? ` HTTP ${cloudResult.statusCode}` : '';
+      const rawServerResp = String(cloudResult.serverResponse || '').trim();
+      const shortServerResp = rawServerResp
+        ? rawServerResp.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+        : '';
+      const cloudCustomDataStr =
+        !shortServerResp && cloudResult.customData
+          ? JSON.stringify(cloudResult.customData).slice(0, 120)
+          : '';
+      const cloudDetailSuffix = shortServerResp || cloudCustomDataStr || '';
+
+      console.error('[Upload] Firebase Storage primary upload failed, trying /api/media fallback:', {
+        bucket: cloudResult.bucket,
         code: cloudErrLabel,
+        statusCode: cloudResult.statusCode,
+        serverResponse: cloudResult.serverResponse,
+        customData: cloudResult.customData,
         message: cloudResult.errorMessage,
       });
 
-      // 2. Fallback: Server-side media endpoint (/api/media/upload)
+      // 2. Fallback: Server-side media endpoint (/api/media/upload — only exists on Express server, not static Vercel)
       emit(
         'uploading',
         Math.max(40, Math.min(60, maxProgressPct)),
         'Firebase Storage unavailable — trying backup server...',
-        `Fallback after ${cloudErrLabel}`,
+        `Fallback after ${cloudErrLabel}${cloudStatus}`,
         0
       );
 
@@ -488,10 +504,15 @@ export async function runStepByStepMediaUpload({
           firebaseStorage: cloudResult,
           apiMedia: serverResult,
         });
+        const cloudSummary = `${cloudErrLabel}${cloudStatus}${cloudDetailSuffix ? `: ${cloudDetailSuffix}` : ''}`;
+        const vercelHint =
+          serverResult.status === 404
+            ? ' (Note: /api/media route sirf Express server par hai, static Vercel par client-side Firebase Storage enable karna hoga.)'
+            : '';
         return {
           success: false,
           errorCode: serverResult.errorCode || cloudResult.errorCode,
-          error: `Upload failed — Firebase Storage (${cloudErrLabel}) & /api/media (${serverDetail}) dono fail ho gaye.`,
+          error: `Upload failed — Firebase Storage${cloudBucket} (${cloudSummary}) | /api/media (${serverDetail})${vercelHint}`,
           mediaUrl: post.mediaUrl,
           downloadURL: post.downloadURL || post.mediaUrl,
         };

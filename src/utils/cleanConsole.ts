@@ -119,7 +119,13 @@ if (typeof window !== 'undefined') {
         typeof arg === 'string'
           ? arg
           : `${arg?.message || ''} ${arg?.stack || ''} ${String(arg)}`;
-      if (str.includes('Firestore Error:')) return false;
+      if (
+        str.includes('Firestore Error:') ||
+        str.includes('[StorageUploadDiagnostic]') ||
+        str.includes('[Upload]')
+      ) {
+        return false;
+      }
       const lower = str.toLowerCase();
       if (lower.includes('missing or insufficient permissions')) return false;
       if (isViteHmrWebSocketError(arg)) return true;

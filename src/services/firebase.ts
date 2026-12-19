@@ -135,15 +135,22 @@ const firebaseConfig = {
 export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
 
+const normalizeStorageBucket = (raw?: string): string => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  return trimmed
+    .replace(/^gs:\/\//i, '')
+    .replace(/^https?:\/\/storage\.googleapis\.com\//i, '')
+    .replace(/\/+$/, '');
+};
+
+export const activeStorageBucket = normalizeStorageBucket(firebaseConfig.storageBucket);
+
 // Initialize Auth and Storage
 export const auth = getAuth(app);
 export const storage = getStorage(
   app,
-  firebaseConfig.storageBucket
-    ? firebaseConfig.storageBucket.startsWith('gs://')
-      ? firebaseConfig.storageBucket
-      : `gs://${firebaseConfig.storageBucket}`
-    : undefined
+  activeStorageBucket ? `gs://${activeStorageBucket}` : undefined
 );
 
 // Increase upload and operation retries to 120s to prevent premature timeouts during video uploads
@@ -2602,55 +2609,51 @@ export interface FirebaseDirectUploadResult {
   url: string;
   errorCode?: string;
   errorMessage?: string;
+  bucket?: string;
+  statusCode?: number;
+  serverResponse?: string;
+  customData?: Record<string, any>;
 }
 
-/**
- * Direct Firebase Cloud Storage upload that returns either a permanent https:// downloadURL
- * or explicit error diagnostics (errorCode / errorMessage) without silently falling back.
- */
-export async function uploadMediaToFirebaseStorageDirect(
+function extractStorageErrorDetails(err: any, bucket: string): Omit<FirebaseDirectUploadResult, 'url'> {
+  const code = String(err?.code || 'storage/upload-failed');
+  const message = String(err?.message || 'Firebase Storage upload failed');
+  const rawCustomData =
+    err?.customData && typeof err.customData === 'object' ? { ...err.customData } : undefined;
+  const rawStatus =
+    typeof err?.status_ === 'number'
+      ? err.status_
+      : typeof err?.customData?.status === 'number'
+      ? err.customData.status
+      : undefined;
+  const rawServerResponse =
+    err?.customData?.serverResponse || err?.serverResponse || '';
+  const serverResponse =
+    typeof rawServerResponse === 'string'
+      ? rawServerResponse.trim()
+      : rawServerResponse
+      ? JSON.stringify(rawServerResponse)
+      : '';
+
+  return {
+    errorCode: code,
+    errorMessage: message,
+    bucket,
+    ...(rawStatus !== undefined ? { statusCode: rawStatus } : {}),
+    ...(serverResponse ? { serverResponse } : {}),
+    ...(rawCustomData ? { customData: rawCustomData } : {}),
+  };
+}
+
+function runSingleBucketUpload(
+  targetStorage: ReturnType<typeof getStorage>,
+  bucketName: string,
   fileOrBlob: File | Blob,
-  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
+  fileName: string,
+  contentType: string,
   onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
-  mediaId?: string,
   signal?: AbortSignal
 ): Promise<FirebaseDirectUploadResult> {
-  const MAX_LIMIT = 105 * 1024 * 1024;
-  if (fileOrBlob.size > MAX_LIMIT) {
-    const sizeMb = (fileOrBlob.size / (1024 * 1024)).toFixed(1);
-    return {
-      url: '',
-      errorCode: 'storage/file-too-large',
-      errorMessage: `File size (${sizeMb} MB) exceeds 100 MB limit`,
-    };
-  }
-
-  if (signal?.aborted) {
-    return {
-      url: '',
-      errorCode: 'storage/canceled',
-      errorMessage: 'Upload cancelled by user',
-    };
-  }
-
-  const mime = String(fileOrBlob.type || '').toLowerCase();
-  const isVideo = mime.includes('video') || folder === 'reels';
-  const ext = isVideo
-    ? mime.includes('webm')
-      ? 'webm'
-      : mime.includes('quicktime') || mime.includes('mov')
-      ? 'mov'
-      : 'mp4'
-    : mime.includes('png')
-    ? 'png'
-    : mime.includes('webp')
-    ? 'webp'
-    : 'jpg';
-  const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-  const fileName = `${folder}/${assignedId}.${ext}`;
-  const contentType =
-    mime || (isVideo ? (ext === 'webm' ? 'video/webm' : 'video/mp4') : 'image/jpeg');
-
   return new Promise<FirebaseDirectUploadResult>((resolve) => {
     let uploadTask: ReturnType<typeof uploadBytesResumable> | null = null;
     let finished = false;
@@ -2680,6 +2683,7 @@ export async function uploadMediaToFirebaseStorageDirect(
       }
       done({
         url: '',
+        bucket: bucketName,
         errorCode: 'storage/canceled',
         errorMessage: 'Upload cancelled by user',
       });
@@ -2696,8 +2700,9 @@ export async function uploadMediaToFirebaseStorageDirect(
       }
       done({
         url: '',
+        bucket: bucketName,
         errorCode: 'storage/connection-timeout',
-        errorMessage: 'Firebase Storage unresponsive (0 bytes after 25s)',
+        errorMessage: `Firebase Storage (${bucketName}) unresponsive (0 bytes after 25s)`,
       });
     }, 25000);
 
@@ -2710,13 +2715,14 @@ export async function uploadMediaToFirebaseStorageDirect(
       }
       done({
         url: '',
+        bucket: bucketName,
         errorCode: 'storage/timeout',
-        errorMessage: 'Firebase Storage upload timed out',
+        errorMessage: `Firebase Storage (${bucketName}) upload timed out`,
       });
     }, 180000);
 
     try {
-      const fileRef = ref(storage, fileName);
+      const fileRef = ref(targetStorage, fileName);
       uploadTask = uploadBytesResumable(fileRef, fileOrBlob, { contentType });
 
       uploadTask.on(
@@ -2737,6 +2743,7 @@ export async function uploadMediaToFirebaseStorageDirect(
               }
               done({
                 url: '',
+                bucket: bucketName,
                 errorCode: 'storage/transfer-stalled',
                 errorMessage: 'Firebase Storage transfer stalled (60s)',
               });
@@ -2749,10 +2756,14 @@ export async function uploadMediaToFirebaseStorageDirect(
         },
         (uploadError: any) => {
           if (finished) return;
-          const code = String(uploadError?.code || 'storage/upload-failed');
-          const msg = String(uploadError?.message || 'Firebase Storage upload failed');
-          console.warn('[Firebase Storage] Direct upload error:', code, msg);
-          done({ url: '', errorCode: code, errorMessage: msg });
+          const details = extractStorageErrorDetails(uploadError, bucketName);
+          console.error('[StorageUploadDiagnostic] Direct upload error:', {
+            ...details,
+            fileName,
+            contentType,
+            size: fileOrBlob.size,
+          });
+          done({ url: '', ...details });
         },
         async () => {
           if (finished) return;
@@ -2764,29 +2775,140 @@ export async function uploadMediaToFirebaseStorageDirect(
             const downloadUrl = await Promise.race([urlPromise, urlTimeout]);
             if (downloadUrl && (downloadUrl.startsWith('https://') || downloadUrl.startsWith('http://'))) {
               if (onProgress) onProgress(100, fileOrBlob.size, fileOrBlob.size);
-              done({ url: downloadUrl });
+              done({ url: downloadUrl, bucket: bucketName });
             } else {
               done({
                 url: '',
+                bucket: bucketName,
                 errorCode: 'storage/invalid-url',
                 errorMessage: 'Firebase Storage returned an invalid download URL',
               });
             }
           } catch (urlErr: any) {
-            const code = String(urlErr?.code || 'storage/download-url-failed');
-            const msg = String(urlErr?.message || 'Failed to retrieve downloadURL');
-            console.warn('[Firebase Storage] getDownloadURL error:', code, msg);
-            done({ url: '', errorCode: code, errorMessage: msg });
+            const details = extractStorageErrorDetails(urlErr, bucketName);
+            console.error('[StorageUploadDiagnostic] getDownloadURL error:', details);
+            done({ url: '', ...details });
           }
         }
       );
     } catch (initErr: any) {
-      const code = String(initErr?.code || 'storage/init-failed');
-      const msg = String(initErr?.message || 'Firebase Storage initialization failed');
-      console.warn('[Firebase Storage] Init error:', code, msg);
-      done({ url: '', errorCode: code, errorMessage: msg });
+      const details = extractStorageErrorDetails(initErr, bucketName);
+      console.error('[StorageUploadDiagnostic] Init error:', details);
+      done({ url: '', ...details });
     }
   });
+}
+
+/**
+ * Direct Firebase Cloud Storage upload that returns either a permanent https:// downloadURL
+ * or explicit error diagnostics (errorCode, statusCode, serverResponse, customData, bucket).
+ */
+export async function uploadMediaToFirebaseStorageDirect(
+  fileOrBlob: File | Blob,
+  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
+  onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
+  mediaId?: string,
+  signal?: AbortSignal
+): Promise<FirebaseDirectUploadResult> {
+  const MAX_LIMIT = 105 * 1024 * 1024;
+  if (fileOrBlob.size > MAX_LIMIT) {
+    const sizeMb = (fileOrBlob.size / (1024 * 1024)).toFixed(1);
+    return {
+      url: '',
+      bucket: activeStorageBucket,
+      errorCode: 'storage/file-too-large',
+      errorMessage: `File size (${sizeMb} MB) exceeds 100 MB limit`,
+    };
+  }
+
+  if (signal?.aborted) {
+    return {
+      url: '',
+      bucket: activeStorageBucket,
+      errorCode: 'storage/canceled',
+      errorMessage: 'Upload cancelled by user',
+    };
+  }
+
+  const mime = String(fileOrBlob.type || '').toLowerCase();
+  const isVideo = mime.includes('video') || folder === 'reels';
+  const ext = isVideo
+    ? mime.includes('webm')
+      ? 'webm'
+      : mime.includes('quicktime') || mime.includes('mov')
+      ? 'mov'
+      : 'mp4'
+    : mime.includes('png')
+    ? 'png'
+    : mime.includes('webp')
+    ? 'webp'
+    : 'jpg';
+  const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const fileName = `${folder}/${assignedId}.${ext}`;
+  const contentType =
+    mime || (isVideo ? (ext === 'webm' ? 'video/webm' : 'video/mp4') : 'image/jpeg');
+
+  const primaryResult = await runSingleBucketUpload(
+    storage,
+    activeStorageBucket || firebaseConfig.storageBucket,
+    fileOrBlob,
+    fileName,
+    contentType,
+    onProgress,
+    signal
+  );
+
+  if (primaryResult.url || signal?.aborted) {
+    return primaryResult;
+  }
+
+  // If primary *.firebasestorage.app bucket returned 404 / bucket-not-found, try legacy <projectId>.appspot.com once
+  const looksLikeMissingBucket =
+    primaryResult.statusCode === 404 ||
+    primaryResult.errorCode === 'storage/bucket-not-found' ||
+    String(primaryResult.serverResponse || '').toLowerCase().includes('does not exist') ||
+    String(primaryResult.serverResponse || '').includes('404');
+
+  if (
+    looksLikeMissingBucket &&
+    activeStorageBucket.endsWith('.firebasestorage.app') &&
+    firebaseConfig.projectId
+  ) {
+    const legacyBucket = `${firebaseConfig.projectId}.appspot.com`;
+    console.warn('[StorageUploadDiagnostic] Primary bucket returned 404/not-found, retrying legacy bucket:', {
+      primaryBucket: activeStorageBucket,
+      legacyBucket,
+      primaryStatus: primaryResult.statusCode,
+      primaryServerResponse: primaryResult.serverResponse,
+    });
+    try {
+      const legacyStorage = getStorage(app, `gs://${legacyBucket}`);
+      legacyStorage.maxUploadRetryTime = 120000;
+      legacyStorage.maxOperationRetryTime = 120000;
+      const legacyResult = await runSingleBucketUpload(
+        legacyStorage,
+        legacyBucket,
+        fileOrBlob,
+        fileName,
+        contentType,
+        onProgress,
+        signal
+      );
+      if (legacyResult.url) {
+        return legacyResult;
+      }
+      // Return primary error if legacy also failed, keeping concise note of both
+      return {
+        ...primaryResult,
+        serverResponse: primaryResult.serverResponse || legacyResult.serverResponse,
+        errorMessage: `${primaryResult.errorMessage} | legacy ${legacyBucket}: ${legacyResult.errorCode}${legacyResult.statusCode ? ` HTTP ${legacyResult.statusCode}` : ''}`,
+      };
+    } catch {
+      return primaryResult;
+    }
+  }
+
+  return primaryResult;
 }
 
 export async function uploadMediaToStorage(
