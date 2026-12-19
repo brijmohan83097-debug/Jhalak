@@ -325,6 +325,9 @@ export interface FirebaseDiagnosticStatus {
  * Actively checks Firebase configuration and verifies connection to Firestore and Storage.
  */
 export async function verifyFirebaseConfig(): Promise<FirebaseDiagnosticStatus> {
+  // Always clear cached bucket-missing state when user explicitly verifies config
+  missingBucketCache.clear();
+
   const isConfigActive = Boolean(
     firebaseConfig.apiKey &&
     firebaseConfig.projectId &&
@@ -348,28 +351,37 @@ export async function verifyFirebaseConfig(): Promise<FirebaseDiagnosticStatus> 
   let storageStatusMessage = 'Checking bucket...';
 
   try {
-    // Probe storage bucket with a lightweight upload probe
-    const probeRef = ref(storage, '.health_check_probe');
-    try {
-      await uploadBytes(probeRef, new Uint8Array([0]), { contentType: 'text/plain' });
-      storageReachable = true;
-      storageStatusMessage = 'Storage bucket is active, reachable, and writable.';
-      deleteObject(probeRef).catch(() => {});
-    } catch (err: any) {
-      const is404 =
-        String(err?.status_) === '404' ||
-        err?.code === 'storage/bucket-not-found' ||
-        (err?.serverResponse && err.serverResponse.includes('404'));
-      if (is404) {
-        storageReachable = false;
-        storageStatusCode = 404;
-        storageStatusMessage = `Cloud Storage bucket "${firebaseConfig.storageBucket}" was not found (404). Cloud Storage must be enabled in the Firebase Console for project "${firebaseConfig.projectId}". Offline caching is disabled to prevent browser storage exhaustion.`;
-      } else if (err.code === 'storage/unauthorized') {
+    const bucketToCheck = activeStorageBucket || firebaseConfig.storageBucket;
+    const probeState = await probeStorageBucketExists(bucketToCheck);
+    if (probeState === 'missing') {
+      storageReachable = false;
+      storageStatusCode = 404;
+      storageStatusMessage = `Cloud Storage bucket "${bucketToCheck}" was not found (404). Enable Cloud Storage in the Firebase Console for project "${firebaseConfig.projectId}": https://console.firebase.google.com/project/${firebaseConfig.projectId}/storage`;
+    } else {
+      // Probe storage bucket with a lightweight upload probe
+      const probeRef = ref(storage, '.health_check_probe');
+      try {
+        await uploadBytes(probeRef, new Uint8Array([0]), { contentType: 'text/plain' });
         storageReachable = true;
-        storageStatusMessage = 'Storage bucket is active and reachable (access rules active).';
-      } else {
-        storageStatusCode = err.code || err?.status_;
-        storageStatusMessage = `Storage bucket unreachable: ${err.message || err.code}`;
+        storageStatusMessage = 'Storage bucket is active, reachable, and writable.';
+        deleteObject(probeRef).catch(() => {});
+      } catch (err: any) {
+        const is404 =
+          String(err?.status_) === '404' ||
+          err?.code === 'storage/bucket-not-found' ||
+          (err?.serverResponse && String(err.serverResponse).includes('404'));
+        if (is404) {
+          markBucketMissing(bucketToCheck);
+          storageReachable = false;
+          storageStatusCode = 404;
+          storageStatusMessage = `Cloud Storage bucket "${bucketToCheck}" was not found (404). Enable Cloud Storage in the Firebase Console for project "${firebaseConfig.projectId}": https://console.firebase.google.com/project/${firebaseConfig.projectId}/storage`;
+        } else if (err.code === 'storage/unauthorized') {
+          storageReachable = true;
+          storageStatusMessage = 'Storage bucket is active and reachable (access rules active).';
+        } else {
+          storageStatusCode = err.code || err?.status_;
+          storageStatusMessage = `Storage bucket unreachable: ${err.message || err.code}`;
+        }
       }
     }
   } catch (err: any) {
@@ -2615,9 +2627,85 @@ export interface FirebaseDirectUploadResult {
   customData?: Record<string, any>;
 }
 
+const MISSING_BUCKET_CACHE_TTL_MS = 2 * 60 * 1000;
+const missingBucketCache = new Map<string, number>();
+
+function isBucketCachedMissing(bucket: string): boolean {
+  if (!bucket) return false;
+  const cachedAt = missingBucketCache.get(bucket);
+  if (!cachedAt) return false;
+  if (Date.now() - cachedAt > MISSING_BUCKET_CACHE_TTL_MS) {
+    missingBucketCache.delete(bucket);
+    return false;
+  }
+  return true;
+}
+
+function markBucketMissing(bucket: string): void {
+  if (bucket) {
+    missingBucketCache.set(bucket, Date.now());
+  }
+}
+
+function normalizeUploadContentType(rawMime: string, isVideo: boolean, ext: string): string {
+  const baseMime = String(rawMime || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (baseMime && /^[a-z]+\/[a-z0-9.+-]+$/i.test(baseMime)) {
+    return baseMime;
+  }
+  if (isVideo) {
+    if (ext === 'webm') return 'video/webm';
+    if (ext === 'mov') return 'video/quicktime';
+    return 'video/mp4';
+  }
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  return 'image/jpeg';
+}
+
+async function probeStorageBucketExists(
+  bucket: string,
+  signal?: AbortSignal
+): Promise<'exists' | 'missing' | 'unknown'> {
+  if (!bucket) return 'missing';
+  if (isBucketCachedMissing(bucket)) return 'missing';
+  if (typeof fetch !== 'function') return 'unknown';
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3500);
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const res = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
+      {
+        method: 'GET',
+        signal: controller.signal,
+      }
+    );
+    if (res.status === 404) {
+      markBucketMissing(bucket);
+      return 'missing';
+    }
+    if (res.status === 200 || res.status === 401 || res.status === 403) {
+      missingBucketCache.delete(bucket);
+      return 'exists';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 function extractStorageErrorDetails(err: any, bucket: string): Omit<FirebaseDirectUploadResult, 'url'> {
-  const code = String(err?.code || 'storage/upload-failed');
-  const message = String(err?.message || 'Firebase Storage upload failed');
+  const rawCode = String(err?.code || 'storage/upload-failed');
+  const rawMessage = String(err?.message || 'Firebase Storage upload failed');
   const rawCustomData =
     err?.customData && typeof err.customData === 'object' ? { ...err.customData } : undefined;
   const rawStatus =
@@ -2628,16 +2716,27 @@ function extractStorageErrorDetails(err: any, bucket: string): Omit<FirebaseDire
       : undefined;
   const rawServerResponse =
     err?.customData?.serverResponse || err?.serverResponse || '';
-  const serverResponse =
+  let serverResponse =
     typeof rawServerResponse === 'string'
       ? rawServerResponse.trim()
       : rawServerResponse
       ? JSON.stringify(rawServerResponse)
       : '';
 
+  const isMissingBucket =
+    rawStatus === 404 ||
+    rawCode === 'storage/bucket-not-found' ||
+    serverResponse.toLowerCase().includes('does not exist');
+
+  if (isMissingBucket && !serverResponse) {
+    serverResponse = `Bucket "${bucket}" does not exist (HTTP 404). Enable Cloud Storage in Firebase Console for project "${firebaseConfig.projectId}".`;
+  }
+
   return {
-    errorCode: code,
-    errorMessage: message,
+    errorCode: isMissingBucket ? 'storage/bucket-not-found' : rawCode,
+    errorMessage: isMissingBucket
+      ? `Cloud Storage bucket "${bucket}" not found (HTTP 404). Enable Storage in Firebase Console for project "${firebaseConfig.projectId}".`
+      : rawMessage,
     bucket,
     ...(rawStatus !== undefined ? { statusCode: rawStatus } : {}),
     ...(serverResponse ? { serverResponse } : {}),
@@ -2757,12 +2856,24 @@ function runSingleBucketUpload(
         (uploadError: any) => {
           if (finished) return;
           const details = extractStorageErrorDetails(uploadError, bucketName);
-          console.error('[StorageUploadDiagnostic] Direct upload error:', {
-            ...details,
-            fileName,
-            contentType,
-            size: fileOrBlob.size,
-          });
+          const isMissingBucket =
+            details.statusCode === 404 || details.errorCode === 'storage/bucket-not-found';
+          if (isMissingBucket) {
+            markBucketMissing(bucketName);
+            console.warn('[StorageUploadDiagnostic] Bucket not found (404):', {
+              ...details,
+              fileName,
+              contentType,
+              size: fileOrBlob.size,
+            });
+          } else {
+            console.error('[StorageUploadDiagnostic] Direct upload error:', {
+              ...details,
+              fileName,
+              contentType,
+              size: fileOrBlob.size,
+            });
+          }
           done({ url: '', ...details });
         },
         async () => {
@@ -2845,41 +2956,84 @@ export async function uploadMediaToFirebaseStorageDirect(
     : 'jpg';
   const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const fileName = `${folder}/${assignedId}.${ext}`;
-  const contentType =
-    mime || (isVideo ? (ext === 'webm' ? 'video/webm' : 'video/mp4') : 'image/jpeg');
+  const contentType = normalizeUploadContentType(mime, isVideo, ext);
+  const primaryBucket = activeStorageBucket || firebaseConfig.storageBucket;
+  const canTryLegacy =
+    Boolean(firebaseConfig.projectId) && primaryBucket.endsWith('.firebasestorage.app');
+  const legacyBucket = canTryLegacy ? `${firebaseConfig.projectId}.appspot.com` : '';
 
-  const primaryResult = await runSingleBucketUpload(
-    storage,
-    activeStorageBucket || firebaseConfig.storageBucket,
-    fileOrBlob,
-    fileName,
-    contentType,
-    onProgress,
-    signal
-  );
+  // Fast check to avoid uploading multi-MB videos to a bucket that does not exist (HTTP 404)
+  const primaryProbe = await probeStorageBucketExists(primaryBucket, signal);
+  if (signal?.aborted) {
+    return {
+      url: '',
+      bucket: primaryBucket,
+      errorCode: 'storage/canceled',
+      errorMessage: 'Upload cancelled by user',
+    };
+  }
+
+  let primaryResult: FirebaseDirectUploadResult;
+  if (primaryProbe === 'missing') {
+    primaryResult = {
+      url: '',
+      bucket: primaryBucket,
+      statusCode: 404,
+      errorCode: 'storage/bucket-not-found',
+      serverResponse: `Bucket "${primaryBucket}" does not exist (HTTP 404). Enable Cloud Storage in Firebase Console for project "${firebaseConfig.projectId}".`,
+      errorMessage: `Cloud Storage bucket "${primaryBucket}" not found (HTTP 404). Enable Storage in Firebase Console for project "${firebaseConfig.projectId}".`,
+    };
+  } else {
+    primaryResult = await runSingleBucketUpload(
+      storage,
+      primaryBucket,
+      fileOrBlob,
+      fileName,
+      contentType,
+      onProgress,
+      signal
+    );
+  }
 
   if (primaryResult.url || signal?.aborted) {
     return primaryResult;
   }
 
-  // If primary *.firebasestorage.app bucket returned 404 / bucket-not-found, try legacy <projectId>.appspot.com once
+  // If primary *.firebasestorage.app bucket returned 404 / bucket-not-found, check legacy <projectId>.appspot.com once
   const looksLikeMissingBucket =
     primaryResult.statusCode === 404 ||
     primaryResult.errorCode === 'storage/bucket-not-found' ||
     String(primaryResult.serverResponse || '').toLowerCase().includes('does not exist') ||
     String(primaryResult.serverResponse || '').includes('404');
 
-  if (
-    looksLikeMissingBucket &&
-    activeStorageBucket.endsWith('.firebasestorage.app') &&
-    firebaseConfig.projectId
-  ) {
-    const legacyBucket = `${firebaseConfig.projectId}.appspot.com`;
-    console.warn('[StorageUploadDiagnostic] Primary bucket returned 404/not-found, retrying legacy bucket:', {
-      primaryBucket: activeStorageBucket,
+  if (looksLikeMissingBucket && legacyBucket) {
+    const legacyProbe = await probeStorageBucketExists(legacyBucket, signal);
+    if (signal?.aborted) {
+      return {
+        url: '',
+        bucket: legacyBucket,
+        errorCode: 'storage/canceled',
+        errorMessage: 'Upload cancelled by user',
+      };
+    }
+
+    if (legacyProbe === 'missing') {
+      console.warn('[StorageUploadDiagnostic] Firebase Storage buckets not provisioned (404):', {
+        primaryBucket,
+        legacyBucket,
+        projectId: firebaseConfig.projectId,
+        consoleUrl: `https://console.firebase.google.com/project/${firebaseConfig.projectId}/storage`,
+      });
+      return {
+        ...primaryResult,
+        errorMessage: `Cloud Storage bucket not found (404) for "${primaryBucket}" or "${legacyBucket}". Enable Storage at https://console.firebase.google.com/project/${firebaseConfig.projectId}/storage`,
+      };
+    }
+
+    console.warn('[StorageUploadDiagnostic] Primary bucket returned 404, retrying legacy bucket:', {
+      primaryBucket,
       legacyBucket,
       primaryStatus: primaryResult.statusCode,
-      primaryServerResponse: primaryResult.serverResponse,
     });
     try {
       const legacyStorage = getStorage(app, `gs://${legacyBucket}`);
@@ -2897,7 +3051,6 @@ export async function uploadMediaToFirebaseStorageDirect(
       if (legacyResult.url) {
         return legacyResult;
       }
-      // Return primary error if legacy also failed, keeping concise note of both
       return {
         ...primaryResult,
         serverResponse: primaryResult.serverResponse || legacyResult.serverResponse,

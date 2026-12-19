@@ -438,20 +438,33 @@ export async function runStepByStepMediaUpload({
           : '';
       const cloudDetailSuffix = shortServerResp || cloudCustomDataStr || '';
 
-      console.error('[Upload] Firebase Storage primary upload failed, trying /api/media fallback:', {
-        bucket: cloudResult.bucket,
-        code: cloudErrLabel,
-        statusCode: cloudResult.statusCode,
-        serverResponse: cloudResult.serverResponse,
-        customData: cloudResult.customData,
-        message: cloudResult.errorMessage,
-      });
+      const isMissingBucket =
+        cloudResult.statusCode === 404 || cloudResult.errorCode === 'storage/bucket-not-found';
+      if (isMissingBucket) {
+        console.warn('[Upload] Firebase Storage bucket not found (404), trying /api/media fallback:', {
+          bucket: cloudResult.bucket,
+          code: cloudErrLabel,
+          statusCode: cloudResult.statusCode,
+          message: cloudResult.errorMessage,
+        });
+      } else {
+        console.error('[Upload] Firebase Storage primary upload failed, trying /api/media fallback:', {
+          bucket: cloudResult.bucket,
+          code: cloudErrLabel,
+          statusCode: cloudResult.statusCode,
+          serverResponse: cloudResult.serverResponse,
+          customData: cloudResult.customData,
+          message: cloudResult.errorMessage,
+        });
+      }
 
       // 2. Fallback: Server-side media endpoint (/api/media/upload — only exists on Express server, not static Vercel)
       emit(
         'uploading',
         Math.max(40, Math.min(60, maxProgressPct)),
-        'Firebase Storage unavailable — trying backup server...',
+        isMissingBucket
+          ? 'Uploading via app server (/api/media)...'
+          : 'Firebase Storage unavailable — trying backup server...',
         `Fallback after ${cloudErrLabel}${cloudStatus}`,
         0
       );
@@ -505,14 +518,15 @@ export async function runStepByStepMediaUpload({
           apiMedia: serverResult,
         });
         const cloudSummary = `${cloudErrLabel}${cloudStatus}${cloudDetailSuffix ? `: ${cloudDetailSuffix}` : ''}`;
-        const vercelHint =
-          serverResult.status === 404
-            ? ' (Note: /api/media route sirf Express server par hai, static Vercel par client-side Firebase Storage enable karna hoga.)'
-            : '';
+        const setupHint = isMissingBucket
+          ? ' — Firebase Console mein project "brijchat-b281e" ke liye Cloud Storage enable karein (https://console.firebase.google.com/project/brijchat-b281e/storage).'
+          : serverResult.status === 404
+          ? ' (Note: /api/media route sirf Express server par hai, static Vercel par client-side Firebase Storage enable karna hoga.)'
+          : '';
         return {
           success: false,
-          errorCode: serverResult.errorCode || cloudResult.errorCode,
-          error: `Upload failed — Firebase Storage${cloudBucket} (${cloudSummary}) | /api/media (${serverDetail})${vercelHint}`,
+          errorCode: cloudResult.errorCode || serverResult.errorCode,
+          error: `Upload failed — Firebase Storage${cloudBucket} (${cloudSummary}) | /api/media (${serverDetail})${setupHint}`,
           mediaUrl: post.mediaUrl,
           downloadURL: post.downloadURL || post.mediaUrl,
         };
