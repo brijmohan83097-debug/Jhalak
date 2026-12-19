@@ -2598,6 +2598,197 @@ export async function submitAccountDeletionRequest(
  * If Firebase Storage is unreachable or the bucket does not exist, an explicit error is thrown
  * so the UI can display a clear, actionable warning.
  */
+export interface FirebaseDirectUploadResult {
+  url: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+/**
+ * Direct Firebase Cloud Storage upload that returns either a permanent https:// downloadURL
+ * or explicit error diagnostics (errorCode / errorMessage) without silently falling back.
+ */
+export async function uploadMediaToFirebaseStorageDirect(
+  fileOrBlob: File | Blob,
+  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
+  onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
+  mediaId?: string,
+  signal?: AbortSignal
+): Promise<FirebaseDirectUploadResult> {
+  const MAX_LIMIT = 105 * 1024 * 1024;
+  if (fileOrBlob.size > MAX_LIMIT) {
+    const sizeMb = (fileOrBlob.size / (1024 * 1024)).toFixed(1);
+    return {
+      url: '',
+      errorCode: 'storage/file-too-large',
+      errorMessage: `File size (${sizeMb} MB) exceeds 100 MB limit`,
+    };
+  }
+
+  if (signal?.aborted) {
+    return {
+      url: '',
+      errorCode: 'storage/canceled',
+      errorMessage: 'Upload cancelled by user',
+    };
+  }
+
+  const mime = String(fileOrBlob.type || '').toLowerCase();
+  const isVideo = mime.includes('video') || folder === 'reels';
+  const ext = isVideo
+    ? mime.includes('webm')
+      ? 'webm'
+      : mime.includes('quicktime') || mime.includes('mov')
+      ? 'mov'
+      : 'mp4'
+    : mime.includes('png')
+    ? 'png'
+    : mime.includes('webp')
+    ? 'webp'
+    : 'jpg';
+  const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const fileName = `${folder}/${assignedId}.${ext}`;
+  const contentType =
+    mime || (isVideo ? (ext === 'webm' ? 'video/webm' : 'video/mp4') : 'image/jpeg');
+
+  return new Promise<FirebaseDirectUploadResult>((resolve) => {
+    let uploadTask: ReturnType<typeof uploadBytesResumable> | null = null;
+    let finished = false;
+    let connectionTimeout: ReturnType<typeof setTimeout> | null = null;
+    let stallTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (connectionTimeout) clearTimeout(connectionTimeout);
+      if (stallTimeout) clearTimeout(stallTimeout);
+      connectionTimeout = null;
+      stallTimeout = null;
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const done = (result: FirebaseDirectUploadResult) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      if (uploadTask) {
+        try {
+          uploadTask.cancel();
+        } catch {}
+      }
+      done({
+        url: '',
+        errorCode: 'storage/canceled',
+        errorMessage: 'Upload cancelled by user',
+      });
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    // 25s connection guard if 0 bytes transferred
+    connectionTimeout = setTimeout(() => {
+      if (uploadTask) {
+        try {
+          uploadTask.cancel();
+        } catch {}
+      }
+      done({
+        url: '',
+        errorCode: 'storage/connection-timeout',
+        errorMessage: 'Firebase Storage unresponsive (0 bytes after 25s)',
+      });
+    }, 25000);
+
+    // 180s overall ceiling for large mobile videos
+    stallTimeout = setTimeout(() => {
+      if (uploadTask) {
+        try {
+          uploadTask.cancel();
+        } catch {}
+      }
+      done({
+        url: '',
+        errorCode: 'storage/timeout',
+        errorMessage: 'Firebase Storage upload timed out',
+      });
+    }, 180000);
+
+    try {
+      const fileRef = ref(storage, fileName);
+      uploadTask = uploadBytesResumable(fileRef, fileOrBlob, { contentType });
+
+      uploadTask.on(
+        'state_changed',
+        (snapshot) => {
+          if (finished) return;
+          if (snapshot.bytesTransferred > 0 && connectionTimeout) {
+            clearTimeout(connectionTimeout);
+            connectionTimeout = null;
+          }
+          if (snapshot.bytesTransferred > 0) {
+            if (stallTimeout) clearTimeout(stallTimeout);
+            stallTimeout = setTimeout(() => {
+              if (uploadTask) {
+                try {
+                  uploadTask.cancel();
+                } catch {}
+              }
+              done({
+                url: '',
+                errorCode: 'storage/transfer-stalled',
+                errorMessage: 'Firebase Storage transfer stalled (60s)',
+              });
+            }, 60000);
+          }
+          if (snapshot.totalBytes > 0 && onProgress) {
+            const rawPct = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
+            onProgress(Math.min(99, Math.max(2, rawPct)), snapshot.bytesTransferred, snapshot.totalBytes);
+          }
+        },
+        (uploadError: any) => {
+          if (finished) return;
+          const code = String(uploadError?.code || 'storage/upload-failed');
+          const msg = String(uploadError?.message || 'Firebase Storage upload failed');
+          console.warn('[Firebase Storage] Direct upload error:', code, msg);
+          done({ url: '', errorCode: code, errorMessage: msg });
+        },
+        async () => {
+          if (finished) return;
+          try {
+            const urlPromise = getDownloadURL(uploadTask!.snapshot.ref);
+            const urlTimeout = new Promise<string>((_, rej) =>
+              setTimeout(() => rej(new Error('getDownloadURL timeout (15s)')), 15000)
+            );
+            const downloadUrl = await Promise.race([urlPromise, urlTimeout]);
+            if (downloadUrl && (downloadUrl.startsWith('https://') || downloadUrl.startsWith('http://'))) {
+              if (onProgress) onProgress(100, fileOrBlob.size, fileOrBlob.size);
+              done({ url: downloadUrl });
+            } else {
+              done({
+                url: '',
+                errorCode: 'storage/invalid-url',
+                errorMessage: 'Firebase Storage returned an invalid download URL',
+              });
+            }
+          } catch (urlErr: any) {
+            const code = String(urlErr?.code || 'storage/download-url-failed');
+            const msg = String(urlErr?.message || 'Failed to retrieve downloadURL');
+            console.warn('[Firebase Storage] getDownloadURL error:', code, msg);
+            done({ url: '', errorCode: code, errorMessage: msg });
+          }
+        }
+      );
+    } catch (initErr: any) {
+      const code = String(initErr?.code || 'storage/init-failed');
+      const msg = String(initErr?.message || 'Firebase Storage initialization failed');
+      console.warn('[Firebase Storage] Init error:', code, msg);
+      done({ url: '', errorCode: code, errorMessage: msg });
+    }
+  });
+}
+
 export async function uploadMediaToStorage(
   fileOrBlob: File | Blob,
   folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
@@ -2614,168 +2805,74 @@ export async function uploadMediaToStorage(
 
   const ext: 'mp4' | 'webm' | 'jpg' = fileOrBlob.type.includes('video') ? (fileOrBlob.type.includes('webm') ? 'webm' : 'mp4') : 'jpg';
   const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-  const fileName = `${folder}/${assignedId}.${ext}`;
   const effectiveOwnerId = (ownerId || auth.currentUser?.uid || '').trim();
 
-  // Permanent fallback: Upload to server-side media store or permanent CDN URL (never return temporary blob URL)
-  const fallbackLocalPersistence = async (): Promise<string> => {
-    // 1. Try server-side permanent disk storage (/api/media/upload)
-    try {
-      const formData = new FormData();
-      formData.append('filename', `${assignedId}.${ext}`);
-      formData.append('postId', assignedId);
-      if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
-      formData.append('media', fileOrBlob, `${assignedId}.${ext}`);
-      const res = await fetch(`/api/media/upload?postId=${assignedId}&filename=${assignedId}.${ext}`, {
-        method: 'POST',
-        headers: {
-          'X-Post-Id': assignedId,
-          'X-Filename': `${assignedId}.${ext}`,
-          ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
-        },
-        body: formData,
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.url || data.relativeUrl) {
-          if (onProgress) onProgress(100);
-          return data.relativeUrl || data.url;
-        }
+  // Primary attempt: Direct upload to Firebase Cloud Storage
+  const directResult = await uploadMediaToFirebaseStorageDirect(
+    fileOrBlob,
+    folder,
+    onProgress ? (pct) => onProgress(pct) : undefined,
+    assignedId
+  );
+
+  if (directResult.url) {
+    return directResult.url;
+  }
+
+  if (skipServerFallback) {
+    return '';
+  }
+
+  // Secondary fallback: Server-side media store (/api/media/upload)
+  try {
+    const formData = new FormData();
+    formData.append('filename', `${assignedId}.${ext}`);
+    formData.append('postId', assignedId);
+    if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
+    formData.append('media', fileOrBlob, `${assignedId}.${ext}`);
+    const res = await fetch(`/api/media/upload?postId=${assignedId}&filename=${assignedId}.${ext}`, {
+      method: 'POST',
+      headers: {
+        'X-Post-Id': assignedId,
+        'X-Filename': `${assignedId}.${ext}`,
+        ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
+      },
+      body: formData,
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.url || data.relativeUrl) {
+        if (onProgress) onProgress(100);
+        return data.relativeUrl || data.url;
       }
-    } catch (serverErr) {
-      console.warn('[Storage] Server fallback upload notice:', serverErr);
+    } else {
+      console.warn(`[Storage] /api/media/upload fallback failed with HTTP ${res.status} (${res.statusText || 'Error'})`);
     }
+  } catch (serverErr) {
+    console.warn('[Storage] Server fallback upload notice:', serverErr);
+  }
 
-    // 2. Cache locally in IndexedDB as secondary buffer
-    try {
-      await saveBlobToIndexedDB(assignedId, fileOrBlob);
-    } catch {}
+  // Cache locally in IndexedDB as secondary buffer
+  try {
+    await saveBlobToIndexedDB(assignedId, fileOrBlob);
+  } catch {}
 
-    if (onProgress) onProgress(100);
-    // 3. For videos, return permanent server URL or persistent base64 data URL
-    if (ext === 'mp4' || ext === 'webm') {
-      return `/api/media/${assignedId}.${ext}`;
+  if (onProgress) onProgress(100);
+  if (ext === 'mp4' || ext === 'webm') {
+    return `/api/media/${assignedId}.${ext}`;
+  }
+  try {
+    const dataUrl = await new Promise<string>((res, rej) => {
+      const reader = new FileReader();
+      reader.onload = () => res(reader.result as string);
+      reader.onerror = rej;
+      reader.readAsDataURL(fileOrBlob);
+    });
+    if (dataUrl && dataUrl.startsWith('data:image/')) {
+      return dataUrl;
     }
-    // For photos, return the real base64 data URL of the uploaded image so user's real photo is never replaced with abstract placeholders
-    try {
-      const dataUrl = await new Promise<string>((res, rej) => {
-        const reader = new FileReader();
-        reader.onload = () => res(reader.result as string);
-        reader.onerror = rej;
-        reader.readAsDataURL(fileOrBlob);
-      });
-      if (dataUrl && dataUrl.startsWith('data:image/')) {
-        return dataUrl;
-      }
-    } catch {}
-    return 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800';
-  };
-
-  // Primary attempt: Upload to Firebase Cloud Storage via uploadBytesResumable
-  return new Promise<string>((resolve) => {
-    let uploadTask: ReturnType<typeof uploadBytesResumable> | null = null;
-    let finished = false;
-    let connectionTimeout: any = null;
-    let totalTimeout: any = null;
-
-    const safeFinish = (url: string) => {
-      if (finished) return;
-      finished = true;
-      if (connectionTimeout) clearTimeout(connectionTimeout);
-      if (totalTimeout) clearTimeout(totalTimeout);
-      if (onProgress) onProgress(100);
-      resolve(url);
-    };
-
-    const triggerFallback = async (reason: string) => {
-      if (finished) return;
-      console.warn(`[Firebase Storage] Using fallback (${reason})`);
-      if (uploadTask) {
-        try {
-          uploadTask.cancel();
-        } catch {}
-      }
-      if (skipServerFallback) {
-        finished = true;
-        if (connectionTimeout) clearTimeout(connectionTimeout);
-        if (totalTimeout) clearTimeout(totalTimeout);
-        resolve('');
-        return;
-      }
-      const url = await fallbackLocalPersistence();
-      safeFinish(url);
-    };
-
-    // Stalling guard: If 0 bytes transferred after 15 seconds, switch to local persistence
-    connectionTimeout = setTimeout(() => {
-      if (!finished) {
-        triggerFallback('Connection timeout: storage service unresponsive');
-      }
-    }, 15000);
-
-    // Total timeout guard: Allow 120s for video upload
-    totalTimeout = setTimeout(() => {
-      if (!finished) {
-        triggerFallback('Total timeout exceeded (120s safeguard): switching to local persistence');
-      }
-    }, 120000);
-
-    try {
-      const fileRef = ref(storage, fileName);
-      const contentType = fileOrBlob.type || (ext === 'mp4' ? 'video/mp4' : 'image/jpeg');
-      uploadTask = uploadBytesResumable(fileRef, fileOrBlob, { contentType });
-
-      uploadTask.on(
-        'state_changed',
-        (snapshot) => {
-          if (finished) return;
-          if (snapshot.bytesTransferred > 0) {
-            if (connectionTimeout) {
-              clearTimeout(connectionTimeout);
-              connectionTimeout = null;
-            }
-            // Keep total timeout alive as long as bytes are actively flowing
-            if (totalTimeout) {
-              clearTimeout(totalTimeout);
-              totalTimeout = setTimeout(() => {
-                if (!finished) triggerFallback('Transfer stalled');
-              }, 60000);
-            }
-          }
-          if (snapshot.totalBytes > 0) {
-            const rawPct = Math.round(
-              (snapshot.bytesTransferred / snapshot.totalBytes) * 100
-            );
-            if (onProgress) {
-              onProgress(Math.min(99, Math.max(5, rawPct)));
-            }
-          }
-        },
-        async (uploadError: any) => {
-          if (finished) return;
-          console.warn('[Firebase Storage] Primary upload notice:', uploadError?.code || uploadError?.message);
-          await triggerFallback(uploadError?.message || 'Storage upload error');
-        },
-        async () => {
-          if (finished) return;
-          try {
-            const urlPromise = getDownloadURL(uploadTask!.snapshot.ref);
-            const urlTimeout = new Promise<string>((_, rej) =>
-              setTimeout(() => rej(new Error('getDownloadURL timeout')), 2000)
-            );
-            const downloadUrl = await Promise.race([urlPromise, urlTimeout]);
-            safeFinish(downloadUrl);
-          } catch (urlErr: any) {
-            console.warn('[Firebase Storage] URL fetch fallback:', urlErr?.message);
-            await triggerFallback('Download URL retrieval fallback');
-          }
-        }
-      );
-    } catch (initErr: any) {
-      console.warn('[Firebase Storage] Init fallback:', initErr?.message);
-      triggerFallback(initErr?.message || 'Storage initialization failed');
-    }
-  });
+  } catch {}
+  return 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800';
 }
 
 /**

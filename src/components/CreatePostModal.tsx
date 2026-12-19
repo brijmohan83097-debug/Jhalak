@@ -990,11 +990,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       if (!uploadResult.success || uploadResult.error) {
         setUploadStepProgress(null);
         setIsPublishing(false);
+        const errMsg = uploadResult.error || 'Video upload poora nahi ho saka.';
         setVideoAlert({
           title: 'Upload Failed',
-          message: uploadResult.error || 'Video upload poora nahi ho saka.',
+          message: errMsg,
           type: 'error',
         });
+        if (onShowToast) onShowToast(errMsg);
         return;
       }
 

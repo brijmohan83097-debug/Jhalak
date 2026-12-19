@@ -7,7 +7,7 @@ import {
   formatBytes,
 } from './videoCompressor';
 import { registerActiveMediaBlob, saveBlobToIndexedDB } from './persistentMediaStore';
-import { savePostToFirestore, uploadMediaToStorage } from '../services/firebase';
+import { savePostToFirestore, uploadMediaToFirebaseStorageDirect } from '../services/firebase';
 
 export type UploadStepKey =
   | 'validating'
@@ -87,16 +87,25 @@ export function validateImageFile(
   });
 }
 
+interface ServerUploadResult {
+  ok: boolean;
+  status: number;
+  errorCode?: string;
+  errorMessage?: string;
+  relativeUrl?: string;
+  url?: string;
+}
+
 function uploadViaXhrWithProgress(
   url: string,
   formData: FormData,
   headers: Record<string, string>,
   onBytesProgress: (loaded: number, total: number, pct: number) => void,
   signal?: AbortSignal
-): Promise<{ ok: boolean; relativeUrl?: string; url?: string }> {
+): Promise<ServerUploadResult> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
-      resolve({ ok: false });
+      resolve({ ok: false, status: 0, errorCode: 'ABORTED', errorMessage: 'Upload cancelled' });
       return;
     }
 
@@ -112,7 +121,7 @@ function uploadViaXhrWithProgress(
       try {
         xhr.abort();
       } catch {}
-      resolve({ ok: false });
+      resolve({ ok: false, status: 0, errorCode: 'ABORTED', errorMessage: 'Upload cancelled' });
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -128,25 +137,68 @@ function uploadViaXhrWithProgress(
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const data = JSON.parse(xhr.responseText || '{}');
+          if (data.relativeUrl || data.url) {
+            resolve({
+              ok: true,
+              status: xhr.status,
+              relativeUrl: data.relativeUrl,
+              url: data.url,
+            });
+            return;
+          }
           resolve({
-            ok: true,
-            relativeUrl: data.relativeUrl,
-            url: data.url,
+            ok: false,
+            status: xhr.status,
+            errorCode: 'INVALID_RESPONSE',
+            errorMessage: 'Server returned 2xx without media URL',
           });
           return;
-        } catch {}
+        } catch {
+          resolve({
+            ok: false,
+            status: xhr.status,
+            errorCode: 'INVALID_JSON',
+            errorMessage: `HTTP ${xhr.status}: Invalid JSON response from /api/media/upload`,
+          });
+          return;
+        }
       }
-      resolve({ ok: false });
+
+      let serverDetail = '';
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}');
+        serverDetail = String(parsed?.error || parsed?.message || '').trim();
+      } catch {
+        const rawText = String(xhr.responseText || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        serverDetail = rawText.slice(0, 80);
+      }
+      const statusLabel = xhr.statusText ? `${xhr.status} ${xhr.statusText}` : `HTTP ${xhr.status}`;
+      resolve({
+        ok: false,
+        status: xhr.status,
+        errorCode: `HTTP_${xhr.status}`,
+        errorMessage: serverDetail ? `${statusLabel}: ${serverDetail}` : statusLabel,
+      });
     };
 
     xhr.onerror = () => {
       signal?.removeEventListener('abort', onAbort);
-      resolve({ ok: false });
+      resolve({
+        ok: false,
+        status: 0,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: 'Network/CORS error reaching /api/media/upload',
+      });
     };
 
     xhr.ontimeout = () => {
       signal?.removeEventListener('abort', onAbort);
-      resolve({ ok: false });
+      resolve({
+        ok: false,
+        status: 0,
+        errorCode: 'TIMEOUT',
+        errorMessage: 'Request timed out (90s) reaching /api/media/upload',
+      });
     };
 
     xhr.timeout = 90000;
@@ -195,6 +247,7 @@ export async function runStepByStepMediaUpload({
   success: boolean;
   cancelled?: boolean;
   error?: string;
+  errorCode?: string;
   mediaUrl: string;
   downloadURL: string;
 }> {
@@ -307,12 +360,12 @@ export async function runStepByStepMediaUpload({
     return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
   }
 
-  // STEP 3: Uploading media to Server & Cloud Storage (35% -> 85%)
+  // STEP 3: Direct Firebase Storage Upload FIRST (permanent https:// URL), /api/media as fallback (35% -> 85%)
   emit(
     'uploading',
     36,
-    isVideo ? 'Uploading video...' : 'Uploading photo...',
-    totalBytes > 0 ? `0 KB / ${formatBytes(totalBytes)}` : 'Transferring media to Jhalak servers',
+    isVideo ? 'Uploading video to Firebase Storage...' : 'Uploading photo to Firebase Storage...',
+    totalBytes > 0 ? `0 KB / ${formatBytes(totalBytes)}` : 'Connecting to Firebase Cloud Storage',
     0
   );
 
@@ -326,23 +379,19 @@ export async function runStepByStepMediaUpload({
 
   if (file) {
     const effectiveOwnerId = (post.authorId || post.creatorId || post.userId || '').trim();
-    const formData = new FormData();
-    formData.append('filename', filename);
-    formData.append('postId', post.id);
-    if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
-    formData.append('media', file, filename);
+    const targetFolder = uploadFolder || (isVideo ? 'reels' : 'photos');
 
     let maxProgressPct = 36;
-    const updateUploadProgress = (pctRaw: number, loaded?: number) => {
+    const updateUploadProgress = (pctRaw: number, loaded?: number, labelOverride?: string) => {
       // Map 0..100 into 36..84
       const mapped = 36 + Math.round((Math.max(0, Math.min(100, pctRaw)) / 100) * 48);
-      if (mapped > maxProgressPct) {
-        maxProgressPct = mapped;
+      if (mapped > maxProgressPct || labelOverride) {
+        maxProgressPct = Math.max(maxProgressPct, mapped);
         const loadedVal = typeof loaded === 'number' ? loaded : Math.round((pctRaw / 100) * totalBytes);
         emit(
           'uploading',
           maxProgressPct,
-          isVideo ? 'Uploading video...' : 'Uploading photo...',
+          labelOverride || (isVideo ? 'Uploading video to Firebase Storage...' : 'Uploading photo to Firebase Storage...'),
           totalBytes > 0
             ? `${formatBytes(loadedVal)} / ${formatBytes(totalBytes)}`
             : 'Uploading to cloud storage...',
@@ -351,116 +400,116 @@ export async function runStepByStepMediaUpload({
       }
     };
 
-    const serverPromise = uploadViaXhrWithProgress(
-      `/api/media/upload?postId=${encodeURIComponent(post.id)}&filename=${encodeURIComponent(filename)}`,
-      formData,
-      {
-        'X-Post-Id': post.id,
-        'X-Filename': filename,
-        ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
-      },
-      (loaded, _total, pct) => updateUploadProgress(pct, loaded),
+    // 1. Primary: Direct upload to Firebase Cloud Storage (works on Vercel, PWA & mobile)
+    const cloudResult = await uploadMediaToFirebaseStorageDirect(
+      file,
+      targetFolder,
+      (pct, bytesTransferred) => updateUploadProgress(pct, bytesTransferred),
+      post.id,
       signal
     );
 
-    const targetFolder = uploadFolder || (isVideo ? 'reels' : 'photos');
-    // skipServerFallback = true prevents Firebase Storage failure from firing a duplicate POST /api/media/upload
-    const cloudPromise = uploadMediaToStorage(
-      file,
-      targetFolder,
-      (pct) => updateUploadProgress(pct),
-      post.id,
-      effectiveOwnerId,
-      true
-    ).catch(() => '');
-
-    const serverResult = await serverPromise;
     if (signal?.aborted) {
       return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
     }
 
-    const isLocalHost =
-      typeof window !== 'undefined' &&
-      /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(window.location.hostname);
-    const relPath = serverResult.relativeUrl || serverFallbackUrl;
-    const accessibleServerUrl =
-      serverResult.url &&
-      serverResult.url.startsWith('https://') &&
-      !serverResult.url.includes('localhost') &&
-      !serverResult.url.includes('127.0.0.1')
-        ? serverResult.url
-        : typeof window !== 'undefined' && window.location.protocol === 'https:' && !isLocalHost
-        ? `${window.location.origin}${relPath}`
-        : relPath;
+    const hasValidCloudUrl = Boolean(
+      cloudResult.url &&
+        !cloudResult.url.startsWith('blob:') &&
+        !cloudResult.url.includes('localhost') &&
+        !cloudResult.url.includes('127.0.0.1') &&
+        (cloudResult.url.startsWith('https://') || cloudResult.url.startsWith('http://'))
+    );
 
-    if (serverResult.ok) {
-      finalMediaUrl = accessibleServerUrl;
-      finalDownloadUrl = accessibleServerUrl;
+    if (hasValidCloudUrl) {
+      finalMediaUrl = cloudResult.url;
+      finalDownloadUrl = cloudResult.url;
+    } else {
+      const cloudErrLabel = cloudResult.errorCode || 'storage/unknown';
+      console.warn('[Upload] Firebase Storage primary upload failed, trying /api/media fallback:', {
+        code: cloudErrLabel,
+        message: cloudResult.errorMessage,
+      });
+
+      // 2. Fallback: Server-side media endpoint (/api/media/upload)
+      emit(
+        'uploading',
+        Math.max(40, Math.min(60, maxProgressPct)),
+        'Firebase Storage unavailable — trying backup server...',
+        `Fallback after ${cloudErrLabel}`,
+        0
+      );
+
+      const formData = new FormData();
+      formData.append('filename', filename);
+      formData.append('postId', post.id);
+      if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
+      formData.append('media', file, filename);
+
+      const serverResult = await uploadViaXhrWithProgress(
+        `/api/media/upload?postId=${encodeURIComponent(post.id)}&filename=${encodeURIComponent(filename)}`,
+        formData,
+        {
+          'X-Post-Id': post.id,
+          'X-Filename': filename,
+          ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
+        },
+        (loaded, _total, pct) =>
+          updateUploadProgress(pct, loaded, 'Uploading via backup server (/api/media)...'),
+        signal
+      );
+
+      if (signal?.aborted) {
+        return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
+      }
+
+      if (serverResult.ok) {
+        const isLocalHost =
+          typeof window !== 'undefined' &&
+          /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(window.location.hostname);
+        const relPath = serverResult.relativeUrl || serverFallbackUrl;
+        const accessibleServerUrl =
+          serverResult.url &&
+          serverResult.url.startsWith('https://') &&
+          !serverResult.url.includes('localhost') &&
+          !serverResult.url.includes('127.0.0.1')
+            ? serverResult.url
+            : typeof window !== 'undefined' && window.location.protocol === 'https:' && !isLocalHost
+            ? `${window.location.origin}${relPath}`
+            : relPath;
+        finalMediaUrl = accessibleServerUrl;
+        finalDownloadUrl = accessibleServerUrl;
+      } else {
+        const serverErrLabel = serverResult.status
+          ? `HTTP ${serverResult.status}`
+          : serverResult.errorCode || 'SERVER_ERROR';
+        const serverDetail = serverResult.errorMessage || serverErrLabel;
+        console.error('[Upload] Both Firebase Storage and /api/media failed:', {
+          firebaseStorage: cloudResult,
+          apiMedia: serverResult,
+        });
+        return {
+          success: false,
+          errorCode: serverResult.errorCode || cloudResult.errorCode,
+          error: `Upload failed — Firebase Storage (${cloudErrLabel}) & /api/media (${serverDetail}) dono fail ho gaye.`,
+          mediaUrl: post.mediaUrl,
+          downloadURL: post.downloadURL || post.mediaUrl,
+        };
+      }
     }
 
-    // Smoothly step through uploading percentage if local server responded very fast
+    // Smoothly step through uploading percentage if upload completed rapidly
     while (maxProgressPct < 82 && !signal?.aborted) {
-      maxProgressPct = Math.min(82, maxProgressPct + 14);
+      maxProgressPct = Math.min(82, maxProgressPct + 16);
       const simLoaded = Math.round(((maxProgressPct - 36) / 48) * totalBytes);
       emit(
         'uploading',
         maxProgressPct,
-        isVideo ? 'Uploading video...' : 'Uploading photo...',
+        isVideo ? 'Finalizing video upload...' : 'Finalizing photo upload...',
         totalBytes > 0 ? `${formatBytes(simLoaded)} / ${formatBytes(totalBytes)}` : 'Finalizing transfer...',
         simLoaded
       );
-      await wait(160, signal);
-    }
-
-    // Give Firebase Cloud Storage up to 2.5s extra to return CDN URL synchronously (returns immediately on 404)
-    const cloudUrl = await Promise.race([
-      cloudPromise,
-      wait(2500, signal).then(() => ''),
-    ]);
-
-    const hasValidCloudUrl = Boolean(
-      cloudUrl &&
-      !cloudUrl.startsWith('blob:') &&
-      !cloudUrl.includes('localhost') &&
-      !cloudUrl.includes('127.0.0.1') &&
-      (cloudUrl.startsWith('https://') || cloudUrl.startsWith('http://'))
-    );
-
-    if (hasValidCloudUrl) {
-      finalMediaUrl = cloudUrl;
-      finalDownloadUrl = cloudUrl;
-    } else if (!serverResult.ok) {
-      // Never save a dead blob: URL to Firestore when both Cloud Storage and media server failed
-      return {
-        success: false,
-        error: 'Media server upload failed. Please check your internet connection and try again.',
-        mediaUrl: post.mediaUrl,
-        downloadURL: post.downloadURL || post.mediaUrl,
-      };
-    } else {
-      // If cloud upload finishes shortly after, upgrade Firestore & live feeds automatically
-      cloudPromise.then((lateUrl) => {
-        if (
-          lateUrl &&
-          !lateUrl.startsWith('blob:') &&
-          !lateUrl.includes('localhost') &&
-          !lateUrl.includes('127.0.0.1') &&
-          (lateUrl.startsWith('https://') || lateUrl.startsWith('http://'))
-        ) {
-          savePostToFirestore({
-            ...post,
-            mediaUrl: lateUrl,
-            downloadURL: lateUrl,
-          }).catch(() => {});
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('jhalak:media_url_updated', {
-                detail: { postId: post.id, mediaUrl: lateUrl, downloadURL: lateUrl },
-              })
-            );
-          }
-        }
-      });
+      await wait(120, signal);
     }
   }
 

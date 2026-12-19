@@ -1985,10 +1985,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       }
       if (!storyUpload.success) {
         setIsSharing(false);
+        const errMsg = storyUpload.error || 'Story upload complete nahi ho saka.';
         setMediaValidationError({
           title: 'Story Upload Failed',
-          message: storyUpload.error || 'Story upload complete nahi ho saka.',
+          message: errMsg,
+          details: storyUpload.errorCode
+            ? `Error code: ${storyUpload.errorCode} • Firebase Storage rules aur network check karein.`
+            : undefined,
         });
+        if (onShowToast) onShowToast(errMsg);
         return;
       }
 
@@ -2138,13 +2143,17 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     if (!uploadResult.success) {
       setIsSharing(false);
       setUploadStepProgress(null);
+      const errMsg =
+        uploadResult.error || 'Video upload complete nahi ho saka. Kripya valid video (<= 60s) select karein.';
       setMediaValidationError({
-        title: 'Video Upload Blocked',
-        message: uploadResult.error || 'Video upload complete nahi ho saka. Kripya valid video (<= 60s) select karein.',
-        details: 'Max duration: 60 seconds • Supported formats: MP4, MOV, WebM (max 100 MB).',
+        title: uploadResult.errorCode ? 'Upload Failed' : 'Video Upload Blocked',
+        message: errMsg,
+        details: uploadResult.errorCode
+          ? `Error code: ${uploadResult.errorCode} • Check Firebase Storage rules/CORS or retry.`
+          : 'Max duration: 60 seconds • Supported formats: MP4, MOV, WebM (max 100 MB).',
       });
       if (onShowToast) {
-        onShowToast(uploadResult.error || 'Upload blocked. Please check your video file.');
+        onShowToast(errMsg);
       }
       return;
     }
