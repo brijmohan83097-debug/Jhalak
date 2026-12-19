@@ -502,35 +502,176 @@ export function isApiKeyError(err: any): boolean {
   );
 }
 
+const GOOGLE_REDIRECT_PENDING_KEY = 'jhalak_google_redirect_pending';
+
+export interface GoogleSignInResult {
+  user: FirebaseUser | null;
+  redirected: boolean;
+}
+
+export interface RedirectAuthCheckResult {
+  user: FirebaseUser | null;
+  error: any | null;
+  hadPendingRedirect: boolean;
+}
+
 /**
- * Standard Firebase Google Authentication:
- * Triggers official Google Auth popup using signInWithPopup(auth, new GoogleAuthProvider()).
- * Sets prompt: 'select_account' so all available Google accounts on the device/browser
- * are shown in the official Google account chooser every time.
+ * Detects mobile browsers, installed PWAs, or top-level Vercel preview URLs
+ * where pop-ups are frequently blocked or restricted.
  */
-export async function signInWithGoogle(): Promise<FirebaseUser> {
+export function isMobileOrPwaEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const ua = String(navigator.userAgent || '').toLowerCase();
+    const isMobileUa = /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini/.test(ua);
+    const isStandalonePwa =
+      (typeof window.matchMedia === 'function' &&
+        (window.matchMedia('(display-mode: standalone)').matches ||
+          window.matchMedia('(display-mode: fullscreen)').matches ||
+          window.matchMedia('(display-mode: minimal-ui)').matches)) ||
+      (navigator as any).standalone === true;
+    const isVercelPreview = /\.vercel\.app$/i.test(window.location.hostname || '');
+    return isMobileUa || isStandalonePwa || isVercelPreview;
+  } catch {
+    return false;
+  }
+}
+
+function isEmbeddedIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Returns a clear, user-friendly Hindi/English message for Firebase Google Auth errors.
+ */
+export function getGoogleAuthErrorMessage(err: any): string {
+  const code = String(err?.code || '').trim();
+  const hostname =
+    typeof window !== 'undefined' && window.location?.hostname
+      ? window.location.hostname
+      : 'this domain';
+
+  switch (code) {
+    case 'auth/popup-blocked':
+      return 'Pop-up block ho gaya hai. Redirect sign-in try karein ya browser settings mein pop-ups allow karein. (Pop-up was blocked — use redirect sign-in or allow pop-ups.)';
+    case 'auth/cancelled-popup-request':
+      return 'Pichhli Google login request cancel ho gayi ya window pehle se khuli thi. Kripya dobara tap karke sign-in karein. (Previous sign-in request was cancelled — please try again.)';
+    case 'auth/popup-closed-by-user':
+      return 'Google Sign-In window band ho gayi. Sign in karne ke liye dobara tap karein. (Sign-in window was closed.)';
+    case 'auth/unauthorized-domain':
+      return `Yeh domain (${hostname}) Firebase Auth mein authorized nahi hai. Firebase Console → Authentication → Settings → Authorized domains mein "${hostname}" add karein. (Unauthorized domain for Google Sign-In.)`;
+    case 'auth/network-request-failed':
+      return 'Internet connection mein dikkat hai. Network check karke dobara try karein. (Network error during sign-in.)';
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'Is browser/app view mein pop-up supported nahi hai — redirect sign-in try karein. (Pop-up not supported here.)';
+    case 'auth/web-storage-unsupported':
+      return 'Browser storage/cookies block hain. Kripya cookies enable karein aur Chrome/Safari mein try karein. (Web storage is blocked.)';
+    default:
+      return (
+        err?.message ||
+        'Google Sign-In complete nahi ho paaya. Kripya dobara try karein. (Unable to complete Google Sign-In.)'
+      );
+  }
+}
+
+function createGoogleProvider(): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({
     prompt: 'select_account',
   });
+  return provider;
+}
 
-  const result = await signInWithPopup(auth, provider);
-  return result.user;
+function shouldFallbackToRedirect(err: any): boolean {
+  const code = String(err?.code || '').trim();
+  if (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/operation-not-supported-in-this-environment'
+  ) {
+    return true;
+  }
+  if (code === 'auth/cancelled-popup-request' && isMobileOrPwaEnvironment()) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * Checks for a pending redirect authentication result when returning to the app
+ * Explicitly starts Google Sign-In via redirect flow (best fallback for mobile/PWA & Vercel previews).
  */
-export async function checkRedirectAuthResult(): Promise<FirebaseUser | null> {
+export async function signInWithGoogleRedirect(): Promise<void> {
+  const provider = createGoogleProvider();
+  try {
+    sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, String(Date.now()));
+  } catch {
+    // ignore storage restriction
+  }
+  await signInWithRedirect(auth, provider);
+}
+
+/**
+ * Standard Firebase Google Authentication:
+ * Tries signInWithPopup first (prompt: 'select_account').
+ * On mobile/PWA or Vercel preview URLs (top-level window), automatically falls back
+ * to signInWithRedirect when pop-ups are blocked or unsupported.
+ */
+export async function signInWithGoogle(): Promise<GoogleSignInResult> {
+  const provider = createGoogleProvider();
+  const canUseRedirectFallback = !isEmbeddedIframe();
+
+  try {
+    const result = await signInWithPopup(auth, provider);
+    try {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    } catch {}
+    return { user: result.user, redirected: false };
+  } catch (err: any) {
+    const code = String(err?.code || '').trim();
+    console.warn('[Firebase Auth] signInWithPopup error:', code, err?.message || err);
+
+    if (canUseRedirectFallback && shouldFallbackToRedirect(err)) {
+      console.info(
+        `[Firebase Auth] Falling back to signInWithRedirect after ${code} (mobile/PWA/Vercel or popup blocked).`
+      );
+      await signInWithGoogleRedirect();
+      return { user: null, redirected: true };
+    }
+
+    throw err;
+  }
+}
+
+/**
+ * Checks for a pending redirect authentication result when returning to the app.
+ * Surfaces auth errors (e.g., auth/unauthorized-domain) instead of swallowing them silently.
+ */
+export async function checkRedirectAuthResult(): Promise<RedirectAuthCheckResult> {
+  let hadPendingRedirect = false;
+  try {
+    hadPendingRedirect = Boolean(sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY));
+  } catch {}
+
   try {
     const result = await getRedirectResult(auth);
+    try {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    } catch {}
     if (result && result.user) {
-      return result.user;
+      return { user: result.user, error: null, hadPendingRedirect };
     }
-  } catch {
-    // safe fallback
+    return { user: null, error: null, hadPendingRedirect };
+  } catch (err: any) {
+    try {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    } catch {}
+    console.warn('[Firebase Auth] getRedirectResult error:', err?.code, err?.message || err);
+    return { user: null, error: err, hadPendingRedirect };
   }
-  return null;
 }
 
 /**

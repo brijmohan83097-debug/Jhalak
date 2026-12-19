@@ -72,6 +72,7 @@ import {
   testConnection,
   signInWithGoogle,
   checkRedirectAuthResult,
+  getGoogleAuthErrorMessage,
   subscribeToFirestoreConversations,
   sendFirestoreMessage,
 } from './services/firebase';
@@ -143,6 +144,7 @@ export default function App() {
 
   const [isGoogleAuthModalOpen, setIsGoogleAuthModalOpen] = useState(false);
   const [isGoogleAuthLoading, setIsGoogleAuthLoading] = useState(false);
+  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
 
   // First app setup: Creator Niche Selection (shown once, saved permanently)
@@ -690,9 +692,28 @@ export default function App() {
       }
     });
 
-    // 2. Check for redirect login result if user returned from redirect
-    checkRedirectAuthResult().then(async (fbUser) => {
+    // 2. Check for redirect login result if user returned from signInWithRedirect (mobile/PWA/Vercel)
+    checkRedirectAuthResult().then(async ({ user: fbUser, error, hadPendingRedirect }) => {
+      if (error) {
+        const msg = getGoogleAuthErrorMessage(error);
+        setGoogleAuthError(msg);
+        showToast(msg);
+        setIsGoogleAuthLoading(false);
+        const code = String(error?.code || '');
+        if (
+          code === 'auth/unauthorized-domain' ||
+          code === 'auth/popup-blocked' ||
+          code === 'auth/cancelled-popup-request' ||
+          hadPendingRedirect
+        ) {
+          setIsGoogleAuthModalOpen(true);
+        }
+        return;
+      }
+
       if (fbUser) {
+        setGoogleAuthError(null);
+        setIsGoogleAuthLoading(false);
         const realDisplayName = (fbUser.displayName || '').trim();
         const email = (fbUser.email || '').trim();
         const rawName = realDisplayName || (email ? email.split('@')[0] : 'User');
@@ -711,7 +732,29 @@ export default function App() {
           firebaseUid: fbUser.uid,
         };
 
+        try {
+          await syncUserProfile({
+            id: fbUser.uid,
+            name: rawName,
+            username: cleanUsername,
+            email,
+            avatar,
+            bio: 'Creator on Jhalak Reels 🇮🇳',
+            followersCount: 0,
+            followingCount: 0,
+            postsCount: 0,
+            watchHours: 0,
+            dailyReelsCount: 0,
+            dailyPhotosCount: 0,
+            lastUploadDate: new Date().toISOString().split('T')[0],
+          });
+        } catch {
+          // safe background sync
+        }
+
         handleGoogleLoginSuccess(account);
+      } else if (hadPendingRedirect) {
+        setIsGoogleAuthLoading(false);
       }
     });
 
@@ -3298,11 +3341,18 @@ export default function App() {
     showToast(isGoogle ? `Welcome, ${updatedUser.name}! Signed in with Google 🎉` : `Welcome, ${updatedUser.name}! Profile created 🎉`);
   };
 
-  // Native Firebase Google Auth trigger (popup with prompt: 'select_account')
+  // Native Firebase Google Auth trigger (popup with automatic redirect fallback on mobile/PWA/Vercel)
   const handleTriggerGoogleAuth = async () => {
     setIsGoogleAuthLoading(true);
+    setGoogleAuthError(null);
+    let redirectedToGoogle = false;
     try {
-      const fbUser = await signInWithGoogle();
+      const { user: fbUser, redirected } = await signInWithGoogle();
+      if (redirected || !fbUser) {
+        redirectedToGoogle = true;
+        showToast('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
+        return;
+      }
       const realDisplayName = (fbUser.displayName || '').trim();
       const realEmail = (fbUser.email || '').trim();
       const rawName = realDisplayName || (realEmail ? realEmail.split('@')[0] : 'User');
@@ -3376,13 +3426,24 @@ export default function App() {
 
       handleGoogleLoginSuccess(account);
     } catch (err: any) {
-      if (err?.code === 'auth/popup-closed-by-user') {
-        showToast('Google Sign-In was cancelled. Tap to choose your account.');
-      } else {
+      const code = String(err?.code || '').trim();
+      const msg = getGoogleAuthErrorMessage(err);
+      setGoogleAuthError(msg);
+      showToast(msg);
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/cancelled-popup-request' ||
+        code === 'auth/unauthorized-domain' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        setIsGoogleAuthModalOpen(true);
+      } else if (code !== 'auth/popup-closed-by-user') {
         setIsGoogleAuthModalOpen(true);
       }
     } finally {
-      setIsGoogleAuthLoading(false);
+      if (!redirectedToGoogle) {
+        setIsGoogleAuthLoading(false);
+      }
     }
   };
 
@@ -3833,6 +3894,9 @@ export default function App() {
           onClose={() => setIsGoogleAuthModalOpen(false)}
           onLoginSuccess={handleGoogleLoginSuccess}
           onContinueAsGuest={handleExploreAsGuest}
+          onShowToast={showToast}
+          initialError={googleAuthError}
+          onClearError={() => setGoogleAuthError(null)}
           onOpenLegalPolicy={(tab) => {
             setLegalModalTab(tab);
             setIsLegalModalOpen(true);
@@ -4425,6 +4489,9 @@ export default function App() {
         onClose={() => setIsGoogleAuthModalOpen(false)}
         onLoginSuccess={handleGoogleLoginSuccess}
         onContinueAsGuest={handleExploreAsGuest}
+        onShowToast={showToast}
+        initialError={googleAuthError}
+        onClearError={() => setGoogleAuthError(null)}
         onOpenLegalPolicy={(tab) => {
           setLegalModalTab(tab);
           setIsLegalModalOpen(true);

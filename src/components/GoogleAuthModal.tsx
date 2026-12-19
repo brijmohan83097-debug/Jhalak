@@ -1,6 +1,11 @@
-import React, { useState } from 'react';
-import { X, Shield, Loader2 } from 'lucide-react';
-import { signInWithGoogle, syncUserProfile } from '../services/firebase';
+import React, { useEffect, useState } from 'react';
+import { X, Shield, Loader2, AlertCircle, ExternalLink } from 'lucide-react';
+import {
+  signInWithGoogle,
+  signInWithGoogleRedirect,
+  getGoogleAuthErrorMessage,
+  syncUserProfile,
+} from '../services/firebase';
 import { JhalakLogo } from './JhalakLogo';
 
 export interface GoogleAccount {
@@ -20,6 +25,9 @@ interface GoogleAuthModalProps {
   onContinueAsGuest?: (name?: string) => void;
   currentEmail?: string;
   onOpenLegalPolicy?: (tab: 'privacy' | 'terms' | 'ugc' | 'data-safety') => void;
+  onShowToast?: (message: string) => void;
+  initialError?: string | null;
+  onClearError?: () => void;
 }
 
 export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
@@ -28,17 +36,64 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
   onLoginSuccess,
   onContinueAsGuest,
   onOpenLegalPolicy,
+  onShowToast,
+  initialError = null,
+  onClearError,
 }) => {
   const [isLoading, setIsLoading] = useState(false);
+  const [isRedirecting, setIsRedirecting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(initialError);
+  const [lastErrorCode, setLastErrorCode] = useState<string>('');
+
+  useEffect(() => {
+    if (isOpen) {
+      setAuthError(initialError || null);
+      if (!initialError) setLastErrorCode('');
+    }
+  }, [isOpen, initialError]);
 
   if (!isOpen) return null;
 
-  // Single Standard Google Sign-In with Native Popup
+  const isInIframe = (() => {
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
+
+  const handleRedirectFallback = async () => {
+    setAuthError(null);
+    onClearError?.();
+    setIsLoading(true);
+    setIsRedirecting(true);
+    try {
+      onShowToast?.('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
+      await signInWithGoogleRedirect();
+    } catch (err: any) {
+      const msg = getGoogleAuthErrorMessage(err);
+      setLastErrorCode(String(err?.code || ''));
+      setAuthError(msg);
+      onShowToast?.(msg);
+      setIsRedirecting(false);
+      setIsLoading(false);
+    }
+  };
+
+  // Standard Google Sign-In with Popup + automatic Redirect fallback on mobile/PWA/Vercel
   const handleContinueWithGoogle = async () => {
     setIsLoading(true);
+    setAuthError(null);
+    setLastErrorCode('');
+    onClearError?.();
 
     try {
-      const firebaseUser = await signInWithGoogle();
+      const { user: firebaseUser, redirected } = await signInWithGoogle();
+      if (redirected || !firebaseUser) {
+        setIsRedirecting(true);
+        onShowToast?.('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
+        return;
+      }
       const email = (firebaseUser.email || '').trim();
       const realDisplayName = (firebaseUser.displayName || '').trim();
       const rawName = realDisplayName || (email ? email.split('@')[0] : 'User');
@@ -109,9 +164,14 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
 
       onLoginSuccess(account);
       onClose();
-    } catch {
-      // Hide error banner completely so signInWithPopup opens smoothly without blocking
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const msg = getGoogleAuthErrorMessage(err);
+      setLastErrorCode(code);
+      setAuthError(msg);
+      onShowToast?.(msg);
     } finally {
+      setIsRedirecting(false);
       setIsLoading(false);
     }
   };
@@ -189,6 +249,25 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
 
         {/* Content Body */}
         <div className="p-6 space-y-4">
+          {/* User-friendly Hindi/English Error Banner */}
+          {authError && (
+            <div
+              id="google-auth-error-banner"
+              role="alert"
+              className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-200 text-xs flex items-start gap-2.5 leading-relaxed"
+            >
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-500" />
+              <div className="space-y-1">
+                <p className="font-medium">{authError}</p>
+                {lastErrorCode === 'auth/unauthorized-domain' && (
+                  <p className="text-[10px] opacity-80">
+                    Error code: <code>{lastErrorCode}</code>
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Single Clean "Sign in with Google" Button */}
           <button
             id="continue-with-google-btn"
@@ -200,7 +279,11 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
             {isLoading ? (
               <>
                 <Loader2 className="w-5 h-5 text-rose-500 animate-spin" />
-                <span>Opening Google Accounts...</span>
+                <span>
+                  {isRedirecting
+                    ? 'Google Login par redirect ho raha hai...'
+                    : 'Opening Google Accounts...'}
+                </span>
               </>
             ) : (
               <>
@@ -227,13 +310,30 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
             )}
           </button>
 
+          {/* Explicit Redirect Fallback Button for Mobile / PWA / Blocked Pop-ups */}
+          {!isInIframe &&
+            (lastErrorCode === 'auth/popup-blocked' ||
+              lastErrorCode === 'auth/cancelled-popup-request' ||
+              lastErrorCode === 'auth/operation-not-supported-in-this-environment') && (
+              <button
+                id="google-redirect-fallback-btn"
+                type="button"
+                onClick={handleRedirectFallback}
+                disabled={isLoading}
+                className="w-full py-2.5 px-4 bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30 rounded-2xl font-semibold text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Redirect se Sign-In karein (Use Redirect)</span>
+              </button>
+            )}
+
           {/* Account Selector Note */}
           <div className="p-3 bg-neutral-50 dark:bg-neutral-800/40 rounded-2xl border border-neutral-100 dark:border-neutral-800 text-[11px] text-neutral-500 dark:text-neutral-400 space-y-1 text-center">
             <p className="font-semibold text-neutral-700 dark:text-neutral-300">
               Official Account Chooser:
             </p>
             <p>
-              Opens the official Google sign-in window to select your Google account.
+              Opens the official Google sign-in window (with automatic redirect fallback on mobile/PWA).
             </p>
           </div>
 
