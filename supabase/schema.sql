@@ -229,6 +229,21 @@ create policy "media_owner_delete" on storage.objects
   for delete using (bucket_id = 'media' and auth.uid()::text = (storage.foldername(name))[2]);
 
 -- ==============================================================================
+-- EXPLICIT GRANTS (REQUIRED FOR SUPABASE ANON / AUTHENTICATED / SERVICE_ROLE)
+-- ==============================================================================
+grant usage on schema public to anon, authenticated, service_role;
+
+grant select on public.users, public.follows, public.posts to anon;
+grant select, insert, update, delete on public.users, public.posts to authenticated;
+grant select, insert, delete on public.follows to authenticated;
+grant select, insert, update on public.conversations, public.notifications to authenticated;
+grant insert on public.account_deletion_audit to authenticated;
+grant insert on public.account_deletion_requests to anon, authenticated;
+grant usage, select on all sequences in schema public to anon, authenticated;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+
+-- ==============================================================================
 -- REALTIME & SCHEMA CACHE RELOAD
 -- ==============================================================================
 do $$

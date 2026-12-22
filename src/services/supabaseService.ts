@@ -105,6 +105,38 @@ function onDbChange(topic: DbTopic, handler: () => void): () => void {
   return () => window.removeEventListener(evtName, handler);
 }
 
+let realtimeChannelSeq = 0;
+
+function subscribeToTableChanges(
+  topic: string,
+  table: string,
+  onChange: () => void,
+  filter?: string
+): () => void {
+  if (!supabase) return () => {};
+  const uniqueTopic = `${topic}-${++realtimeChannelSeq}`;
+  const config: {
+    event: '*';
+    schema: 'public';
+    table: string;
+    filter?: string;
+  } = {
+    event: '*',
+    schema: 'public',
+    table,
+  };
+  if (filter) config.filter = filter;
+
+  const channel = supabase
+    .channel(uniqueTopic)
+    .on('postgres_changes', config, onChange)
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel).catch(() => {});
+  };
+}
+
 // ==============================================================================
 // DIAGNOSTICS
 // ==============================================================================
@@ -136,6 +168,8 @@ export async function verifySupabaseConfig(): Promise<SupabaseDiagnosticStatus> 
         storageStatusMessage =
           error.code === 'PGRST205'
             ? 'Database tables missing (PGRST205). Run /supabase/schema.sql in Supabase SQL Editor.'
+            : error.code === '42501'
+            ? 'Database permission denied (42501). Re-run /supabase/schema.sql (GRANT statements) in Supabase SQL Editor.'
             : `Database query notice: ${error.message}`;
       }
     } catch (err: any) {
@@ -659,16 +693,13 @@ export function subscribeToUsers(callback: (users: User[]) => void): () => void 
   const offUsers = onDbChange('users', runFetch);
   const offFollows = onDbChange('follows', runFetch);
 
-  const channel = supabase
-    ?.channel('public:users-changes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, runFetch)
-    .subscribe();
+  const offRealtime = subscribeToTableChanges('public:users-changes', 'users', runFetch);
 
   return () => {
     cancelled = true;
     offUsers();
     offFollows();
-    if (channel && supabase) supabase.removeChannel(channel);
+    offRealtime();
   };
 }
 
@@ -685,20 +716,18 @@ export function subscribeToUserProfile(
   runFetch();
   const offUsers = onDbChange('users', runFetch);
   const offFollows = onDbChange('follows', runFetch);
-  const channel = supabase
-    ?.channel(`public:user-${userId}`)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'users', filter: `id=eq.${userId}` },
-      runFetch
-    )
-    .subscribe();
+  const offRealtime = subscribeToTableChanges(
+    `public:user-${userId}`,
+    'users',
+    runFetch,
+    `id=eq.${userId}`
+  );
 
   return () => {
     cancelled = true;
     offUsers();
     offFollows();
-    if (channel && supabase) supabase.removeChannel(channel);
+    offRealtime();
   };
 }
 
@@ -782,7 +811,7 @@ export async function checkAndIncrementDailyUpload(
 }
 
 export async function decrementUserPostsCount(userId: string): Promise<void> {
-  if (!supabase || !userId) return;
+  if (!supabase || !cachedAuthUser || !userId) return;
   try {
     const { data } = await supabase
       .from('users')
@@ -796,7 +825,7 @@ export async function decrementUserPostsCount(userId: string): Promise<void> {
 }
 
 export async function logWatchTime(userId: string, secondsWatched: number): Promise<void> {
-  if (!supabase || !userId || secondsWatched <= 0) return;
+  if (!supabase || !cachedAuthUser || !userId || secondsWatched <= 0) return;
   try {
     const { data } = await supabase
       .from('users')
@@ -931,15 +960,12 @@ export function subscribeToPosts(callback: (posts: Post[]) => void): () => void 
   };
   runFetch();
   const off = onDbChange('posts', runFetch);
-  const channel = supabase
-    ?.channel('public:posts-changes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, runFetch)
-    .subscribe();
+  const offRealtime = subscribeToTableChanges('public:posts-changes', 'posts', runFetch);
 
   return () => {
     cancelled = true;
     off();
-    if (channel && supabase) supabase.removeChannel(channel);
+    offRealtime();
   };
 }
 
@@ -980,7 +1006,7 @@ export async function incrementViewCount(
   _authorId?: string,
   _authorUsername?: string
 ): Promise<void> {
-  if (!supabase || !postId) return;
+  if (!supabase || !cachedAuthUser || !postId) return;
   try {
     const { data } = await supabase
       .from('posts')
@@ -993,7 +1019,7 @@ export async function incrementViewCount(
 }
 
 export async function addComment(postId: string, comment: Comment): Promise<void> {
-  if (!supabase || !postId) return;
+  if (!supabase || !cachedAuthUser || !postId) return;
   try {
     const { data } = await supabase
       .from('posts')
@@ -1202,16 +1228,13 @@ export function subscribeToFollowersList(
   runFetch();
   const offFollows = onDbChange('follows', runFetch);
   const offUsers = onDbChange('users', runFetch);
-  const channel = supabase
-    ?.channel(`public:followers-${userId}`)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'follows' }, runFetch)
-    .subscribe();
+  const offRealtime = subscribeToTableChanges(`public:followers-${userId}`, 'follows', runFetch);
 
   return () => {
     cancelled = true;
     offFollows();
     offUsers();
-    if (channel && supabase) supabase.removeChannel(channel);
+    offRealtime();
   };
 }
 
@@ -1228,16 +1251,13 @@ export function subscribeToFollowingList(
   runFetch();
   const offFollows = onDbChange('follows', runFetch);
   const offUsers = onDbChange('users', runFetch);
-  const channel = supabase
-    ?.channel(`public:following-${userId}`)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'follows' }, runFetch)
-    .subscribe();
+  const offRealtime = subscribeToTableChanges(`public:following-${userId}`, 'follows', runFetch);
 
   return () => {
     cancelled = true;
     offFollows();
     offUsers();
-    if (channel && supabase) supabase.removeChannel(channel);
+    offRealtime();
   };
 }
 
@@ -1401,7 +1421,7 @@ export function subscribeToConversations(
   username: string,
   callback: (conversations: Conversation[]) => void
 ): () => void {
-  if (!supabase || (!userId && !username)) {
+  if (!supabase || !cachedAuthUser || (!userId && !username)) {
     callback([]);
     return () => {};
   }
@@ -1448,15 +1468,16 @@ export function subscribeToConversations(
 
   runFetch();
   const off = onDbChange('conversations', runFetch);
-  const channel = supabase
-    .channel('public:conversations-changes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, runFetch)
-    .subscribe();
+  const offRealtime = subscribeToTableChanges(
+    'public:conversations-changes',
+    'conversations',
+    runFetch
+  );
 
   return () => {
     cancelled = true;
     off();
-    supabase.removeChannel(channel);
+    offRealtime();
   };
 }
 
@@ -1557,7 +1578,7 @@ export async function createNotification(
     window.dispatchEvent(new CustomEvent('jhalak:new_notification', { detail: doc }));
   }
 
-  if (!supabase) return;
+  if (!supabase || !cachedAuthUser) return;
   try {
     await supabase.from('notifications').insert({
       id: notifId,
@@ -1581,7 +1602,7 @@ export async function fetchUserNotifications(
   recipientUsername: string,
   recipientUserId?: string
 ): Promise<AppNotification[]> {
-  if (!supabase) return [];
+  if (!supabase || !cachedAuthUser) return [];
   const cleanRecipient = (recipientUsername || '').replace(/^@/, '').toLowerCase().trim();
   const targetUid = recipientUserId || cachedAuthUser?.uid || '';
   if (!cleanRecipient && !targetUid) return [];
@@ -1625,7 +1646,7 @@ export async function markNotificationsAsRead(
   notificationIds: string[],
   recipientUsername?: string
 ): Promise<void> {
-  if (!supabase || !notificationIds?.length) return;
+  if (!supabase || !cachedAuthUser || !notificationIds?.length) return;
   try {
     let query = supabase.from('notifications').update({ read: true }).in('id', notificationIds);
     const cleanRecipient = (recipientUsername || '').replace(/^@/, '').toLowerCase().trim();

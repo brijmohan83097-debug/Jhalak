@@ -473,9 +473,12 @@ export default function App() {
     return 0;
   });
 
-  // Sync real unread notification count
+  // Sync real unread notification count (only when signed in)
   useEffect(() => {
-    if (!currentUser?.username) return;
+    if (!isAuthenticated || !currentUser?.username) {
+      setUnreadAlertsCount(0);
+      return;
+    }
     const clean = currentUser.username.replace(/^@/, '').toLowerCase().trim();
 
     const refreshCount = async () => {
@@ -496,7 +499,7 @@ export default function App() {
     return () => {
       window.removeEventListener('jhalak:new_notification', handleNotifEvent);
     };
-  }, [currentUser?.username, currentUser?.id]);
+  }, [isAuthenticated, currentUser?.username, currentUser?.id]);
 
   // Check if a given creator/friend is followed
   const isUserFollowed = useCallback(
@@ -1379,9 +1382,9 @@ export default function App() {
     }
   }, [conversations]);
 
-  // Subscribe to real-time Firestore conversations for currentUser
+  // Subscribe to real-time Supabase conversations for authenticated user only
   useEffect(() => {
-    if (!currentUser?.id) return;
+    if (!isAuthenticated || !currentUser?.id) return;
     const unsub = subscribeToFirestoreConversations(
       currentUser.id,
       currentUser.username,
@@ -1392,7 +1395,7 @@ export default function App() {
       }
     );
     return () => unsub();
-  }, [currentUser?.id, currentUser?.username]);
+  }, [isAuthenticated, currentUser?.id, currentUser?.username]);
 
   // Persist stories safely with try-catch
   useEffect(() => {
