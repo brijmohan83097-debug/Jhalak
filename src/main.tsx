@@ -1,10 +1,13 @@
 import './utils/cleanConsole';
 import './utils/safeEncoding';
+import { initDebugTracker } from './utils/debugTracker';
+initDebugTracker();
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import './utils/safeStorage';
 import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary';
+import {DebugAuthPanel} from './components/DebugAuthPanel';
 import './index.css';
 
 // Register PWA Service Worker for caching, fast loading, and offline reliability
@@ -34,7 +37,7 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
       <App />
+      <DebugAuthPanel />
     </ErrorBoundary>
   </StrictMode>,
 );
-

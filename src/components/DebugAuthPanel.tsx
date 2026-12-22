@@ -1,0 +1,283 @@
+import React, { useEffect, useState } from 'react';
+import { Bug, X, Trash2, Copy, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
+import {
+  clearDebugEntries,
+  disableDebugMode,
+  getDebugEntries,
+  getInitialDebugUrl,
+  isDebugModeEnabled,
+  redactQueryString,
+  subscribeDebugUpdates,
+  type DebugEntry,
+} from '../utils/debugTracker';
+import { isSupabaseConfigured, SUPABASE_URL, supabase } from '../lib/supabase';
+
+interface ProbeResult {
+  name: string;
+  status: number | string;
+  code?: string;
+  message: string;
+  ok: boolean;
+}
+
+export const DebugAuthPanel: React.FC = () => {
+  const [enabled, setEnabled] = useState<boolean>(() => isDebugModeEnabled());
+  const [minimized, setMinimized] = useState(false);
+  const [entries, setEntries] = useState<DebugEntry[]>(() => getDebugEntries());
+  const [authSummary, setAuthSummary] = useState<string>('checking...');
+  const [copied, setCopied] = useState(false);
+  const [isProbing, setIsProbing] = useState(false);
+  const [probeResults, setProbeResults] = useState<ProbeResult[]>([]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const unsub = subscribeDebugUpdates(() => {
+      setEnabled(isDebugModeEnabled());
+      setEntries(getDebugEntries());
+    });
+
+    if (supabase) {
+      supabase.auth
+        .getSession()
+        .then(({ data, error }) => {
+          if (error) {
+            setAuthSummary(`error: ${error.message}`);
+          } else if (data.session?.user) {
+            const u = data.session.user;
+            setAuthSummary(`signed in (${u.email || u.id.slice(0, 8)})`);
+          } else {
+            setAuthSummary('guest (no session)');
+          }
+        })
+        .catch((err) => setAuthSummary(`error: ${err?.message || 'unknown'}`));
+    } else {
+      setAuthSummary('supabase client not initialized');
+    }
+
+    return unsub;
+  }, [enabled]);
+
+  if (!enabled) return null;
+
+  const initialUrl = getInitialDebugUrl();
+  const currentUrl =
+    typeof window !== 'undefined'
+      ? {
+          pathname: window.location.pathname,
+          search: redactQueryString(window.location.search),
+          hash: redactQueryString(window.location.hash),
+        }
+      : { pathname: '', search: '', hash: '' };
+
+  const runProbe = async () => {
+    if (!supabase) return;
+    setIsProbing(true);
+    const results: ProbeResult[] = [];
+    const tables = ['users', 'follows', 'posts', 'conversations', 'notifications'];
+    for (const tbl of tables) {
+      try {
+        const { error } = await supabase.from(tbl).select('id').limit(1);
+        results.push({
+          name: `table:${tbl}`,
+          status: error ? error.code || 'ERR' : '200',
+          code: error?.code,
+          message: error ? error.message : 'OK',
+          ok: !error,
+        });
+      } catch (err: any) {
+        results.push({
+          name: `table:${tbl}`,
+          status: 'ERR',
+          message: err?.message || 'Network error',
+          ok: false,
+        });
+      }
+    }
+    try {
+      const { error } = await supabase.storage.from('media').list('', { limit: 1 });
+      results.push({
+        name: 'storage:media',
+        status: error ? (error as any)?.statusCode || 'ERR' : '200',
+        message: error ? error.message : 'OK',
+        ok: !error,
+      });
+    } catch (err: any) {
+      results.push({
+        name: 'storage:media',
+        status: 'ERR',
+        message: err?.message || 'Network error',
+        ok: false,
+      });
+    }
+    setProbeResults(results);
+    setIsProbing(false);
+  };
+
+  const handleCopy = () => {
+    const report = JSON.stringify(
+      {
+        origin: typeof window !== 'undefined' ? window.location.origin : '',
+        supabaseUrl: SUPABASE_URL,
+        supabaseConfigured: isSupabaseConfigured,
+        authSummary,
+        initialUrl,
+        currentUrl,
+        probeResults,
+        errors: entries,
+      },
+      null,
+      2
+    );
+    navigator.clipboard?.writeText(report).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }).catch(() => {});
+  };
+
+  return (
+    <aside
+      id="jhalak-debug-panel"
+      aria-label="Debug Panel"
+      className="fixed bottom-3 right-3 z-[9999] w-[min(94vw,440px)] max-h-[75vh] flex flex-col rounded-2xl border border-amber-500/50 bg-neutral-950/95 text-neutral-100 shadow-2xl backdrop-blur-md font-mono text-[11px]"
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-neutral-800 bg-neutral-900/90 rounded-t-2xl">
+        <div className="flex items-center gap-1.5 font-bold text-amber-400">
+          <Bug className="w-3.5 h-3.5" />
+          <span>Debug Mode (?debug=1)</span>
+          {entries.length > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px]">
+              {entries.length}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={runProbe}
+            disabled={isProbing}
+            title="Probe Supabase tables & storage"
+            className="p-1 rounded hover:bg-neutral-800 text-sky-400 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isProbing ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            type="button"
+            onClick={handleCopy}
+            title="Copy JSON report"
+            className="px-1.5 py-0.5 rounded hover:bg-neutral-800 text-emerald-400 flex items-center gap-1 cursor-pointer"
+          >
+            <Copy className="w-3 h-3" />
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={clearDebugEntries}
+            title="Clear errors"
+            className="p-1 rounded hover:bg-neutral-800 text-neutral-400 hover:text-white cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMinimized((m) => !m)}
+            title={minimized ? 'Expand' : 'Collapse'}
+            className="p-1 rounded hover:bg-neutral-800 text-neutral-400 hover:text-white cursor-pointer"
+          >
+            {minimized ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              disableDebugMode();
+              setEnabled(false);
+            }}
+            title="Close debug panel"
+            className="p-1 rounded hover:bg-neutral-800 text-neutral-400 hover:text-rose-400 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {!minimized && (
+        <div className="p-3 overflow-y-auto space-y-2.5">
+          {/* Config & Auth Summary */}
+          <div className="rounded-lg bg-neutral-900/80 border border-neutral-800 p-2 space-y-1">
+            <div className="text-neutral-400">
+              Supabase: <span className="text-sky-300 break-all">{SUPABASE_URL}</span>
+            </div>
+            <div className="text-neutral-400">
+              Config:{' '}
+              <span className={isSupabaseConfigured ? 'text-emerald-400' : 'text-rose-400'}>
+                {isSupabaseConfigured ? 'configured' : 'missing anon key'}
+              </span>
+            </div>
+            <div className="text-neutral-400">
+              Auth: <span className="text-neutral-100">{authSummary}</span>
+            </div>
+          </div>
+
+          {/* Captured URL Query / Hash */}
+          <div className="rounded-lg bg-neutral-900/80 border border-neutral-800 p-2 space-y-1">
+            <div className="font-semibold text-amber-300">Captured URL (tokens redacted)</div>
+            <div className="text-neutral-400 break-all">
+              initial: <span className="text-neutral-200">{initialUrl ? `${initialUrl.pathname}${initialUrl.search}${initialUrl.hash}` : '(none)'}</span>
+            </div>
+            <div className="text-neutral-400 break-all">
+              current: <span className="text-neutral-200">{`${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`}</span>
+            </div>
+          </div>
+
+          {/* Probe Results */}
+          {probeResults.length > 0 && (
+            <div className="rounded-lg bg-neutral-900/80 border border-neutral-800 p-2 space-y-1">
+              <div className="font-semibold text-sky-300">Live Supabase Probe</div>
+              {probeResults.map((r) => (
+                <div key={r.name} className="flex items-start justify-between gap-2 text-[10px]">
+                  <span className="text-neutral-300 shrink-0">{r.name}</span>
+                  <span className={`${r.ok ? 'text-emerald-400' : 'text-rose-400'} text-right break-all`}>
+                    [{r.status}] {r.message}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Captured Errors & Failed Endpoints */}
+          <div className="space-y-1.5">
+            <div className="font-semibold text-rose-300">
+              Captured Errors / Failed Supabase Calls ({entries.length})
+            </div>
+            {entries.length === 0 ? (
+              <div className="rounded-lg bg-neutral-900/60 border border-neutral-800 p-2 text-neutral-400">
+                No errors captured yet. Trigger sign-in or click refresh above to probe endpoints.
+              </div>
+            ) : (
+              entries.map((e) => (
+                <div
+                  key={e.id}
+                  className="rounded-lg bg-rose-950/30 border border-rose-500/40 p-2 space-y-0.5 break-all"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="font-bold text-rose-300">
+                      [{e.source.toUpperCase()}] {e.status ? `HTTP ${e.status}` : ''} {e.code ? `• ${e.code}` : ''}
+                    </span>
+                    <span className="text-neutral-400">{e.timestamp}</span>
+                  </div>
+                  {e.endpoint && (
+                    <div className="text-amber-200 text-[10px]">{e.endpoint}</div>
+                  )}
+                  <div className="text-neutral-100">{e.message}</div>
+                  {e.details && (
+                    <div className="text-neutral-400 text-[10px]">{e.details}</div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+};

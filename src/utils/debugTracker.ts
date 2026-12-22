@@ -1,0 +1,264 @@
+export interface DebugEntry {
+  id: string;
+  timestamp: string;
+  source: 'oauth' | 'fetch' | 'auth' | 'db' | 'storage' | 'runtime';
+  status?: number | string;
+  code?: string;
+  message: string;
+  endpoint?: string;
+  details?: string;
+}
+
+export interface DebugUrlSnapshot {
+  pathname: string;
+  search: string;
+  hash: string;
+  capturedAt: string;
+}
+
+const DEBUG_STORAGE_KEY = 'jhalak_debug_panel_enabled';
+const DEBUG_URL_KEY = 'jhalak_debug_initial_url';
+const DEBUG_ENTRIES_KEY = 'jhalak_debug_entries';
+const DEBUG_EVENT = 'jhalak:debug_update';
+
+const SENSITIVE_PARAMS = new Set([
+  'access_token',
+  'refresh_token',
+  'provider_token',
+  'provider_refresh_token',
+  'id_token',
+  'apikey',
+]);
+
+export function redactQueryString(raw: string): string {
+  if (!raw) return '';
+  const prefix = raw.startsWith('?') || raw.startsWith('#') ? raw[0] : '';
+  const body = prefix ? raw.slice(1) : raw;
+  if (!body) return '';
+  try {
+    const params = new URLSearchParams(body);
+    const out = new URLSearchParams();
+    params.forEach((value, key) => {
+      if (SENSITIVE_PARAMS.has(key.toLowerCase())) {
+        out.set(key, '[redacted]');
+      } else if (key.toLowerCase() === 'code' && value.length > 10) {
+        out.set(key, `${value.slice(0, 6)}...(${value.length} chars)`);
+      } else {
+        out.set(key, value);
+      }
+    });
+    return `${prefix}${out.toString()}`;
+  } catch {
+    return raw.slice(0, 200);
+  }
+}
+
+export function isDebugModeEnabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('debug') === '1') {
+      window.sessionStorage.setItem(DEBUG_STORAGE_KEY, '1');
+      return true;
+    }
+    if (params.get('debug') === '0') {
+      window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
+      window.sessionStorage.removeItem(DEBUG_URL_KEY);
+      window.sessionStorage.removeItem(DEBUG_ENTRIES_KEY);
+      return false;
+    }
+    return window.sessionStorage.getItem(DEBUG_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function disableDebugMode(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
+    window.sessionStorage.removeItem(DEBUG_URL_KEY);
+    window.sessionStorage.removeItem(DEBUG_ENTRIES_KEY);
+  } catch {}
+  emitUpdate();
+}
+
+let inMemoryEntries: DebugEntry[] = [];
+let initialUrlSnapshot: DebugUrlSnapshot | null = null;
+let fetchPatched = false;
+
+function loadPersisted(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const rawEntries = window.sessionStorage.getItem(DEBUG_ENTRIES_KEY);
+    if (rawEntries) {
+      const parsed = JSON.parse(rawEntries);
+      if (Array.isArray(parsed)) inMemoryEntries = parsed.slice(0, 50);
+    }
+    const rawUrl = window.sessionStorage.getItem(DEBUG_URL_KEY);
+    if (rawUrl) {
+      initialUrlSnapshot = JSON.parse(rawUrl);
+    }
+  } catch {}
+}
+
+function persistEntries(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(DEBUG_ENTRIES_KEY, JSON.stringify(inMemoryEntries.slice(0, 50)));
+  } catch {}
+}
+
+function emitUpdate(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(DEBUG_EVENT));
+}
+
+export function getDebugEntries(): DebugEntry[] {
+  return [...inMemoryEntries];
+}
+
+export function getInitialDebugUrl(): DebugUrlSnapshot | null {
+  return initialUrlSnapshot;
+}
+
+export function clearDebugEntries(): void {
+  inMemoryEntries = [];
+  persistEntries();
+  emitUpdate();
+}
+
+export function subscribeDebugUpdates(handler: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(DEBUG_EVENT, handler);
+  return () => window.removeEventListener(DEBUG_EVENT, handler);
+}
+
+export function recordDebugError(
+  source: DebugEntry['source'],
+  err: unknown,
+  endpoint?: string,
+  status?: number | string
+): void {
+  if (!isDebugModeEnabled()) return;
+  const errObj = (err && typeof err === 'object' ? err : {}) as Record<string, any>;
+  const code = String(errObj.code || errObj.error_code || errObj.error || '').trim() || undefined;
+  const message =
+    typeof err === 'string'
+      ? err
+      : String(
+          errObj.message ||
+            errObj.error_description ||
+            errObj.msg ||
+            (code ? `Error (${code})` : 'Unknown error')
+        ).trim();
+  const details = [errObj.details, errObj.hint].filter(Boolean).join(' | ') || undefined;
+
+  const entry: DebugEntry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toLocaleTimeString(),
+    source,
+    status: status ?? errObj.status ?? errObj.statusCode,
+    code,
+    message,
+    endpoint,
+    details,
+  };
+
+  inMemoryEntries = [entry, ...inMemoryEntries].slice(0, 50);
+  persistEntries();
+  emitUpdate();
+}
+
+function sanitizeEndpoint(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    return `${parsed.origin}${parsed.pathname}${redactQueryString(parsed.search)}`;
+  } catch {
+    return rawUrl.slice(0, 200);
+  }
+}
+
+export function initDebugTracker(): void {
+  if (typeof window === 'undefined') return;
+  const enabled = isDebugModeEnabled();
+  if (!enabled) return;
+
+  loadPersisted();
+
+  // Capture the current URL whenever it has callback params or no snapshot exists yet
+  const hasCallbackParams =
+    window.location.pathname === '/auth/callback' ||
+    window.location.search.includes('code=') ||
+    window.location.search.includes('error=') ||
+    window.location.hash.includes('access_token=') ||
+    window.location.hash.includes('error=');
+
+  if (!initialUrlSnapshot || hasCallbackParams) {
+    initialUrlSnapshot = {
+      pathname: window.location.pathname,
+      search: redactQueryString(window.location.search),
+      hash: redactQueryString(window.location.hash),
+      capturedAt: new Date().toLocaleTimeString(),
+    };
+    try {
+      window.sessionStorage.setItem(DEBUG_URL_KEY, JSON.stringify(initialUrlSnapshot));
+    } catch {}
+  }
+
+  // Intercept failed Supabase requests (only when ?debug=1 is active)
+  if (!fetchPatched && typeof window.fetch === 'function') {
+    fetchPatched = true;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const rawUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      const isSupabaseCall = rawUrl.includes('supabase.co') || rawUrl.includes('/api/supabase/');
+      try {
+        const res = await origFetch(input, init);
+        if (isSupabaseCall && !res.ok) {
+          const clone = res.clone();
+          clone
+            .text()
+            .then((text) => {
+              let parsed: Record<string, any> | null = null;
+              try {
+                parsed = JSON.parse(text);
+              } catch {}
+              const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+              recordDebugError(
+                'fetch',
+                parsed
+                  ? {
+                      code: parsed.code || parsed.error_code || parsed.error,
+                      message:
+                        parsed.message ||
+                        parsed.error_description ||
+                        parsed.msg ||
+                        parsed.error ||
+                        text.slice(0, 220),
+                      details: parsed.details,
+                      hint: parsed.hint,
+                    }
+                  : { message: text.slice(0, 220) || res.statusText || `HTTP ${res.status}` },
+                `${method} ${sanitizeEndpoint(rawUrl)}`,
+                res.status
+              );
+            })
+            .catch(() => {});
+        }
+        return res;
+      } catch (err) {
+        if (isSupabaseCall) {
+          const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+          recordDebugError('fetch', err, `${method} ${sanitizeEndpoint(rawUrl)}`, 'NETWORK');
+        }
+        throw err;
+      }
+    };
+  }
+}

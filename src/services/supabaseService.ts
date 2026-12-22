@@ -10,6 +10,7 @@ import { Post, User, Comment, Conversation, Message } from '../types';
 import { ADMIN_EMAIL, isSuperAdmin } from '../constants/admin';
 import { normalizePlayableUrl } from '../utils/persistentMediaStore';
 import { moderationService } from './moderationService';
+import { recordDebugError } from '../utils/debugTracker';
 
 export { ADMIN_EMAIL, isSuperAdmin, isSupabaseConfigured, SUPABASE_URL, SUPABASE_STORAGE_BUCKET };
 
@@ -282,7 +283,10 @@ export async function signInWithGoogle(): Promise<GoogleSignInResult> {
       },
     },
   });
-  if (error) throw error;
+  if (error) {
+    recordDebugError('auth', error, `${SUPABASE_URL}/auth/v1/authorize`);
+    throw error;
+  }
   return { user: null, redirected: true };
 }
 
@@ -327,10 +331,12 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   const hadPendingRedirect = Boolean(isCallbackPath || code || oauthError || hasImplicitToken);
 
   if (oauthError) {
+    const errPayload = { code: oauthError, message: oauthErrorDesc || oauthError };
+    recordDebugError('oauth', errPayload, `${window.location.origin}${window.location.pathname}`);
     cleanOAuthCallbackUrl();
     return {
       user: null,
-      error: { code: oauthError, message: oauthErrorDesc || oauthError },
+      error: errPayload,
       hadPendingRedirect: true,
     };
   }
@@ -342,12 +348,14 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
           const { data, error } = await supabase.auth.exchangeCodeForSession(code);
           cleanOAuthCallbackUrl();
           if (error) {
+            recordDebugError('oauth', error, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
             return { user: null, error, hadPendingRedirect: true };
           }
           cachedSession = data.session ?? null;
           cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
           return { user: cachedAuthUser, error: null, hadPendingRedirect: true };
         } catch (err) {
+          recordDebugError('oauth', err, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
           cleanOAuthCallbackUrl();
           return { user: null, error: err, hadPendingRedirect: true };
         } finally {
