@@ -73,10 +73,10 @@ import {
   auth,
   uploadMediaToStorage,
   checkAndIncrementDailyUpload,
-  savePostToFirestore,
-  verifyFirebaseConfig,
-  FirebaseDiagnosticStatus,
-} from '../services/firebase';
+  savePost as savePostToFirestore,
+  verifySupabaseConfig as verifyFirebaseConfig,
+  type SupabaseDiagnosticStatus as FirebaseDiagnosticStatus,
+} from '../services/supabaseService';
 import { saveBlobToIndexedDB, registerActiveMediaBlob } from '../utils/persistentMediaStore';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 
@@ -1205,7 +1205,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                   <span>Browser Storage Protected:</span>
                 </div>
                 <p className="text-neutral-400">
-                  Large video blobs are no longer cached inside browser IndexedDB or LocalStorage to avoid quota limits. All media uploads directly to Firebase Storage.
+                  Large video blobs are no longer cached inside browser IndexedDB or LocalStorage to avoid quota limits. All media uploads directly to Supabase Storage.
                 </p>
                 {storageWarning.code && (
                   <p className="text-[11px] text-amber-400/90 font-mono">
@@ -1284,7 +1284,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                   className="text-xs text-sky-400 hover:text-sky-300 flex items-center gap-1.5 cursor-pointer"
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  <span>{isTestingStorage ? 'Checking...' : 'Check Firebase Status'}</span>
+                  <span>{isTestingStorage ? 'Checking...' : 'Check Supabase Status'}</span>
                 </button>
 
                 <div className="flex items-center gap-2">
@@ -1311,8 +1311,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                 <div className="mt-3 p-2.5 rounded-lg bg-black/60 border border-neutral-800 text-[11px] space-y-1 font-mono">
                   <div className="text-neutral-300">Project: {firebaseDiagnostics.projectId}</div>
                   <div className="text-neutral-300">Bucket: {firebaseDiagnostics.storageBucket}</div>
-                  <div className={firebaseDiagnostics.firestoreConnected ? 'text-emerald-400' : 'text-rose-400'}>
-                    Firestore: {firebaseDiagnostics.firestoreConnected ? 'Connected (OK)' : 'Disconnected'}
+                  <div className={firebaseDiagnostics.databaseConnected ? 'text-emerald-400' : 'text-rose-400'}>
+                    Supabase DB: {firebaseDiagnostics.databaseConnected ? 'Connected (OK)' : 'Disconnected'}
                   </div>
                   <div className={firebaseDiagnostics.storageReachable ? 'text-emerald-400' : 'text-amber-400'}>
                     Storage: {firebaseDiagnostics.storageStatusMessage}

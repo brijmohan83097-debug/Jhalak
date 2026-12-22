@@ -59,7 +59,7 @@ import { ReelsAudioSelector } from './ReelsAudioSelector';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 import { saveBlobToIndexedDB, registerActiveMediaBlob } from '../utils/persistentMediaStore';
 import { createPhotoFallbackDataUrl, generateVideoThumbnail } from '../utils/imageCompressor';
-import { uploadMediaToStorage, savePostToFirestore } from '../services/firebase';
+import { uploadMediaToStorage, savePost as savePostToFirestore } from '../services/supabaseService';
 import {
   MAX_VIDEO_UPLOAD_DURATION_SEC,
   MAX_VIDEO_UPLOAD_SIZE_BYTES,
@@ -1990,7 +1990,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           title: 'Story Upload Failed',
           message: errMsg,
           details: storyUpload.errorCode
-            ? `Error code: ${storyUpload.errorCode} • Firebase Storage rules aur network check karein.`
+            ? `Error code: ${storyUpload.errorCode} • Supabase Storage policies aur network check karein.`
             : undefined,
         });
         if (onShowToast) onShowToast(errMsg);
@@ -2149,7 +2149,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         title: uploadResult.errorCode ? 'Upload Failed' : 'Video Upload Blocked',
         message: errMsg,
         details: uploadResult.errorCode
-          ? `Error code: ${uploadResult.errorCode} • Check Firebase Storage rules/CORS or retry.`
+          ? `Error code: ${uploadResult.errorCode} • Check Supabase Storage policies/CORS or retry.`
           : 'Max duration: 60 seconds • Supported formats: MP4, MOV, WebM (max 100 MB).',
       });
       if (onShowToast) {

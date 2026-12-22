@@ -1,8 +1,8 @@
 // Jhalak Reels PWA Service Worker (sw.js)
 // Enables PWA caching, fast loading, and offline reliability
 
-const CACHE_NAME = 'jhalak-pwa-v1.2';
-const RUNTIME_CACHE = 'jhalak-runtime-v1.2';
+const CACHE_NAME = 'jhalak-pwa-v1.3';
+const RUNTIME_CACHE = 'jhalak-runtime-v1.3';
 
 // Core assets required for instant loading and offline app shell
 const PRECACHE_ASSETS = [
@@ -77,14 +77,12 @@ self.addEventListener('fetch', (event) => {
 
   // 3. Bypass real-time database, auth, and advertising APIs (Network Only)
   if (
-    url.hostname.includes('firestore.googleapis.com') ||
-    url.hostname.includes('firebase') ||
-    url.hostname.includes('identitytoolkit') ||
-    url.hostname.includes('securetoken.googleapis.com') ||
+    url.hostname.includes('supabase.co') ||
     url.hostname.includes('pagead2.googlesyndication.com') ||
     url.hostname.includes('googleads') ||
     url.hostname.includes('adsbygoogle') ||
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/auth/callback') ||
     url.pathname.includes('/socket.io/') ||
     request.headers.get('Upgrade') === 'websocket'
   ) {

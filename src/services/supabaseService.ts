@@ -1,0 +1,1722 @@
+import type { Session, User as SupabaseRawUser } from '@supabase/supabase-js';
+import {
+  supabase,
+  SUPABASE_URL,
+  SUPABASE_STORAGE_BUCKET,
+  isSupabaseConfigured,
+  getSupabaseClient,
+} from '../lib/supabase';
+import { Post, User, Comment, Conversation, Message } from '../types';
+import { ADMIN_EMAIL, isSuperAdmin } from '../constants/admin';
+import { normalizePlayableUrl } from '../utils/persistentMediaStore';
+import { moderationService } from './moderationService';
+
+export { ADMIN_EMAIL, isSuperAdmin, isSupabaseConfigured, SUPABASE_URL, SUPABASE_STORAGE_BUCKET };
+
+// ==============================================================================
+// AUTH USER ADAPTER (100% Pure Supabase — zero Firebase)
+// ==============================================================================
+export interface AppAuthUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+  emailVerified: boolean;
+  isAnonymous: boolean;
+  providerData: Array<{
+    providerId: string;
+    email: string | null;
+    displayName: string | null;
+    photoURL: string | null;
+    uid: string;
+  }>;
+  getIdToken: () => Promise<string>;
+}
+
+let cachedSession: Session | null = null;
+let cachedAuthUser: AppAuthUser | null = null;
+
+function mapSupabaseUser(raw: SupabaseRawUser | null, session?: Session | null): AppAuthUser | null {
+  if (!raw) return null;
+  const meta = raw.user_metadata || {};
+  const displayName =
+    meta.full_name || meta.name || meta.user_name || (raw.email ? raw.email.split('@')[0] : null);
+  const photoURL = meta.avatar_url || meta.picture || null;
+  const providerId = raw.app_metadata?.provider || 'google';
+
+  return {
+    uid: raw.id,
+    email: raw.email ?? null,
+    displayName: displayName ? String(displayName) : null,
+    photoURL: photoURL ? String(photoURL) : null,
+    emailVerified: Boolean(raw.email_confirmed_at),
+    isAnonymous: Boolean(raw.is_anonymous),
+    providerData: [
+      {
+        providerId: String(providerId),
+        email: raw.email ?? null,
+        displayName: displayName ? String(displayName) : null,
+        photoURL: photoURL ? String(photoURL) : null,
+        uid: raw.id,
+      },
+    ],
+    getIdToken: async () => {
+      if (session?.access_token) return session.access_token;
+      if (!supabase) return '';
+      const { data } = await supabase.auth.getSession();
+      return data.session?.access_token || '';
+    },
+  };
+}
+
+export const auth = {
+  get currentUser(): AppAuthUser | null {
+    return cachedAuthUser;
+  },
+  get currentSession(): Session | null {
+    return cachedSession;
+  },
+};
+
+if (supabase) {
+  supabase.auth.getSession().then(({ data }) => {
+    cachedSession = data.session ?? null;
+    cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
+  });
+  supabase.auth.onAuthStateChange((_event, session) => {
+    cachedSession = session ?? null;
+    cachedAuthUser = mapSupabaseUser(session?.user ?? null, session);
+  });
+}
+
+// Lightweight local event bus for immediate cross-component UI updates
+const DB_EVENT_CHANNEL = 'jhalak_supabase_event';
+type DbTopic = 'posts' | 'users' | 'follows' | 'conversations' | 'notifications';
+
+function emitDbChange(topic: DbTopic, detail?: any) {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(`${DB_EVENT_CHANNEL}:${topic}`, { detail }));
+}
+
+function onDbChange(topic: DbTopic, handler: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const evtName = `${DB_EVENT_CHANNEL}:${topic}`;
+  window.addEventListener(evtName, handler);
+  return () => window.removeEventListener(evtName, handler);
+}
+
+// ==============================================================================
+// DIAGNOSTICS
+// ==============================================================================
+export interface SupabaseDiagnosticStatus {
+  isConfigActive: boolean;
+  projectId: string;
+  storageBucket: string;
+  databaseEngine: string;
+  authDomain: string;
+  databaseConnected: boolean;
+  storageReachable: boolean;
+  storageStatusCode?: number | string;
+  storageStatusMessage: string;
+}
+
+export async function verifySupabaseConfig(): Promise<SupabaseDiagnosticStatus> {
+  let databaseConnected = false;
+  let storageReachable = false;
+  let storageStatusCode: number | string | undefined;
+  let storageStatusMessage = isSupabaseConfigured
+    ? 'Checking Supabase connection...'
+    : 'Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to connect Supabase.';
+
+  if (supabase) {
+    try {
+      const { error } = await supabase.from('users').select('id').limit(1);
+      databaseConnected = !error;
+      if (error) {
+        storageStatusMessage =
+          error.code === 'PGRST205'
+            ? 'Database tables missing (PGRST205). Run /supabase/schema.sql in Supabase SQL Editor.'
+            : `Database query notice: ${error.message}`;
+      }
+    } catch (err: any) {
+      storageStatusMessage = `Database unreachable: ${err?.message || 'network error'}`;
+    }
+
+    try {
+      const { error } = await supabase.storage.from(SUPABASE_STORAGE_BUCKET).list('', { limit: 1 });
+      if (!error) {
+        storageReachable = true;
+        storageStatusCode = 200;
+        if (databaseConnected) {
+          storageStatusMessage = 'Supabase Auth, Postgres, and Storage bucket "media" are connected.';
+        }
+      } else {
+        storageReachable = false;
+        storageStatusCode = (error as any)?.statusCode || 'ERROR';
+        storageStatusMessage = `Storage bucket "${SUPABASE_STORAGE_BUCKET}" notice: ${error.message}`;
+      }
+    } catch (err: any) {
+      storageStatusMessage = `Storage check failed: ${err?.message || 'network error'}`;
+    }
+  }
+
+  return {
+    isConfigActive: isSupabaseConfigured,
+    projectId: 'giknffyesvkxszcktwsh',
+    storageBucket: SUPABASE_STORAGE_BUCKET,
+    databaseEngine: 'Supabase PostgreSQL',
+    authDomain: SUPABASE_URL,
+    databaseConnected,
+    storageReachable,
+    storageStatusCode,
+    storageStatusMessage,
+  };
+}
+
+// ==============================================================================
+// AUTHENTICATION (SUPABASE AUTH)
+// ==============================================================================
+export interface GoogleSignInResult {
+  user: AppAuthUser | null;
+  redirected: boolean;
+}
+
+export interface RedirectAuthCheckResult {
+  user: AppAuthUser | null;
+  error: any | null;
+  hadPendingRedirect: boolean;
+}
+
+export function isMobileOrPwaEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const ua = String(navigator.userAgent || '').toLowerCase();
+    const isMobileUa = /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini/.test(ua);
+    const isStandalonePwa =
+      (typeof window.matchMedia === 'function' &&
+        (window.matchMedia('(display-mode: standalone)').matches ||
+          window.matchMedia('(display-mode: fullscreen)').matches ||
+          window.matchMedia('(display-mode: minimal-ui)').matches)) ||
+      (navigator as any).standalone === true;
+    return isMobileUa || isStandalonePwa;
+  } catch {
+    return false;
+  }
+}
+
+export function getAuthErrorMessage(err: any): string {
+  const msg = String(err?.message || err?.error_description || '').trim();
+  const lower = msg.toLowerCase();
+  if (lower.includes('not configured') || lower.includes('anon key')) {
+    return 'Supabase configure nahi hua hai. NEXT_PUBLIC_SUPABASE_ANON_KEY (ya VITE_SUPABASE_ANON_KEY) environment variable add karein.';
+  }
+  if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
+    return 'Supabase Dashboard → Authentication → Providers mein Google provider enable karein.';
+  }
+  if (lower.includes('redirect_uri_mismatch') || lower.includes('redirect url')) {
+    return 'Supabase Auth → URL Configuration mein apna domain aur /auth/callback Redirect URL add karein.';
+  }
+  if (lower.includes('invalid login credentials')) {
+    return 'Email ya password galat hai. Kripya dobara check karein.';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Email verify nahi hua hai. Apna inbox check karein.';
+  }
+  if (lower.includes('access_denied')) {
+    return 'Google sign-in cancel kiya gaya. Kripya dobara try karein.';
+  }
+  if (lower.includes('code verifier') || lower.includes('invalid grant') || lower.includes('bad_oauth_state')) {
+    return 'OAuth session expire ho gaya. Kripya dobara Google se sign in karein.';
+  }
+  return msg || 'Sign-in complete nahi ho paaya. Kripya dobara try karein.';
+}
+
+export function getOAuthCallbackUrl(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return `${window.location.origin}/auth/callback`;
+}
+
+export async function signInWithGoogle(): Promise<GoogleSignInResult> {
+  const client = getSupabaseClient();
+  const redirectTo = getOAuthCallbackUrl();
+  const { error } = await client.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo,
+      queryParams: {
+        prompt: 'select_account',
+      },
+    },
+  });
+  if (error) throw error;
+  return { user: null, redirected: true };
+}
+
+export async function signInWithGoogleRedirect(): Promise<void> {
+  await signInWithGoogle();
+}
+
+let inFlightOAuthCallback: Promise<RedirectAuthCheckResult> | null = null;
+
+function cleanOAuthCallbackUrl() {
+  if (typeof window === 'undefined') return;
+  try {
+    if (
+      window.location.pathname === '/auth/callback' ||
+      window.location.search.includes('code=') ||
+      window.location.search.includes('error=') ||
+      window.location.hash.includes('access_token=') ||
+      window.location.hash.includes('error=')
+    ) {
+      window.history.replaceState({}, document.title, '/');
+    }
+  } catch {}
+}
+
+export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
+  if (!supabase || typeof window === 'undefined') {
+    return { user: null, error: null, hadPendingRedirect: false };
+  }
+
+  const isCallbackPath = window.location.pathname === '/auth/callback';
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(hashRaw);
+
+  const oauthError = searchParams.get('error') || hashParams.get('error');
+  const oauthErrorDesc =
+    searchParams.get('error_description') || hashParams.get('error_description') || oauthError;
+  const code = searchParams.get('code');
+  const hasImplicitToken = hashParams.has('access_token');
+  const hadPendingRedirect = Boolean(isCallbackPath || code || oauthError || hasImplicitToken);
+
+  if (oauthError) {
+    cleanOAuthCallbackUrl();
+    return {
+      user: null,
+      error: { code: oauthError, message: oauthErrorDesc || oauthError },
+      hadPendingRedirect: true,
+    };
+  }
+
+  if (code) {
+    if (!inFlightOAuthCallback) {
+      inFlightOAuthCallback = (async () => {
+        try {
+          const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+          cleanOAuthCallbackUrl();
+          if (error) {
+            return { user: null, error, hadPendingRedirect: true };
+          }
+          cachedSession = data.session ?? null;
+          cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
+          return { user: cachedAuthUser, error: null, hadPendingRedirect: true };
+        } catch (err) {
+          cleanOAuthCallbackUrl();
+          return { user: null, error: err, hadPendingRedirect: true };
+        } finally {
+          inFlightOAuthCallback = null;
+        }
+      })();
+    }
+    return inFlightOAuthCallback;
+  }
+
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (isCallbackPath || hasImplicitToken) {
+      cleanOAuthCallbackUrl();
+    }
+    if (error) return { user: null, error, hadPendingRedirect };
+    cachedSession = data.session ?? null;
+    cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
+    return { user: cachedAuthUser, error: null, hadPendingRedirect };
+  } catch (err) {
+    if (isCallbackPath || hasImplicitToken) {
+      cleanOAuthCallbackUrl();
+    }
+    return { user: null, error: err, hadPendingRedirect };
+  }
+}
+
+export async function checkRedirectAuthResult(): Promise<RedirectAuthCheckResult> {
+  return handleOAuthCallback();
+}
+
+export async function signInWithEmail(email: string, pass: string): Promise<AppAuthUser> {
+  const client = getSupabaseClient();
+  const { data, error } = await client.auth.signInWithPassword({ email, password: pass });
+  if (error) throw error;
+  cachedSession = data.session;
+  cachedAuthUser = mapSupabaseUser(data.user, data.session);
+  if (!cachedAuthUser) throw new Error('Unable to read signed-in user session.');
+  return cachedAuthUser;
+}
+
+export async function registerWithEmail(
+  email: string,
+  pass: string,
+  displayName: string,
+  username?: string
+): Promise<AppAuthUser> {
+  const client = getSupabaseClient();
+  const cleanUsername = (username || displayName).trim() || displayName;
+  const avatar = `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(displayName)}`;
+
+  const { data, error } = await client.auth.signUp({
+    email,
+    password: pass,
+    options: {
+      data: {
+        full_name: displayName,
+        name: displayName,
+        user_name: cleanUsername,
+        avatar_url: avatar,
+      },
+    },
+  });
+  if (error) throw error;
+  if (!data.user) throw new Error('Registration did not return a user.');
+
+  cachedSession = data.session;
+  cachedAuthUser = mapSupabaseUser(data.user, data.session);
+  if (!cachedAuthUser) throw new Error('Unable to read registered user session.');
+
+  if (data.session) {
+    await syncUserProfile({
+      id: data.user.id,
+      name: displayName,
+      username: cleanUsername,
+      email,
+      avatar,
+      bio: 'Creator on Jhalak Reels 🇮🇳',
+      followersCount: 0,
+      followingCount: 0,
+      postsCount: 0,
+      watchHours: 0,
+    });
+  }
+
+  return cachedAuthUser;
+}
+
+export async function signInGuest(): Promise<AppAuthUser> {
+  const client = getSupabaseClient();
+  const { data, error } = await client.auth.signInAnonymously();
+  if (error) throw error;
+  cachedSession = data.session;
+  cachedAuthUser = mapSupabaseUser(data.user, data.session);
+  if (!cachedAuthUser) throw new Error('Anonymous sign-in is disabled in Supabase Auth.');
+  return cachedAuthUser;
+}
+
+export async function logOutSupabase(): Promise<void> {
+  cachedSession = null;
+  cachedAuthUser = null;
+  if (!supabase) return;
+  await supabase.auth.signOut();
+}
+
+export function subscribeToAuthState(callback: (user: AppAuthUser | null) => void): () => void {
+  if (!supabase) {
+    callback(null);
+    return () => {};
+  }
+
+  supabase.auth.getSession().then(({ data }) => {
+    cachedSession = data.session ?? null;
+    cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
+    callback(cachedAuthUser);
+  });
+
+  const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
+    cachedSession = session ?? null;
+    cachedAuthUser = mapSupabaseUser(session?.user ?? null, session);
+    callback(cachedAuthUser);
+  });
+
+  return () => {
+    subscription.subscription.unsubscribe();
+  };
+}
+
+// ==============================================================================
+// ROW MAPPERS
+// ==============================================================================
+function mapUserRow(row: any): User {
+  return {
+    id: String(row.id),
+    username: String(row.username || row.name || 'creator'),
+    name: String(row.name || row.username || 'Creator'),
+    avatar: String(row.avatar || ''),
+    bio: String(row.bio || ''),
+    email: String(row.email || ''),
+    website: String(row.website || ''),
+    followersCount: Number(row.followers_count || 0),
+    followingCount: Number(row.following_count || 0),
+    postsCount: Number(row.posts_count || 0),
+    watchHours: Number(row.watch_hours || 0),
+    dailyReelsCount: Number(row.daily_reels_count || 0),
+    dailyPhotosCount: Number(row.daily_photos_count || 0),
+    lastUploadDate: String(row.last_upload_date || ''),
+    isVerified: Boolean(row.is_verified),
+    creatorCategory: row.creator_category || undefined,
+  };
+}
+
+function mapPostRow(row: any): Post {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id || ''),
+    authorId: String(row.author_id || row.user_id || ''),
+    creatorId: String(row.creator_id || row.user_id || ''),
+    userEmail: String(row.user_email || ''),
+    username: String(row.username || 'creator'),
+    userAvatar: String(row.user_avatar || ''),
+    isVerified: Boolean(row.is_verified),
+    privacy: row.privacy === 'private' || row.is_private ? 'private' : 'public',
+    isPrivate: Boolean(row.is_private || row.privacy === 'private'),
+    location: row.location || undefined,
+    mediaType: row.media_type === 'image' ? 'image' : 'video',
+    mediaUrl: String(row.media_url || ''),
+    downloadURL: String(row.download_url || row.media_url || ''),
+    thumbnailUrl: String(row.thumbnail_url || ''),
+    caption: String(row.caption || ''),
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    category: row.category || undefined,
+    likesCount: Number(row.likes_count || 0),
+    commentsCount: Number(row.comments_count || 0),
+    viewsCount: Number(row.views_count || 0),
+    likedBy: Array.isArray(row.liked_by) ? row.liked_by : [],
+    comments: Array.isArray(row.comments) ? row.comments : [],
+    isLiked: false,
+    isSaved: false,
+    filter: row.filter || undefined,
+    audioTitle: row.audio_title || undefined,
+    audioArtist: row.audio_artist || undefined,
+    audioUrl: row.audio_url || undefined,
+    audioCover: row.audio_cover || undefined,
+    language: row.language || undefined,
+    productTag: row.product_tag || undefined,
+    timestamp: String(row.timestamp_label || 'Just now'),
+    createdAt: Number(row.created_at_ms || Date.now()),
+    createdAtIso: String(row.created_at_iso || new Date().toISOString()),
+    isUserCreated: true,
+  };
+}
+
+// ==============================================================================
+// USERS & PROFILES (SUPABASE POSTGRES)
+// ==============================================================================
+export async function syncUserProfile(userData: Partial<User> & { id: string }): Promise<void> {
+  if (!supabase || !userData.id) return;
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    const { data: existing } = await supabase
+      .from('users')
+      .select('*')
+      .eq('id', userData.id)
+      .maybeSingle();
+
+    const fallbackName = userData.name || userData.username || existing?.name || 'Creator';
+    const fallbackUsername =
+      userData.username || userData.name || existing?.username || `user_${userData.id.slice(0, 6)}`;
+    const fallbackAvatar =
+      userData.avatar ||
+      existing?.avatar ||
+      `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(fallbackName)}`;
+    const resetDaily = !existing || existing.last_upload_date !== today;
+
+    const payload = {
+      id: userData.id,
+      email: String(userData.email || existing?.email || '').trim().toLowerCase(),
+      name: String(fallbackName).trim(),
+      username: String(fallbackUsername).trim(),
+      avatar: String(fallbackAvatar).trim(),
+      bio: String(userData.bio ?? existing?.bio ?? ''),
+      website: String(userData.website ?? existing?.website ?? ''),
+      followers_count: existing ? existing.followers_count : Number(userData.followersCount ?? 0),
+      following_count: existing ? existing.following_count : Number(userData.followingCount ?? 0),
+      posts_count: existing ? existing.posts_count : Number(userData.postsCount ?? 0),
+      watch_hours: existing ? existing.watch_hours : Number(userData.watchHours ?? 0),
+      is_verified: Boolean(userData.isVerified ?? existing?.is_verified ?? false),
+      creator_category: userData.creatorCategory ?? existing?.creator_category ?? null,
+      daily_reels_count: resetDaily ? 0 : existing.daily_reels_count,
+      daily_photos_count: resetDaily ? 0 : existing.daily_photos_count,
+      last_upload_date: today,
+      updated_at: new Date().toISOString(),
+    };
+
+    const { error } = await supabase.from('users').upsert(payload, { onConflict: 'id' });
+    if (error) console.warn('[Supabase] syncUserProfile notice:', error.message);
+    else emitDbChange('users', { id: userData.id });
+  } catch (err) {
+    console.warn('[Supabase] syncUserProfile notice:', err);
+  }
+}
+
+export async function updateUserProfile(
+  userId: string,
+  data: {
+    name: string;
+    username: string;
+    avatar: string;
+    bio?: string;
+    website?: string;
+  }
+): Promise<void> {
+  if (!supabase || !userId) return;
+  try {
+    const { error } = await supabase
+      .from('users')
+      .update({
+        name: data.name,
+        username: data.username,
+        avatar: data.avatar,
+        bio: data.bio ?? '',
+        website: data.website ?? '',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', userId);
+
+    if (error) console.warn('[Supabase] updateUserProfile notice:', error.message);
+
+    if (cachedAuthUser?.uid === userId) {
+      await supabase.auth.updateUser({
+        data: {
+          full_name: data.name || data.username,
+          name: data.name || data.username,
+          user_name: data.username,
+          avatar_url: data.avatar,
+        },
+      });
+    }
+    emitDbChange('users', { id: userId });
+  } catch (err) {
+    console.warn('[Supabase] updateUserProfile notice:', err);
+  }
+}
+
+export async function getUserProfile(
+  userId: string,
+  userEmail?: string
+): Promise<Partial<User> | null> {
+  if (!supabase) return null;
+  try {
+    const cleanId = (userId || '').trim();
+    if (cleanId) {
+      const { data } = await supabase.from('users').select('*').eq('id', cleanId).maybeSingle();
+      if (data) return mapUserRow(data);
+
+      const cleanUname = cleanId.replace(/^@/, '');
+      const { data: byUname } = await supabase
+        .from('users')
+        .select('*')
+        .ilike('username', cleanUname)
+        .maybeSingle();
+      if (byUname) return mapUserRow(byUname);
+    }
+
+    const cleanEmail = (userEmail || '').trim().toLowerCase();
+    if (cleanEmail) {
+      const { data: byEmail } = await supabase
+        .from('users')
+        .select('*')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+      if (byEmail) return mapUserRow(byEmail);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadUsers(): Promise<User[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(500);
+    if (error || !Array.isArray(data)) return [];
+    return data.map(mapUserRow);
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeToUsers(callback: (users: User[]) => void): () => void {
+  let cancelled = false;
+  const runFetch = async () => {
+    const list = await loadUsers();
+    if (!cancelled) callback(list);
+  };
+  runFetch();
+  const offUsers = onDbChange('users', runFetch);
+  const offFollows = onDbChange('follows', runFetch);
+
+  const channel = supabase
+    ?.channel('public:users-changes')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, runFetch)
+    .subscribe();
+
+  return () => {
+    cancelled = true;
+    offUsers();
+    offFollows();
+    if (channel && supabase) supabase.removeChannel(channel);
+  };
+}
+
+export function subscribeToUserProfile(
+  userId: string,
+  callback: (profile: Partial<User> | null) => void
+): () => void {
+  if (!userId) return () => {};
+  let cancelled = false;
+  const runFetch = async () => {
+    const profile = await getUserProfile(userId);
+    if (!cancelled) callback(profile);
+  };
+  runFetch();
+  const offUsers = onDbChange('users', runFetch);
+  const offFollows = onDbChange('follows', runFetch);
+  const channel = supabase
+    ?.channel(`public:user-${userId}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'users', filter: `id=eq.${userId}` },
+      runFetch
+    )
+    .subscribe();
+
+  return () => {
+    cancelled = true;
+    offUsers();
+    offFollows();
+    if (channel && supabase) supabase.removeChannel(channel);
+  };
+}
+
+export async function checkAndIncrementDailyUpload(
+  userId: string,
+  mediaType: 'video' | 'image' | 'photo' | 'reel'
+): Promise<{ allowed: boolean; remainingReels: number; remainingPhotos: number; reason?: string }> {
+  const MAX_REELS = 3;
+  const MAX_PHOTOS = 3;
+  if (!supabase || !userId) {
+    return { allowed: true, remainingReels: MAX_REELS, remainingPhotos: MAX_PHOTOS };
+  }
+  const isVideo = mediaType === 'video' || mediaType === 'reel';
+  const today = new Date().toISOString().split('T')[0];
+
+  try {
+    const { data: existing } = await supabase
+      .from('users')
+      .select('daily_reels_count, daily_photos_count, posts_count, last_upload_date')
+      .eq('id', userId)
+      .maybeSingle();
+
+    const dailyReels = existing?.last_upload_date === today ? Number(existing.daily_reels_count || 0) : 0;
+    const dailyPhotos = existing?.last_upload_date === today ? Number(existing.daily_photos_count || 0) : 0;
+    const postsCount = Number(existing?.posts_count || 0);
+
+    if (isVideo) {
+      if (dailyReels >= MAX_REELS) {
+        return {
+          allowed: false,
+          remainingReels: 0,
+          remainingPhotos: Math.max(0, MAX_PHOTOS - dailyPhotos),
+          reason: `Daily Reels limit reached (max ${MAX_REELS} reels/day). Resets tomorrow!`,
+        };
+      }
+      await supabase
+        .from('users')
+        .update({
+          daily_reels_count: dailyReels + 1,
+          daily_photos_count: dailyPhotos,
+          posts_count: postsCount + 1,
+          last_upload_date: today,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', userId);
+      emitDbChange('users', { id: userId });
+      return {
+        allowed: true,
+        remainingReels: MAX_REELS - (dailyReels + 1),
+        remainingPhotos: Math.max(0, MAX_PHOTOS - dailyPhotos),
+      };
+    }
+
+    if (dailyPhotos >= MAX_PHOTOS) {
+      return {
+        allowed: false,
+        remainingReels: Math.max(0, MAX_REELS - dailyReels),
+        remainingPhotos: 0,
+        reason: `Daily Photos limit reached (max ${MAX_PHOTOS} photos/day). Resets tomorrow!`,
+      };
+    }
+    await supabase
+      .from('users')
+      .update({
+        daily_photos_count: dailyPhotos + 1,
+        daily_reels_count: dailyReels,
+        posts_count: postsCount + 1,
+        last_upload_date: today,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', userId);
+    emitDbChange('users', { id: userId });
+    return {
+      allowed: true,
+      remainingReels: Math.max(0, MAX_REELS - dailyReels),
+      remainingPhotos: MAX_PHOTOS - (dailyPhotos + 1),
+    };
+  } catch {
+    return { allowed: true, remainingReels: MAX_REELS - 1, remainingPhotos: MAX_PHOTOS - 1 };
+  }
+}
+
+export async function decrementUserPostsCount(userId: string): Promise<void> {
+  if (!supabase || !userId) return;
+  try {
+    const { data } = await supabase
+      .from('users')
+      .select('posts_count')
+      .eq('id', userId)
+      .maybeSingle();
+    const next = Math.max(0, Number(data?.posts_count || 0) - 1);
+    await supabase.from('users').update({ posts_count: next }).eq('id', userId);
+    emitDbChange('users', { id: userId });
+  } catch {}
+}
+
+export async function logWatchTime(userId: string, secondsWatched: number): Promise<void> {
+  if (!supabase || !userId || secondsWatched <= 0) return;
+  try {
+    const { data } = await supabase
+      .from('users')
+      .select('watch_hours')
+      .eq('id', userId)
+      .maybeSingle();
+    const nextHours = Number(data?.watch_hours || 0) + secondsWatched / 3600;
+    await supabase.from('users').update({ watch_hours: nextHours }).eq('id', userId);
+  } catch {}
+}
+
+// ==============================================================================
+// POSTS & REELS (SUPABASE POSTGRES)
+// ==============================================================================
+export async function savePost(post: Post): Promise<void> {
+  if (!supabase || !post?.id || moderationService.isPermanentlyDeleted(post.id)) return;
+  try {
+    const normMedia = normalizePlayableUrl(post.mediaUrl);
+    const normDownload = normalizePlayableUrl(post.downloadURL);
+    const normThumb = normalizePlayableUrl(post.thumbnailUrl);
+    const permanentUrl =
+      [normDownload, normMedia].find((u) => Boolean(u) && !u.startsWith('blob:')) || '';
+    const finalOwnerId = cachedAuthUser?.uid || post.userId || '';
+    const createdAtMs = Number(post.createdAt || Date.now());
+    const privacy = post.privacy === 'private' || post.isPrivate ? 'private' : 'public';
+
+    const payload = {
+      id: post.id,
+      user_id: finalOwnerId,
+      author_id: String(post.authorId || finalOwnerId),
+      creator_id: String(post.creatorId || finalOwnerId),
+      user_email: String(cachedAuthUser?.email || post.userEmail || '').toLowerCase(),
+      username: String(post.username || 'creator'),
+      user_avatar: String(post.userAvatar || ''),
+      is_verified: Boolean(post.isVerified),
+      privacy,
+      is_private: privacy === 'private',
+      location: post.location || null,
+      media_type: post.mediaType === 'image' ? 'image' : 'video',
+      media_url: permanentUrl,
+      download_url: normDownload && !normDownload.startsWith('blob:') ? normDownload : permanentUrl,
+      thumbnail_url: normThumb && !normThumb.startsWith('blob:') ? normThumb : '',
+      caption: String(post.caption || ''),
+      tags: Array.isArray(post.tags) ? post.tags : [],
+      category: post.category || null,
+      likes_count: Number(post.likesCount || 0),
+      comments_count: Array.isArray(post.comments) ? post.comments.length : 0,
+      views_count: Number(post.viewsCount || 0),
+      liked_by: Array.isArray(post.likedBy) ? post.likedBy : [],
+      comments: Array.isArray(post.comments) ? post.comments : [],
+      filter: post.filter || null,
+      audio_title: post.audioTitle || null,
+      audio_artist: post.audioArtist || null,
+      audio_url: post.audioUrl || null,
+      audio_cover: post.audioCover || null,
+      language: post.language || null,
+      product_tag: post.productTag || null,
+      timestamp_label: String(post.timestamp || 'Just now'),
+      created_at_ms: createdAtMs,
+      created_at_iso: String(post.createdAtIso || new Date(createdAtMs).toISOString()),
+      updated_at: new Date().toISOString(),
+    };
+
+    const { error } = await supabase.from('posts').upsert(payload, { onConflict: 'id' });
+    if (error) console.warn('[Supabase] savePost notice:', error.message);
+    else emitDbChange('posts', { id: post.id });
+  } catch (err) {
+    console.warn('[Supabase] savePost notice:', err);
+  }
+}
+
+export async function updatePostPrivacy(
+  postId: string,
+  privacy: 'public' | 'private'
+): Promise<void> {
+  if (!supabase || !postId) return;
+  try {
+    await supabase
+      .from('posts')
+      .update({ privacy, is_private: privacy === 'private', updated_at: new Date().toISOString() })
+      .eq('id', postId);
+    emitDbChange('posts', { id: postId });
+  } catch {}
+}
+
+export async function loadPosts(): Promise<Post[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('posts')
+      .select('*')
+      .order('created_at_ms', { ascending: false })
+      .limit(200);
+    if (error || !Array.isArray(data)) return [];
+    return data.map(mapPostRow).filter((p) => !moderationService.isPermanentlyDeleted(p.id));
+  } catch {
+    return [];
+  }
+}
+
+export async function loadUserPosts(
+  userId: string,
+  userEmail?: string,
+  username?: string
+): Promise<Post[]> {
+  if (!supabase) return [];
+  try {
+    const filters: string[] = [];
+    if (userId) filters.push(`user_id.eq.${userId}`, `author_id.eq.${userId}`);
+    if (userEmail) filters.push(`user_email.eq.${userEmail.trim().toLowerCase()}`);
+    if (username) filters.push(`username.ilike.${username.replace(/^@/, '').trim()}`);
+    if (filters.length === 0) return [];
+
+    const { data, error } = await supabase
+      .from('posts')
+      .select('*')
+      .or(filters.join(','))
+      .order('created_at_ms', { ascending: false })
+      .limit(200);
+    if (error || !Array.isArray(data)) return [];
+    return data.map(mapPostRow).filter((p) => !moderationService.isPermanentlyDeleted(p.id));
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeToPosts(callback: (posts: Post[]) => void): () => void {
+  let cancelled = false;
+  const runFetch = async () => {
+    const list = await loadPosts();
+    if (!cancelled) callback(list);
+  };
+  runFetch();
+  const off = onDbChange('posts', runFetch);
+  const channel = supabase
+    ?.channel('public:posts-changes')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, runFetch)
+    .subscribe();
+
+  return () => {
+    cancelled = true;
+    off();
+    if (channel && supabase) supabase.removeChannel(channel);
+  };
+}
+
+export async function toggleLike(
+  postId: string,
+  isLiked: boolean,
+  userId?: string,
+  _username?: string
+): Promise<void> {
+  if (!supabase || !postId) return;
+  const actorId = userId || cachedAuthUser?.uid || '';
+  if (!actorId) return;
+  try {
+    const { data } = await supabase
+      .from('posts')
+      .select('liked_by')
+      .eq('id', postId)
+      .maybeSingle();
+    const current = new Set<string>(Array.isArray(data?.liked_by) ? data.liked_by : []);
+    if (isLiked) current.add(actorId);
+    else current.delete(actorId);
+    const likedBy = Array.from(current);
+    await supabase
+      .from('posts')
+      .update({
+        liked_by: likedBy,
+        likes_count: likedBy.length,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', postId);
+    emitDbChange('posts', { id: postId });
+  } catch {}
+}
+
+export async function incrementViewCount(
+  postId: string,
+  _viewerId?: string,
+  _authorId?: string,
+  _authorUsername?: string
+): Promise<void> {
+  if (!supabase || !postId) return;
+  try {
+    const { data } = await supabase
+      .from('posts')
+      .select('views_count')
+      .eq('id', postId)
+      .maybeSingle();
+    const next = Number(data?.views_count || 0) + 1;
+    await supabase.from('posts').update({ views_count: next }).eq('id', postId);
+  } catch {}
+}
+
+export async function addComment(postId: string, comment: Comment): Promise<void> {
+  if (!supabase || !postId) return;
+  try {
+    const { data } = await supabase
+      .from('posts')
+      .select('comments')
+      .eq('id', postId)
+      .maybeSingle();
+    const list: Comment[] = Array.isArray(data?.comments) ? [...data.comments] : [];
+    if (!list.some((c) => c.id === comment.id)) {
+      list.push(comment);
+    }
+    await supabase
+      .from('posts')
+      .update({
+        comments: list,
+        comments_count: list.length,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', postId);
+    emitDbChange('posts', { id: postId });
+  } catch {}
+}
+
+export async function deletePost(
+  postId: string,
+  _requesterOwnerId?: string,
+  _requesterOwnerEmail?: string
+): Promise<void> {
+  if (!supabase || !postId) return;
+  try {
+    await supabase.from('posts').delete().eq('id', postId);
+    emitDbChange('posts', { id: postId });
+  } catch {}
+}
+
+// ==============================================================================
+// FOLLOWS / FOLLOWERS / FOLLOWING (SUPABASE POSTGRES)
+// ==============================================================================
+async function resolveUserId(identifier?: string): Promise<string> {
+  if (!supabase || !identifier) return '';
+  const clean = identifier.replace(/^@/, '').trim();
+  const { data: direct } = await supabase.from('users').select('id').eq('id', clean).maybeSingle();
+  if (direct?.id) return direct.id;
+  const { data: byUname } = await supabase
+    .from('users')
+    .select('id')
+    .ilike('username', clean)
+    .maybeSingle();
+  return byUname?.id || clean;
+}
+
+async function syncFollowCounts(followerId: string, targetId: string) {
+  if (!supabase) return;
+  const [{ count: followingCount }, { count: followersCount }] = await Promise.all([
+    supabase
+      .from('follows')
+      .select('*', { count: 'exact', head: true })
+      .eq('follower_id', followerId),
+    supabase
+      .from('follows')
+      .select('*', { count: 'exact', head: true })
+      .eq('following_id', targetId),
+  ]);
+
+  await Promise.all([
+    supabase
+      .from('users')
+      .update({ following_count: followingCount || 0, updated_at: new Date().toISOString() })
+      .eq('id', followerId),
+    supabase
+      .from('users')
+      .update({ followers_count: followersCount || 0, updated_at: new Date().toISOString() })
+      .eq('id', targetId),
+  ]);
+}
+
+export async function toggleFollowUser(
+  currentUserId: string,
+  _currentUsername: string,
+  targetUsername: string,
+  targetUserId?: string,
+  isFollowing: boolean = true,
+  _currentUserInfo?: { name?: string; avatar?: string; bio?: string; isVerified?: boolean }
+): Promise<void> {
+  if (!currentUserId || (!targetUsername && !targetUserId)) return;
+  const cleanTargetUsername = (targetUsername || '').replace(/^@/, '').trim();
+
+  try {
+    const localKey = `ig_following_${currentUserId}`;
+    const raw = localStorage.getItem(localKey);
+    const map = raw ? JSON.parse(raw) : {};
+    if (cleanTargetUsername) {
+      map[cleanTargetUsername] = isFollowing;
+      map[`@${cleanTargetUsername}`] = isFollowing;
+      map[cleanTargetUsername.toLowerCase()] = isFollowing;
+    }
+    if (targetUserId) map[targetUserId] = isFollowing;
+    localStorage.setItem(localKey, JSON.stringify(map));
+
+    const globalRaw = localStorage.getItem('ig_followed_users');
+    const globalMap = globalRaw ? JSON.parse(globalRaw) : {};
+    if (cleanTargetUsername) {
+      globalMap[cleanTargetUsername] = isFollowing;
+      globalMap[`@${cleanTargetUsername}`] = isFollowing;
+      globalMap[cleanTargetUsername.toLowerCase()] = isFollowing;
+    }
+    if (targetUserId) globalMap[targetUserId] = isFollowing;
+    localStorage.setItem('ig_followed_users', JSON.stringify(globalMap));
+  } catch {}
+
+  if (!supabase) return;
+  try {
+    const resolvedTarget = await resolveUserId(targetUserId || cleanTargetUsername);
+    if (!resolvedTarget || resolvedTarget === currentUserId) return;
+
+    if (isFollowing) {
+      await supabase
+        .from('follows')
+        .upsert(
+          { follower_id: currentUserId, following_id: resolvedTarget },
+          { onConflict: 'follower_id,following_id' }
+        );
+    } else {
+      await supabase
+        .from('follows')
+        .delete()
+        .eq('follower_id', currentUserId)
+        .eq('following_id', resolvedTarget);
+    }
+
+    await syncFollowCounts(currentUserId, resolvedTarget);
+    emitDbChange('follows', { targetUserId: resolvedTarget, targetUsername: cleanTargetUsername, isFollowing });
+  } catch (err) {
+    console.warn('[Supabase] toggleFollowUser notice:', err);
+  }
+}
+
+export async function loadFollowedUsers(userId: string): Promise<string[]> {
+  if (!supabase || !userId) return [];
+  try {
+    const { data } = await supabase
+      .from('follows')
+      .select('following_id')
+      .eq('follower_id', userId);
+    const ids = (data || []).map((r: any) => String(r.following_id));
+    if (ids.length === 0) return [];
+    const { data: userRows } = await supabase.from('users').select('id, username').in('id', ids);
+    const keys = new Set<string>(ids);
+    for (const row of userRows || []) {
+      if (row.username) {
+        keys.add(row.username);
+        keys.add(row.username.toLowerCase());
+      }
+    }
+    return Array.from(keys);
+  } catch {
+    return [];
+  }
+}
+
+export async function loadFollowersList(userId: string, username?: string): Promise<User[]> {
+  if (!supabase) return [];
+  try {
+    const resolved = await resolveUserId(userId || username);
+    if (!resolved) return [];
+    const { data: edges } = await supabase
+      .from('follows')
+      .select('follower_id')
+      .eq('following_id', resolved);
+    const ids = (edges || []).map((e: any) => String(e.follower_id));
+    if (ids.length === 0) return [];
+    const { data: usersData } = await supabase.from('users').select('*').in('id', ids);
+    return (usersData || []).map(mapUserRow);
+  } catch {
+    return [];
+  }
+}
+
+export async function loadFollowingList(userId: string, username?: string): Promise<User[]> {
+  if (!supabase) return [];
+  try {
+    const resolved = await resolveUserId(userId || username);
+    if (!resolved) return [];
+    const { data: edges } = await supabase
+      .from('follows')
+      .select('following_id')
+      .eq('follower_id', resolved);
+    const ids = (edges || []).map((e: any) => String(e.following_id));
+    if (ids.length === 0) return [];
+    const { data: usersData } = await supabase.from('users').select('*').in('id', ids);
+    return (usersData || []).map(mapUserRow);
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeToFollowersList(
+  userId: string,
+  callback: (users: User[]) => void,
+  username?: string
+): () => void {
+  let cancelled = false;
+  const runFetch = async () => {
+    const list = await loadFollowersList(userId, username);
+    if (!cancelled) callback(list);
+  };
+  runFetch();
+  const offFollows = onDbChange('follows', runFetch);
+  const offUsers = onDbChange('users', runFetch);
+  const channel = supabase
+    ?.channel(`public:followers-${userId}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'follows' }, runFetch)
+    .subscribe();
+
+  return () => {
+    cancelled = true;
+    offFollows();
+    offUsers();
+    if (channel && supabase) supabase.removeChannel(channel);
+  };
+}
+
+export function subscribeToFollowingList(
+  userId: string,
+  callback: (users: User[]) => void,
+  username?: string
+): () => void {
+  let cancelled = false;
+  const runFetch = async () => {
+    const list = await loadFollowingList(userId, username);
+    if (!cancelled) callback(list);
+  };
+  runFetch();
+  const offFollows = onDbChange('follows', runFetch);
+  const offUsers = onDbChange('users', runFetch);
+  const channel = supabase
+    ?.channel(`public:following-${userId}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'follows' }, runFetch)
+    .subscribe();
+
+  return () => {
+    cancelled = true;
+    offFollows();
+    offUsers();
+    if (channel && supabase) supabase.removeChannel(channel);
+  };
+}
+
+// ==============================================================================
+// VIDEO & MEDIA STORAGE (SUPABASE STORAGE BUCKET: "media")
+// ==============================================================================
+export interface SupabaseUploadResult {
+  url: string;
+  path?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export async function uploadMediaToSupabaseStorage(
+  fileOrBlob: File | Blob,
+  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
+  onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
+  mediaId?: string,
+  signal?: AbortSignal
+): Promise<SupabaseUploadResult> {
+  const MAX_LIMIT = 105 * 1024 * 1024;
+  if (fileOrBlob.size > MAX_LIMIT) {
+    return {
+      url: '',
+      errorCode: 'FILE_TOO_LARGE',
+      errorMessage: 'File size exceeds 100 MB limit.',
+    };
+  }
+  if (signal?.aborted) {
+    return { url: '', errorCode: 'ABORTED', errorMessage: 'Upload cancelled.' };
+  }
+
+  const rawMime = String(fileOrBlob.type || '').toLowerCase();
+  const baseMime = rawMime.split(';')[0].trim();
+  const isVideo = baseMime.startsWith('video/') || folder === 'reels';
+  const ext = isVideo
+    ? baseMime.includes('webm')
+      ? 'webm'
+      : baseMime.includes('quicktime')
+      ? 'mov'
+      : 'mp4'
+    : baseMime.includes('png')
+    ? 'png'
+    : baseMime.includes('webp')
+    ? 'webp'
+    : 'jpg';
+  const contentType =
+    baseMime && /^[a-z]+\/[a-z0-9.+-]+$/i.test(baseMime)
+      ? baseMime
+      : isVideo
+      ? ext === 'webm'
+        ? 'video/webm'
+        : 'video/mp4'
+      : 'image/jpeg';
+
+  const ownerFolder = cachedAuthUser?.uid || 'public';
+  const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const filename = `${assignedId}.${ext}`;
+  const storagePath = `${folder}/${ownerFolder}/${filename}`;
+
+  // 1. Primary: Direct upload to Supabase Storage bucket ("media")
+  if (supabase) {
+    try {
+      if (onProgress) onProgress(15, 0, fileOrBlob.size);
+      const { error } = await supabase.storage
+        .from(SUPABASE_STORAGE_BUCKET)
+        .upload(storagePath, fileOrBlob, {
+          contentType,
+          upsert: true,
+        });
+
+      if (!error) {
+        const { data: pubData } = supabase.storage
+          .from(SUPABASE_STORAGE_BUCKET)
+          .getPublicUrl(storagePath);
+        if (pubData?.publicUrl) {
+          if (onProgress) onProgress(100, fileOrBlob.size, fileOrBlob.size);
+          return { url: pubData.publicUrl, path: storagePath };
+        }
+      }
+
+      // 2. Fallback: Authenticated server-side upload proxy using SUPABASE_SERVICE_ROLE_KEY
+      const accessToken = await cachedAuthUser?.getIdToken().catch(() => '');
+      if (accessToken) {
+        const formData = new FormData();
+        formData.append('folder', folder);
+        formData.append('filename', filename);
+        formData.append('media', fileOrBlob, filename);
+
+        const res = await fetch('/api/supabase/upload', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: formData,
+          signal,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.url) {
+            if (onProgress) onProgress(100, fileOrBlob.size, fileOrBlob.size);
+            return { url: data.url, path: data.path };
+          }
+        }
+        const serverErr = await res.json().catch(() => ({}));
+        return {
+          url: '',
+          errorCode: error ? 'STORAGE_UPLOAD_ERROR' : `HTTP_${res.status}`,
+          errorMessage:
+            error?.message ||
+            serverErr?.error ||
+            `Supabase Storage upload failed (HTTP ${res.status}).`,
+        };
+      }
+
+      return {
+        url: '',
+        errorCode: 'STORAGE_UPLOAD_ERROR',
+        errorMessage: error?.message || 'Supabase Storage upload failed.',
+      };
+    } catch (err: any) {
+      return {
+        url: '',
+        errorCode: 'STORAGE_EXCEPTION',
+        errorMessage: err?.message || 'Supabase Storage upload error.',
+      };
+    }
+  }
+
+  return {
+    url: '',
+    errorCode: 'SUPABASE_NOT_CONFIGURED',
+    errorMessage:
+      'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.',
+  };
+}
+
+export async function uploadMediaToStorage(
+  fileOrBlob: File | Blob,
+  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
+  onProgress?: (percent: number) => void,
+  mediaId?: string
+): Promise<string> {
+  const res = await uploadMediaToSupabaseStorage(
+    fileOrBlob,
+    folder,
+    onProgress ? (pct) => onProgress(pct) : undefined,
+    mediaId
+  );
+  if (!res.url) {
+    throw new Error(res.errorMessage || 'Supabase Storage upload failed.');
+  }
+  return res.url;
+}
+
+// ==============================================================================
+// CONVERSATIONS / DIRECT MESSAGES (SUPABASE POSTGRES)
+// ==============================================================================
+export function subscribeToConversations(
+  userId: string,
+  username: string,
+  callback: (conversations: Conversation[]) => void
+): () => void {
+  if (!supabase || (!userId && !username)) {
+    callback([]);
+    return () => {};
+  }
+
+  let cancelled = false;
+  const runFetch = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('conversations')
+        .select('*')
+        .order('updated_at', { ascending: false })
+        .limit(100);
+      if (error || !Array.isArray(data) || cancelled) return;
+      const cleanUname = (username || '').replace(/^@/, '').toLowerCase();
+      const filtered: Conversation[] = data
+        .filter((row: any) => {
+          const participants = Array.isArray(row.participants) ? row.participants : [];
+          const pUsers = Array.isArray(row.participant_usernames)
+            ? row.participant_usernames.map((u: string) => String(u).toLowerCase())
+            : [];
+          return (
+            participants.includes(userId) ||
+            (cleanUname && pUsers.includes(cleanUname)) ||
+            row.user_snapshot?.id === userId
+          );
+        })
+        .map((row: any) => ({
+          id: String(row.id),
+          user: row.user_snapshot || {
+            id: 'contact',
+            username: 'creator',
+            name: 'Creator',
+            avatar: '',
+            isOnline: false,
+          },
+          messages: Array.isArray(row.messages) ? row.messages : [],
+          unreadCount: Number(row.unread_count || 0),
+          lastMessage: String(row.last_message || ''),
+          lastMessageTimestamp: String(row.last_message_timestamp || ''),
+        }));
+      callback(filtered);
+    } catch {}
+  };
+
+  runFetch();
+  const off = onDbChange('conversations', runFetch);
+  const channel = supabase
+    .channel('public:conversations-changes')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, runFetch)
+    .subscribe();
+
+  return () => {
+    cancelled = true;
+    off();
+    supabase.removeChannel(channel);
+  };
+}
+
+export async function sendMessage(
+  conversationId: string,
+  message: Message,
+  participants: string[],
+  contactUser?: any
+): Promise<void> {
+  const client = getSupabaseClient();
+  const { data: existing } = await client
+    .from('conversations')
+    .select('*')
+    .eq('id', conversationId)
+    .maybeSingle();
+
+  if (!existing) {
+    const { error } = await client.from('conversations').insert({
+      id: conversationId,
+      participants: Array.from(new Set([...participants, cachedAuthUser?.uid].filter(Boolean))),
+      participant_usernames: [message.senderId, contactUser?.username].filter(Boolean),
+      user_snapshot: contactUser || {
+        id: 'contact',
+        username: 'user',
+        name: 'User',
+        avatar: '',
+        isOnline: false,
+      },
+      messages: [message],
+      last_message: message.text || '',
+      last_message_timestamp: message.timestamp || '',
+      unread_count: 0,
+      updated_at: new Date().toISOString(),
+    });
+    if (error) throw error;
+  } else {
+    const list: Message[] = Array.isArray(existing.messages) ? [...existing.messages] : [];
+    if (!list.some((m) => m.id === message.id)) list.push(message);
+    const { error } = await client
+      .from('conversations')
+      .update({
+        messages: list,
+        last_message: message.text || '',
+        last_message_timestamp: message.timestamp || '',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', conversationId);
+    if (error) throw error;
+  }
+  emitDbChange('conversations', { conversationId });
+}
+
+// ==============================================================================
+// NOTIFICATIONS (SUPABASE POSTGRES)
+// ==============================================================================
+export interface AppNotification {
+  id: string;
+  recipientUserId?: string;
+  recipientUsername: string;
+  senderUserId?: string;
+  senderUsername: string;
+  senderAvatar?: string;
+  type: 'like' | 'follow' | 'live' | 'comment';
+  title: string;
+  description: string;
+  postId?: string;
+  read: boolean;
+  createdAt: string;
+  createdAtMs: number;
+}
+
+export async function createNotification(
+  notif: Omit<AppNotification, 'id' | 'createdAt' | 'createdAtMs' | 'read'>
+): Promise<void> {
+  const cleanRecipient = (notif.recipientUsername || '').replace(/^@/, '').toLowerCase().trim();
+  const cleanSender = (notif.senderUsername || '').replace(/^@/, '').toLowerCase().trim();
+  if (!cleanRecipient || !cleanSender || cleanRecipient === cleanSender) return;
+  if (
+    moderationService.isUserBlocked(cleanSender) ||
+    moderationService.isUserBlocked(cleanRecipient)
+  ) {
+    return;
+  }
+
+  const notifId = `notif-${cleanRecipient}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const nowIso = new Date().toISOString();
+  const doc: AppNotification = {
+    ...notif,
+    id: notifId,
+    recipientUsername: cleanRecipient,
+    senderUsername: cleanSender,
+    read: false,
+    createdAt: nowIso,
+    createdAtMs: Date.now(),
+  };
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('jhalak:new_notification', { detail: doc }));
+  }
+
+  if (!supabase) return;
+  try {
+    await supabase.from('notifications').insert({
+      id: notifId,
+      recipient_user_id: notif.recipientUserId || '',
+      recipient_username: cleanRecipient,
+      sender_user_id: notif.senderUserId || cachedAuthUser?.uid || '',
+      sender_username: cleanSender,
+      sender_avatar: notif.senderAvatar || '',
+      type: notif.type,
+      title: notif.title,
+      description: notif.description,
+      post_id: notif.postId || null,
+      read: false,
+      created_at_iso: nowIso,
+    });
+    emitDbChange('notifications');
+  } catch {}
+}
+
+export async function fetchUserNotifications(
+  recipientUsername: string,
+  recipientUserId?: string
+): Promise<AppNotification[]> {
+  if (!supabase) return [];
+  const cleanRecipient = (recipientUsername || '').replace(/^@/, '').toLowerCase().trim();
+  const targetUid = recipientUserId || cachedAuthUser?.uid || '';
+  if (!cleanRecipient && !targetUid) return [];
+
+  try {
+    const filters: string[] = [];
+    if (cleanRecipient) filters.push(`recipient_username.eq.${cleanRecipient}`);
+    if (targetUid) filters.push(`recipient_user_id.eq.${targetUid}`);
+
+    const { data, error } = await supabase
+      .from('notifications')
+      .select('*')
+      .or(filters.join(','))
+      .order('created_at', { ascending: false })
+      .limit(60);
+
+    if (error || !Array.isArray(data)) return [];
+    return data
+      .map((row: any): AppNotification => ({
+        id: String(row.id),
+        recipientUserId: row.recipient_user_id || undefined,
+        recipientUsername: String(row.recipient_username || ''),
+        senderUserId: row.sender_user_id || undefined,
+        senderUsername: String(row.sender_username || ''),
+        senderAvatar: row.sender_avatar || undefined,
+        type: row.type,
+        title: String(row.title || ''),
+        description: String(row.description || ''),
+        postId: row.post_id || undefined,
+        read: Boolean(row.read),
+        createdAt: String(row.created_at_iso || row.created_at),
+        createdAtMs: new Date(row.created_at || Date.now()).getTime(),
+      }))
+      .filter((n) => !n.senderUsername || !moderationService.isUserBlocked(n.senderUsername));
+  } catch {
+    return [];
+  }
+}
+
+export async function markNotificationsAsRead(
+  notificationIds: string[],
+  recipientUsername?: string
+): Promise<void> {
+  if (!supabase || !notificationIds?.length) return;
+  try {
+    let query = supabase.from('notifications').update({ read: true }).in('id', notificationIds);
+    const cleanRecipient = (recipientUsername || '').replace(/^@/, '').toLowerCase().trim();
+    if (cleanRecipient) {
+      query = query.eq('recipient_username', cleanRecipient);
+    }
+    await query;
+    emitDbChange('notifications');
+  } catch {}
+}
+
+export async function broadcastLiveNotificationToFollowers(
+  creatorUsername: string,
+  creatorUserId?: string,
+  creatorAvatar?: string,
+  streamTitle?: string
+): Promise<void> {
+  const cleanCreator = (creatorUsername || '').replace(/^@/, '').toLowerCase().trim();
+  if (!cleanCreator || moderationService.isUserBlocked(cleanCreator)) return;
+  const followers = await loadFollowersList(creatorUserId || cleanCreator, cleanCreator);
+  await Promise.all(
+    followers.slice(0, 50).map((f) =>
+      createNotification({
+        recipientUserId: f.id,
+        recipientUsername: f.username,
+        senderUserId: creatorUserId,
+        senderUsername: cleanCreator,
+        senderAvatar: creatorAvatar,
+        type: 'live',
+        title: `${cleanCreator} is Live!`,
+        description: streamTitle || 'Join the live stream now',
+      })
+    )
+  );
+}
+
+// ==============================================================================
+// ACCOUNT DELETION & COMPLIANCE AUDIT (SUPABASE POSTGRES)
+// ==============================================================================
+export async function deleteUserAccountAndData(
+  userId: string,
+  username: string,
+  email?: string
+): Promise<{ success: boolean; ticketId: string }> {
+  const ticketId = `DEL-${Date.now()}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+  if (!supabase || !userId) return { success: false, ticketId };
+  try {
+    const nowIso = new Date().toISOString();
+    await supabase.from('posts').delete().eq('user_id', userId);
+    await supabase
+      .from('follows')
+      .delete()
+      .or(`follower_id.eq.${userId},following_id.eq.${userId}`);
+    await supabase
+      .from('notifications')
+      .delete()
+      .or(`recipient_user_id.eq.${userId},sender_user_id.eq.${userId}`);
+    await supabase.from('account_deletion_audit').insert({
+      ticket_id: ticketId,
+      user_id: userId,
+      username,
+      email: email || '',
+      status: 'completed',
+      requested_at: nowIso,
+      purged_at: nowIso,
+      policy: 'Supabase complete purge',
+    });
+    await supabase.from('users').delete().eq('id', userId);
+    return { success: true, ticketId };
+  } catch {
+    return { success: false, ticketId };
+  }
+}
+
+export async function submitAccountDeletionRequest(
+  identifier: string,
+  reason?: string
+): Promise<{ success: boolean; ticketId: string }> {
+  const ticketId = `REQ-${Date.now()}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+  if (!supabase) return { success: false, ticketId };
+  try {
+    await supabase.from('account_deletion_requests').insert({
+      ticket_id: ticketId,
+      identifier,
+      reason: reason || '',
+      status: 'pending',
+      platform: 'web',
+      created_at_iso: new Date().toISOString(),
+    });
+    return { success: true, ticketId };
+  } catch {
+    return { success: false, ticketId };
+  }
+}

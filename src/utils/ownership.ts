@@ -27,8 +27,8 @@ export function normalizeOwnerEmail(value: unknown): string {
 
 export function getCurrentUserIdentity(
   currentUser?: User | null,
-  firebaseUid?: string | null,
-  firebaseEmail?: string | null
+  authUid?: string | null,
+  authEmail?: string | null
 ) {
   const uidSet = new Set<string>();
   const addUid = (v: unknown) => {
@@ -37,9 +37,9 @@ export function getCurrentUserIdentity(
   };
   addUid(currentUser?.id);
   addUid((currentUser as any)?.uid);
-  addUid(firebaseUid);
+  addUid(authUid);
 
-  const email = normalizeOwnerEmail(currentUser?.email || firebaseEmail);
+  const email = normalizeOwnerEmail(currentUser?.email || authEmail);
   const username = normalizeOwnerUsername(currentUser?.username);
 
   return { uidSet, email, username };
@@ -57,19 +57,19 @@ export function getPostOwnerIds(item: any): string[] {
 }
 
 /**
- * Strictly verify whether `item` (Post/Reel) is owned by `currentUser` (and/or authenticated `firebaseUid`).
+ * Strictly verify whether `item` (Post/Reel) is owned by `currentUser` (and/or authenticated `authUid`).
  * Never uses `isUserCreated`, `'user-me'`, or `'you'` bypasses.
  */
 export function isPostOwnedByUser(
   item: any,
   currentUser?: User | null,
-  firebaseUid?: string | null,
-  firebaseEmail?: string | null
+  authUid?: string | null,
+  authEmail?: string | null
 ): boolean {
   if (!item || typeof item !== 'object') return false;
-  if (!currentUser && !firebaseUid) return false;
+  if (!currentUser && !authUid) return false;
 
-  const { uidSet, email, username } = getCurrentUserIdentity(currentUser, firebaseUid, firebaseEmail);
+  const { uidSet, email, username } = getCurrentUserIdentity(currentUser, authUid, authEmail);
   if (uidSet.size === 0 && !email && !username) return false;
 
   const itemOwnerIds = getPostOwnerIds(item);
@@ -107,13 +107,13 @@ export function isPostOwnedByUser(
 export function isSameUserProfile(
   profileUser: any,
   currentUser?: User | null,
-  firebaseUid?: string | null,
-  firebaseEmail?: string | null
+  authUid?: string | null,
+  authEmail?: string | null
 ): boolean {
   if (!profileUser || typeof profileUser !== 'object') return false;
-  if (!currentUser && !firebaseUid) return false;
+  if (!currentUser && !authUid) return false;
 
-  const { uidSet, email, username } = getCurrentUserIdentity(currentUser, firebaseUid, firebaseEmail);
+  const { uidSet, email, username } = getCurrentUserIdentity(currentUser, authUid, authEmail);
   const profileIds = [
     normalizeOwnerId(profileUser.id),
     normalizeOwnerId(profileUser.uid),

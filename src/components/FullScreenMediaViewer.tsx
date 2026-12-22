@@ -32,7 +32,7 @@ import {
   createVideoFallbackDataUrl,
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
-import { auth } from '../services/firebase';
+import { auth } from '../services/supabaseService';
 import { isPostOwnedByUser } from '../utils/ownership';
 import {
   getActiveMediaBlobUrl,

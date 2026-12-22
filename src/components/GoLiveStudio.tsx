@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { User } from '../types';
 import confetti from 'canvas-confetti';
-import { broadcastLiveNotificationToFollowers } from '../services/firebase';
+import { broadcastLiveNotificationToFollowers } from '../services/supabaseService';
 
 interface GoLiveStudioProps {
   currentUser: User;

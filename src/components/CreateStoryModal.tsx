@@ -36,9 +36,9 @@ import {
 import { StepUploadProgressOverlay } from './StepUploadProgressOverlay';
 import {
   uploadMediaToStorage,
-  verifyFirebaseConfig,
-  FirebaseDiagnosticStatus,
-} from '../services/firebase';
+  verifySupabaseConfig,
+  type SupabaseDiagnosticStatus,
+} from '../services/supabaseService';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 
 interface CreateStoryModalProps {
@@ -96,7 +96,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
   } | null>(null);
   const compressionAbortRef = useRef<AbortController | null>(null);
   const [isTestingStorage, setIsTestingStorage] = useState(false);
-  const [firebaseDiagnostics, setFirebaseDiagnostics] = useState<FirebaseDiagnosticStatus | null>(null);
+  const [supabaseDiagnostics, setSupabaseDiagnostics] = useState<SupabaseDiagnosticStatus | null>(null);
   const [storageWarning, setStorageWarning] = useState<{
     title: string;
     message: string;
@@ -536,14 +536,14 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
                     type="button"
                     onClick={async () => {
                       setIsTestingStorage(true);
-                      const diag = await verifyFirebaseConfig();
-                      setFirebaseDiagnostics(diag);
+                      const diag = await verifySupabaseConfig();
+                      setSupabaseDiagnostics(diag);
                       setIsTestingStorage(false);
                     }}
                     className="px-2.5 py-1 rounded-lg bg-sky-500/20 text-sky-600 dark:text-sky-400 text-[10px] font-semibold flex items-center gap-1 hover:bg-sky-500/30 transition cursor-pointer"
                   >
                     <Globe className="w-3 h-3" />
-                    <span>{isTestingStorage ? 'Checking...' : 'Check Firebase Status'}</span>
+                    <span>{isTestingStorage ? 'Checking...' : 'Check Supabase Status'}</span>
                   </button>
                   <button
                     type="button"
@@ -578,11 +578,11 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
                   </div>
                 </div>
 
-                {firebaseDiagnostics && (
+                {supabaseDiagnostics && (
                   <div className="mt-2 p-2 rounded bg-black/40 text-[10px] font-mono text-neutral-300 space-y-0.5">
-                    <div>Bucket: {firebaseDiagnostics.storageBucket}</div>
-                    <div className={firebaseDiagnostics.storageReachable ? 'text-emerald-400' : 'text-amber-400'}>
-                      Storage: {firebaseDiagnostics.storageStatusMessage}
+                    <div>Bucket: {supabaseDiagnostics.storageBucket}</div>
+                    <div className={supabaseDiagnostics.databaseConnected && supabaseDiagnostics.storageReachable ? 'text-emerald-400' : 'text-amber-400'}>
+                      Status: {supabaseDiagnostics.storageStatusMessage}
                     </div>
                   </div>
                 )}

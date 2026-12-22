@@ -7,7 +7,7 @@ import {
   formatBytes,
 } from './videoCompressor';
 import { registerActiveMediaBlob, saveBlobToIndexedDB } from './persistentMediaStore';
-import { savePostToFirestore, uploadMediaToFirebaseStorageDirect } from '../services/firebase';
+import { savePost, uploadMediaToSupabaseStorage } from '../services/supabaseService';
 
 export type UploadStepKey =
   | 'validating'
@@ -360,51 +360,44 @@ export async function runStepByStepMediaUpload({
     return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
   }
 
-  // STEP 3: Direct Firebase Storage Upload FIRST (permanent https:// URL), /api/media as fallback (35% -> 85%)
+  // STEP 3: Upload media directly to Supabase Storage ("media" bucket) (35% -> 85%)
   emit(
     'uploading',
     36,
-    isVideo ? 'Uploading video to Firebase Storage...' : 'Uploading photo to Firebase Storage...',
-    totalBytes > 0 ? `0 KB / ${formatBytes(totalBytes)}` : 'Connecting to Firebase Cloud Storage',
+    isVideo ? 'Uploading video to Supabase Storage...' : 'Uploading photo to Supabase Storage...',
+    totalBytes > 0 ? `0 KB / ${formatBytes(totalBytes)}` : 'Connecting to Supabase Storage',
     0
   );
 
-  const ext = isVideo ? (file?.type?.includes('webm') ? 'webm' : 'mp4') : 'jpg';
-  const filename = `${post.id}.${ext}`;
-  const serverFallbackUrl = `/api/media/${filename}`;
   let finalMediaUrl =
-    post.mediaUrl && !post.mediaUrl.startsWith('blob:') ? post.mediaUrl : serverFallbackUrl;
+    post.mediaUrl && !post.mediaUrl.startsWith('blob:') ? post.mediaUrl : '';
   let finalDownloadUrl =
     post.downloadURL && !post.downloadURL.startsWith('blob:') ? post.downloadURL : finalMediaUrl;
 
   if (file) {
-    const effectiveOwnerId = (post.authorId || post.creatorId || post.userId || '').trim();
     const targetFolder = uploadFolder || (isVideo ? 'reels' : 'photos');
-
     let maxProgressPct = 36;
-    const updateUploadProgress = (pctRaw: number, loaded?: number, labelOverride?: string) => {
-      // Map 0..100 into 36..84
+    const updateUploadProgress = (pctRaw: number, loaded?: number) => {
       const mapped = 36 + Math.round((Math.max(0, Math.min(100, pctRaw)) / 100) * 48);
-      if (mapped > maxProgressPct || labelOverride) {
-        maxProgressPct = Math.max(maxProgressPct, mapped);
+      if (mapped > maxProgressPct) {
+        maxProgressPct = mapped;
         const loadedVal = typeof loaded === 'number' ? loaded : Math.round((pctRaw / 100) * totalBytes);
         emit(
           'uploading',
           maxProgressPct,
-          labelOverride || (isVideo ? 'Uploading video to Firebase Storage...' : 'Uploading photo to Firebase Storage...'),
+          isVideo ? 'Uploading video to Supabase Storage...' : 'Uploading photo to Supabase Storage...',
           totalBytes > 0
             ? `${formatBytes(loadedVal)} / ${formatBytes(totalBytes)}`
-            : 'Uploading to cloud storage...',
+            : 'Uploading media...',
           loadedVal
         );
       }
     };
 
-    // 1. Primary: Direct upload to Firebase Cloud Storage (works on Vercel, PWA & mobile)
-    const cloudResult = await uploadMediaToFirebaseStorageDirect(
+    const uploadResult = await uploadMediaToSupabaseStorage(
       file,
       targetFolder,
-      (pct, bytesTransferred) => updateUploadProgress(pct, bytesTransferred),
+      (pct, bytes) => updateUploadProgress(pct, bytes),
       post.id,
       signal
     );
@@ -413,127 +406,20 @@ export async function runStepByStepMediaUpload({
       return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
     }
 
-    const hasValidCloudUrl = Boolean(
-      cloudResult.url &&
-        !cloudResult.url.startsWith('blob:') &&
-        !cloudResult.url.includes('localhost') &&
-        !cloudResult.url.includes('127.0.0.1') &&
-        (cloudResult.url.startsWith('https://') || cloudResult.url.startsWith('http://'))
-    );
-
-    if (hasValidCloudUrl) {
-      finalMediaUrl = cloudResult.url;
-      finalDownloadUrl = cloudResult.url;
+    if (uploadResult.url) {
+      finalMediaUrl = uploadResult.url;
+      finalDownloadUrl = uploadResult.url;
     } else {
-      const cloudErrLabel = cloudResult.errorCode || 'storage/unknown';
-      const cloudBucket = cloudResult.bucket ? ` [${cloudResult.bucket}]` : '';
-      const cloudStatus = cloudResult.statusCode !== undefined ? ` HTTP ${cloudResult.statusCode}` : '';
-      const rawServerResp = String(cloudResult.serverResponse || '').trim();
-      const shortServerResp = rawServerResp
-        ? rawServerResp.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
-        : '';
-      const cloudCustomDataStr =
-        !shortServerResp && cloudResult.customData
-          ? JSON.stringify(cloudResult.customData).slice(0, 120)
-          : '';
-      const cloudDetailSuffix = shortServerResp || cloudCustomDataStr || '';
-
-      const isMissingBucket =
-        cloudResult.statusCode === 404 || cloudResult.errorCode === 'storage/bucket-not-found';
-      if (isMissingBucket) {
-        console.warn('[Upload] Firebase Storage bucket not found (404), trying /api/media fallback:', {
-          bucket: cloudResult.bucket,
-          code: cloudErrLabel,
-          statusCode: cloudResult.statusCode,
-          message: cloudResult.errorMessage,
-        });
-      } else {
-        console.error('[Upload] Firebase Storage primary upload failed, trying /api/media fallback:', {
-          bucket: cloudResult.bucket,
-          code: cloudErrLabel,
-          statusCode: cloudResult.statusCode,
-          serverResponse: cloudResult.serverResponse,
-          customData: cloudResult.customData,
-          message: cloudResult.errorMessage,
-        });
-      }
-
-      // 2. Fallback: Server-side media endpoint (/api/media/upload — only exists on Express server, not static Vercel)
-      emit(
-        'uploading',
-        Math.max(40, Math.min(60, maxProgressPct)),
-        isMissingBucket
-          ? 'Uploading via app server (/api/media)...'
-          : 'Firebase Storage unavailable — trying backup server...',
-        `Fallback after ${cloudErrLabel}${cloudStatus}`,
-        0
-      );
-
-      const formData = new FormData();
-      formData.append('filename', filename);
-      formData.append('postId', post.id);
-      if (effectiveOwnerId) formData.append('ownerId', effectiveOwnerId);
-      formData.append('media', file, filename);
-
-      const serverResult = await uploadViaXhrWithProgress(
-        `/api/media/upload?postId=${encodeURIComponent(post.id)}&filename=${encodeURIComponent(filename)}`,
-        formData,
-        {
-          'X-Post-Id': post.id,
-          'X-Filename': filename,
-          ...(effectiveOwnerId ? { 'X-Owner-Id': effectiveOwnerId } : {}),
-        },
-        (loaded, _total, pct) =>
-          updateUploadProgress(pct, loaded, 'Uploading via backup server (/api/media)...'),
-        signal
-      );
-
-      if (signal?.aborted) {
-        return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
-      }
-
-      if (serverResult.ok) {
-        const isLocalHost =
-          typeof window !== 'undefined' &&
-          /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(window.location.hostname);
-        const relPath = serverResult.relativeUrl || serverFallbackUrl;
-        const accessibleServerUrl =
-          serverResult.url &&
-          serverResult.url.startsWith('https://') &&
-          !serverResult.url.includes('localhost') &&
-          !serverResult.url.includes('127.0.0.1')
-            ? serverResult.url
-            : typeof window !== 'undefined' && window.location.protocol === 'https:' && !isLocalHost
-            ? `${window.location.origin}${relPath}`
-            : relPath;
-        finalMediaUrl = accessibleServerUrl;
-        finalDownloadUrl = accessibleServerUrl;
-      } else {
-        const serverErrLabel = serverResult.status
-          ? `HTTP ${serverResult.status}`
-          : serverResult.errorCode || 'SERVER_ERROR';
-        const serverDetail = serverResult.errorMessage || serverErrLabel;
-        console.error('[Upload] Both Firebase Storage and /api/media failed:', {
-          firebaseStorage: cloudResult,
-          apiMedia: serverResult,
-        });
-        const cloudSummary = `${cloudErrLabel}${cloudStatus}${cloudDetailSuffix ? `: ${cloudDetailSuffix}` : ''}`;
-        const setupHint = isMissingBucket
-          ? ' — Firebase Console mein project "brijchat-b281e" ke liye Cloud Storage enable karein (https://console.firebase.google.com/project/brijchat-b281e/storage).'
-          : serverResult.status === 404
-          ? ' (Note: /api/media route sirf Express server par hai, static Vercel par client-side Firebase Storage enable karna hoga.)'
-          : '';
-        return {
-          success: false,
-          errorCode: cloudResult.errorCode || serverResult.errorCode,
-          error: `Upload failed — Firebase Storage${cloudBucket} (${cloudSummary}) | /api/media (${serverDetail})${setupHint}`,
-          mediaUrl: post.mediaUrl,
-          downloadURL: post.downloadURL || post.mediaUrl,
-        };
-      }
+      console.error('[Upload] Supabase Storage upload failed:', uploadResult);
+      return {
+        success: false,
+        errorCode: uploadResult.errorCode,
+        error: `Upload failed — Supabase Storage (${uploadResult.errorMessage || uploadResult.errorCode || 'ERROR'})`,
+        mediaUrl: post.mediaUrl,
+        downloadURL: post.downloadURL || post.mediaUrl,
+      };
     }
 
-    // Smoothly step through uploading percentage if upload completed rapidly
     while (maxProgressPct < 82 && !signal?.aborted) {
       maxProgressPct = Math.min(82, maxProgressPct + 16);
       const simLoaded = Math.round(((maxProgressPct - 36) / 48) * totalBytes);
@@ -552,7 +438,7 @@ export async function runStepByStepMediaUpload({
     return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
   }
 
-  // STEP 4: Publishing metadata to Firestore & Feed (85% -> 98%)
+  // STEP 4: Publishing metadata to Supabase Postgres (85% -> 98%)
   emit(
     'publishing',
     90,
@@ -563,7 +449,7 @@ export async function runStepByStepMediaUpload({
       : isVideo
       ? 'Publishing Reel to feed...'
       : 'Publishing Post...',
-    skipFirestoreSave ? 'Adding story to your 24h tray' : 'Syncing reel with Firestore & creator profile',
+    skipFirestoreSave ? 'Adding story to your 24h tray' : 'Syncing reel with Supabase database & profile',
     totalBytes
   );
 
@@ -580,7 +466,7 @@ export async function runStepByStepMediaUpload({
     };
 
     await Promise.race([
-      savePostToFirestore(postToSave).catch(() => {}),
+      savePost(postToSave).catch(() => {}),
       wait(5000, signal),
     ]);
   } else {
@@ -591,13 +477,7 @@ export async function runStepByStepMediaUpload({
     return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
   }
 
-  emit(
-    'publishing',
-    97,
-    'Finalizing...',
-    'Almost ready',
-    totalBytes
-  );
+  emit('publishing', 97, 'Finalizing...', 'Almost ready', totalBytes);
   await wait(320, signal);
 
   // STEP 5: Complete (100%)
@@ -610,14 +490,9 @@ export async function runStepByStepMediaUpload({
   );
   await wait(650, signal);
 
-  const safeReturnMediaUrl =
-    finalMediaUrl && !finalMediaUrl.startsWith('blob:') ? finalMediaUrl : serverFallbackUrl;
-  const safeReturnDownloadUrl =
-    finalDownloadUrl && !finalDownloadUrl.startsWith('blob:') ? finalDownloadUrl : safeReturnMediaUrl;
-
   return {
     success: true,
-    mediaUrl: safeReturnMediaUrl,
-    downloadURL: safeReturnDownloadUrl,
+    mediaUrl: finalMediaUrl,
+    downloadURL: finalDownloadUrl,
   };
 }

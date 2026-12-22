@@ -1,16 +1,20 @@
+import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { supabaseAdmin, isSupabaseAdminConfigured, SUPABASE_ADMIN_URL } from './src/lib/supabase-admin.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+const isProd = process.env.NODE_ENV === 'production';
 const portArgIdx = process.argv.indexOf('--port');
 const cliPort = portArgIdx !== -1 ? parseInt(process.argv[portArgIdx + 1] || '', 10) : NaN;
-const PORT = !isNaN(cliPort) ? cliPort : parseInt(process.env.PORT || '3000', 10);
+const envPort = parseInt(process.env.PORT || '', 10);
+const PORT = !isNaN(cliPort) ? cliPort : isProd && !isNaN(envPort) ? envPort : 3000;
 
 // Ensure uploads directory exists
 const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
@@ -34,6 +38,85 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '120mb' }));
 app.use(express.urlencoded({ extended: true, limit: '120mb' }));
+
+// Supabase status & server-side authenticated upload routes
+app.get('/api/supabase/health', (_req, res) => {
+  res.json({
+    ok: true,
+    provider: 'supabase',
+    url: SUPABASE_ADMIN_URL,
+    anonConfigured: Boolean(process.env['NEXT_PUBLIC_SUPABASE_ANON_KEY']),
+    serviceRoleConfigured: isSupabaseAdminConfigured,
+  });
+});
+
+const memoryUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 105 * 1024 * 1024,
+  },
+});
+
+app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) => {
+  try {
+    if (!supabaseAdmin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Unauthorized: Missing Supabase access token.' });
+      return;
+    }
+
+    const token = authHeader.slice('Bearer '.length).trim();
+    const { data: userData, error: authError } = await supabaseAdmin.auth.getUser(token);
+    if (authError || !userData?.user) {
+      res.status(401).json({ error: 'Unauthorized: Invalid Supabase access token.' });
+      return;
+    }
+
+    if (!req.file) {
+      res.status(400).json({ error: 'No media file uploaded.' });
+      return;
+    }
+
+    const rawFolder = String(req.body?.folder || req.query?.folder || 'reels')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '');
+    const folder = rawFolder || 'reels';
+    const rawName = String(req.body?.filename || req.file.originalname || `media_${Date.now()}.webm`);
+    const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storagePath = `${folder}/${userData.user.id}/${safeName}`;
+    const baseMime = String(req.file.mimetype || 'video/webm').split(';')[0].trim().toLowerCase();
+
+    const { error: uploadErr } = await supabaseAdmin.storage
+      .from('media')
+      .upload(storagePath, req.file.buffer, {
+        contentType: baseMime,
+        upsert: true,
+      });
+
+    if (uploadErr) {
+      res.status(500).json({ error: uploadErr.message || 'Supabase Storage upload failed.' });
+      return;
+    }
+
+    const { data: urlData } = supabaseAdmin.storage.from('media').getPublicUrl(storagePath);
+    res.json({
+      success: true,
+      path: storagePath,
+      url: urlData.publicUrl,
+      relativeUrl: urlData.publicUrl,
+    });
+  } catch (err: any) {
+    console.error('[Server] Supabase upload error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to upload to Supabase Storage.' });
+  }
+});
 
 // Multer storage engine
 const storageEngine = multer.diskStorage({
@@ -381,11 +464,13 @@ app.use(express.static(path.resolve(__dirname, 'public'), {
 
 // Mount Vite or serve static dist in production
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
-
   // Start listening immediately so dev server port readiness checks succeed without waiting for Vite cold-start
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] Jhalak Reels server running on http://0.0.0.0:${PORT}`);
+  });
+  httpServer.on('error', (err) => {
+    console.error(`[Server] Failed to bind port ${PORT}:`, err);
+    process.exit(1);
   });
 
   if (!isProd) {
@@ -397,7 +482,7 @@ async function startServer() {
         server: {
           middlewareMode: true,
           allowedHosts: true,
-          hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+          hmr: false,
         },
         appType: 'spa',
       });

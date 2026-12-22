@@ -31,7 +31,10 @@ import { SupportedLanguage, SUPPORTED_LANGUAGES, translations } from '../transla
 import { User } from '../types';
 import { isSuperAdmin } from '../constants/admin';
 import { AccountDeletionModal } from './AccountDeletionModal';
-import { verifyFirebaseConfig, FirebaseDiagnosticStatus } from '../services/firebase';
+import {
+  verifySupabaseConfig,
+  type SupabaseDiagnosticStatus,
+} from '../services/supabaseService';
 import { purgeOfflineMediaStorage } from '../utils/persistentMediaStore';
 import { moderationService } from '../services/moderationService';
 import { JhalakLogo } from './JhalakLogo';
@@ -55,7 +58,7 @@ interface ProfileSettingsModalProps {
   commentsCount?: number;
 }
 
-type SettingsSubView = 'main' | 'privacy' | 'language' | 'notifications' | 'account' | 'firebase' | 'blocked';
+type SettingsSubView = 'main' | 'privacy' | 'language' | 'notifications' | 'account' | 'supabase' | 'blocked';
 
 export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   isOpen,
@@ -81,8 +84,8 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   const [storyAlerts, setStoryAlerts] = useState(true);
   const [dmAlerts, setDmAlerts] = useState(true);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
-  const [firebaseDiagnostics, setFirebaseDiagnostics] = useState<FirebaseDiagnosticStatus | null>(null);
-  const [isTestingFirebase, setIsTestingFirebase] = useState(false);
+  const [supabaseDiagnostics, setSupabaseDiagnostics] = useState<SupabaseDiagnosticStatus | null>(null);
+  const [isTestingSupabase, setIsTestingSupabase] = useState(false);
   const [purgeNotice, setPurgeNotice] = useState<string | null>(null);
   const [blockedUsers, setBlockedUsers] = useState<string[]>(() => moderationService.getBlockedUsers());
   const [blockedSearchQuery, setBlockedSearchQuery] = useState('');
@@ -420,15 +423,15 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform" />
               </button>
 
-              {/* 8. Firebase & Cloud Storage Diagnostics */}
+              {/* 8. Supabase & Cloud Storage Diagnostics */}
               <button
-                id="settings-firebase-diagnostics-opt"
+                id="settings-supabase-diagnostics-opt"
                 onClick={() => {
-                  setSubView('firebase');
-                  setIsTestingFirebase(true);
-                  verifyFirebaseConfig().then((diag) => {
-                    setFirebaseDiagnostics(diag);
-                    setIsTestingFirebase(false);
+                  setSubView('supabase');
+                  setIsTestingSupabase(true);
+                  verifySupabaseConfig().then((diag) => {
+                    setSupabaseDiagnostics(diag);
+                    setIsTestingSupabase(false);
                   });
                 }}
                 className="w-full flex items-center justify-between p-3.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800/70 transition group text-left"
@@ -439,7 +442,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   </div>
                   <div>
                     <span className="text-sm font-semibold text-neutral-900 dark:text-white flex items-center gap-2">
-                      Firebase & Cloud Storage
+                      Supabase & Cloud Storage
                       <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20 font-bold">
                         Active
                       </span>
@@ -826,41 +829,48 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
             </div>
           )}
 
-          {/* 7. Firebase & Cloud Storage Diagnostics Subview */}
-          {subView === 'firebase' && (
+          {/* 7. Supabase & Cloud Storage Diagnostics Subview */}
+          {subView === 'supabase' && (
             <div className="space-y-4 py-1">
               <div className="p-4 rounded-xl bg-sky-500/10 border border-sky-500/20">
                 <div className="flex items-center gap-2 mb-1.5">
                   <Database className="w-5 h-5 text-sky-500" />
                   <h4 className="text-sm font-bold text-neutral-900 dark:text-white">
-                    Cloud Storage & Firebase Status
+                    Supabase & Cloud Storage Status
                   </h4>
                 </div>
                 <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
-                  Browser IndexedDB caching of video blobs has been completely removed to protect device memory. All uploads stream directly to Firebase Cloud Storage.
+                  All authentication, database records, and video uploads connect directly to Supabase.
                 </p>
               </div>
 
               {/* Status Report Card */}
               <div className="p-4 rounded-xl bg-neutral-100 dark:bg-neutral-800/80 border border-neutral-200 dark:border-neutral-700/80 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
-                  <span className="text-neutral-500 font-medium">Firebase Project:</span>
+                  <span className="text-neutral-500 font-medium">Supabase Project:</span>
                   <span className="font-mono font-semibold text-neutral-900 dark:text-white">
-                    {firebaseDiagnostics?.projectId || 'upbeat-charge-xlk09'}
+                    {supabaseDiagnostics?.projectId || 'giknffyesvkxszcktwsh'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
-                  <span className="text-neutral-500 font-medium">Cloud Firestore:</span>
-                  <span className="flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                    <CheckCircle2 className="w-4 h-4" /> Connected & Active
+                  <span className="text-neutral-500 font-medium">Supabase Database:</span>
+                  <span
+                    className={`flex items-center gap-1.5 font-semibold ${
+                      supabaseDiagnostics?.databaseConnected
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {supabaseDiagnostics?.databaseConnected ? 'Connected' : 'Pending Key / Schema'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
                   <span className="text-neutral-500 font-medium">Storage Bucket:</span>
                   <span className="font-mono text-[11px] text-neutral-800 dark:text-neutral-200 truncate max-w-[200px]">
-                    {firebaseDiagnostics?.storageBucket || 'upbeat-charge-xlk09.firebasestorage.app'}
+                    {supabaseDiagnostics?.storageBucket || 'media'}
                   </span>
                 </div>
 
@@ -868,26 +878,27 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   <span className="text-neutral-500 font-medium">Bucket Reachability:</span>
                   <span
                     className={`font-semibold flex items-center gap-1.5 ${
-                      firebaseDiagnostics?.storageReachable
+                      supabaseDiagnostics?.storageReachable
                         ? 'text-emerald-600 dark:text-emerald-400'
                         : 'text-amber-600 dark:text-amber-400'
                     }`}
                   >
-                    {firebaseDiagnostics?.storageReachable ? (
+                    {supabaseDiagnostics?.storageReachable ? (
                       <>
                         <CheckCircle2 className="w-4 h-4" /> Ready for Direct Uploads
                       </>
                     ) : (
                       <>
-                        <AlertTriangle className="w-4 h-4" /> Check Firebase Console Bucket
+                        <AlertTriangle className="w-4 h-4" /> Check Supabase Storage Bucket
                       </>
                     )}
                   </span>
                 </div>
 
-                {!firebaseDiagnostics?.storageReachable && firebaseDiagnostics?.storageStatusMessage && (
+                {(!supabaseDiagnostics?.storageReachable || !supabaseDiagnostics?.databaseConnected) &&
+                  supabaseDiagnostics?.storageStatusMessage && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400/90 leading-tight pt-1 border-t border-neutral-200 dark:border-neutral-700/60 font-mono">
-                    {firebaseDiagnostics.storageStatusMessage}
+                    {supabaseDiagnostics.storageStatusMessage}
                   </p>
                 )}
               </div>
@@ -897,16 +908,16 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
-                    setIsTestingFirebase(true);
-                    const diag = await verifyFirebaseConfig();
-                    setFirebaseDiagnostics(diag);
-                    setIsTestingFirebase(false);
+                    setIsTestingSupabase(true);
+                    const diag = await verifySupabaseConfig();
+                    setSupabaseDiagnostics(diag);
+                    setIsTestingSupabase(false);
                   }}
-                  disabled={isTestingFirebase}
+                  disabled={isTestingSupabase}
                   className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-semibold text-xs transition cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isTestingFirebase ? 'animate-spin' : ''}`} />
-                  <span>{isTestingFirebase ? 'Verifying connection...' : 'Test Storage Connectivity'}</span>
+                  <RefreshCw className={`w-3.5 h-3.5 ${isTestingSupabase ? 'animate-spin' : ''}`} />
+                  <span>{isTestingSupabase ? 'Verifying connection...' : 'Test Storage Connectivity'}</span>
                 </button>
 
                 <button

@@ -55,7 +55,7 @@ import { moderationService } from '../services/moderationService';
 import { adMobService, AdMobNativeAd, ADMOB_CONFIG } from '../services/adMobService';
 import { AdMobNativeReelAd } from './AdMobNativeReelAd';
 import { safeEncodeURIComponent } from '../utils/safeEncoding';
-import { auth, incrementViewCountInFirestore } from '../services/firebase';
+import { auth, incrementViewCount as incrementViewCountInFirestore } from '../services/supabaseService';
 import { isPostOwnedByUser } from '../utils/ownership';
 import {
   pauseAllMedia,

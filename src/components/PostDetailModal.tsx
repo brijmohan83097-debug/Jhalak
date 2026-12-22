@@ -28,7 +28,7 @@ import {
   createPhotoFallbackDataUrl,
 } from '../utils/imageCompressor';
 import { safeEncodeURIComponent } from '../utils/safeEncoding';
-import { auth } from '../services/firebase';
+import { auth } from '../services/supabaseService';
 import { isPostOwnedByUser } from '../utils/ownership';
 import {
   resolvePlayableMediaUrl,

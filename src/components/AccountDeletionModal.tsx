@@ -16,9 +16,9 @@ import {
 } from 'lucide-react';
 import { User } from '../types';
 import {
-  deleteUserAccountAndDataFromFirestore,
+  deleteUserAccountAndData as deleteUserAccountAndDataFromFirestore,
   submitAccountDeletionRequest,
-} from '../services/firebase';
+} from '../services/supabaseService';
 
 interface AccountDeletionModalProps {
   isOpen: boolean;

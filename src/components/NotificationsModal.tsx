@@ -15,10 +15,10 @@ import { SupportedLanguage, translations } from '../translations';
 import { User } from '../types';
 import { moderationService } from '../services/moderationService';
 import {
-  fetchUserNotificationsFromFirestore,
-  markNotificationsAsReadInFirestore,
-  FirestoreNotification,
-} from '../services/firebase';
+  fetchUserNotifications as fetchUserNotificationsFromFirestore,
+  markNotificationsAsRead as markNotificationsAsReadInFirestore,
+  type AppNotification as FirestoreNotification,
+} from '../services/supabaseService';
 
 export interface AlertNotification {
   id: string;

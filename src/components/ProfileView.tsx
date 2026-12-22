@@ -30,9 +30,9 @@ import {
   auth,
   subscribeToFollowersList,
   subscribeToFollowingList,
-  toggleFollowUserInFirestore,
-  loadUserPostsFromFirestore,
-} from '../services/firebase';
+  toggleFollowUser as toggleFollowUserInFirestore,
+  loadUserPosts as loadUserPostsFromFirestore,
+} from '../services/supabaseService';
 import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
 import {
   createVideoFallbackDataUrl,

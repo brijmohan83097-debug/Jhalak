@@ -29,7 +29,7 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
             if (!a || !a.email || !a.email.includes('@')) return false;
             const emailLower = String(a.email).toLowerCase();
             const unameLower = String(a.username || '').toLowerCase();
-            const uidLower = String(a.firebaseUid || a.id || '').toLowerCase();
+            const uidLower = String(a.supabaseUid || a.id || '').toLowerCase();
             return !(
               emailLower.includes('guest') ||
               emailLower.includes('dummy') ||

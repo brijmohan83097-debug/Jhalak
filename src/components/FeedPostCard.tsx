@@ -32,7 +32,7 @@ import { UpiShagunSheet } from './UpiShagunSheet';
 import { ProductWhatsAppModal } from './ProductWhatsAppModal';
 import { recommendationEngine, inferLanguage } from '../services/recommendationEngine';
 import { moderationService } from '../services/moderationService';
-import { auth } from '../services/firebase';
+import { auth } from '../services/supabaseService';
 import { isPostOwnedByUser } from '../utils/ownership';
 import {
   createVideoFallbackDataUrl,

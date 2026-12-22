@@ -36,6 +36,7 @@ import { SupportedLanguage, translations } from './translations';
 import { recommendationEngine, inferCategory, inferLanguage, getItemTimestamp } from './services/recommendationEngine';
 import { moderationService } from './services/moderationService';
 import { SplashScreen } from './components/SplashScreen';
+import { JhalakLogo } from './components/JhalakLogo';
 import { CreatorNicheSetupModal } from './components/CreatorNicheSetupModal';
 import {
   UGCCommunityGuidelinesModal,
@@ -48,34 +49,35 @@ import { createPhotoFallbackDataUrl } from './utils/imageCompressor';
 import {
   auth,
   subscribeToAuthState,
-  subscribeToFirestorePosts,
-  subscribeToFirestoreUsers,
-  loadPostsFromFirestore,
-  loadUserPostsFromFirestore,
-  loadUsersFromFirestore,
+  subscribeToPosts as subscribeToFirestorePosts,
+  subscribeToUsers as subscribeToFirestoreUsers,
+  loadPosts as loadPostsFromFirestore,
+  loadUserPosts as loadUserPostsFromFirestore,
+  loadUsers as loadUsersFromFirestore,
   syncUserProfile,
-  updateUserProfileInAuthAndFirestore,
+  updateUserProfile as updateUserProfileInAuthAndFirestore,
   getUserProfile,
-  savePostToFirestore,
-  updatePostPrivacyInFirestore,
-  deletePostFromFirestore,
+  savePost as savePostToFirestore,
+  updatePostPrivacy as updatePostPrivacyInFirestore,
+  deletePost as deletePostFromFirestore,
   decrementUserPostsCount,
-  toggleLikeInFirestore,
-  addCommentToFirestore,
-  toggleFollowUserInFirestore,
-  loadFollowedUsersFromFirestore,
+  toggleLike as toggleLikeInFirestore,
+  addComment as addCommentToFirestore,
+  toggleFollowUser as toggleFollowUserInFirestore,
+  loadFollowedUsers as loadFollowedUsersFromFirestore,
   subscribeToFollowersList,
   subscribeToFollowingList,
-  createNotificationInFirestore,
-  fetchUserNotificationsFromFirestore,
-  logOutFirebase,
-  testConnection,
+  createNotification as createNotificationInFirestore,
+  fetchUserNotifications as fetchUserNotificationsFromFirestore,
+  logOutSupabase,
+  verifySupabaseConfig,
   signInWithGoogle,
-  checkRedirectAuthResult,
-  getGoogleAuthErrorMessage,
-  subscribeToFirestoreConversations,
-  sendFirestoreMessage,
-} from './services/firebase';
+  handleOAuthCallback,
+  getAuthErrorMessage,
+  subscribeToConversations as subscribeToFirestoreConversations,
+  sendMessage as sendFirestoreMessage,
+} from './services/supabaseService';
+const testConnection = async () => (await verifySupabaseConfig()).databaseConnected;
 import { ADMIN_EMAIL, isSuperAdmin } from './constants/admin';
 import { isPostOwnedByUser, isSameUserProfile } from './utils/ownership';
 import { pauseAllMedia } from './utils/mediaCoordinator';
@@ -144,6 +146,15 @@ export default function App() {
 
   const [isGoogleAuthModalOpen, setIsGoogleAuthModalOpen] = useState(false);
   const [isGoogleAuthLoading, setIsGoogleAuthLoading] = useState(false);
+  const [isProcessingOAuthCallback, setIsProcessingOAuthCallback] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.location.pathname === '/auth/callback' ||
+      window.location.search.includes('code=') ||
+      window.location.search.includes('error=') ||
+      window.location.hash.includes('access_token=')
+    );
+  });
   const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
 
@@ -683,45 +694,38 @@ export default function App() {
     });
   }, []);
 
-  // Firebase Initialization & Real-Time Sync
+  // Supabase Initialization, OAuth /auth/callback Exchange & Real-Time Sync
   useEffect(() => {
-    // 1. Check connection
+    // 1. Check Supabase connection
     testConnection().then((connected) => {
       if (connected) {
-        console.log('Firebase services initialized and active.');
+        console.log('Supabase services initialized and active.');
       }
     });
 
-    // 2. Check for redirect login result if user returned from signInWithRedirect (mobile/PWA/Vercel)
-    checkRedirectAuthResult().then(async ({ user: fbUser, error, hadPendingRedirect }) => {
+    // 2. Complete Supabase Google OAuth /auth/callback PKCE code/session exchange
+    handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect }) => {
       if (error) {
-        const msg = getGoogleAuthErrorMessage(error);
+        const msg = getAuthErrorMessage(error);
         setGoogleAuthError(msg);
         showToast(msg);
         setIsGoogleAuthLoading(false);
-        const code = String(error?.code || '');
-        if (
-          code === 'auth/unauthorized-domain' ||
-          code === 'auth/popup-blocked' ||
-          code === 'auth/cancelled-popup-request' ||
-          hadPendingRedirect
-        ) {
+        setIsProcessingOAuthCallback(false);
+        if (hadPendingRedirect) {
           setIsGoogleAuthModalOpen(true);
         }
         return;
       }
 
-      if (fbUser) {
+      if (authUser) {
         setGoogleAuthError(null);
         setIsGoogleAuthLoading(false);
-        const realDisplayName = (fbUser.displayName || '').trim();
-        const email = (fbUser.email || '').trim();
+        const realDisplayName = (authUser.displayName || '').trim();
+        const email = (authUser.email || '').trim();
         const rawName = realDisplayName || (email ? email.split('@')[0] : 'User');
-        // Automatically set profile username to the user's real Google displayName
         const cleanUsername = realDisplayName || (email ? email.split('@')[0] : 'User');
-        // Display their real Google photoURL instead of "user_xxxx"
         const avatar =
-          fbUser.photoURL ||
+          authUser.photoURL ||
           'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400';
 
         const account: GoogleAccount = {
@@ -729,12 +733,12 @@ export default function App() {
           email,
           avatar,
           username: cleanUsername,
-          firebaseUid: fbUser.uid,
+          supabaseUid: authUser.uid,
         };
 
         try {
           await syncUserProfile({
-            id: fbUser.uid,
+            id: authUser.uid,
             name: rawName,
             username: cleanUsername,
             email,
@@ -756,9 +760,10 @@ export default function App() {
       } else if (hadPendingRedirect) {
         setIsGoogleAuthLoading(false);
       }
+      setIsProcessingOAuthCallback(false);
     });
 
-    // 3. Subscribe to Firebase Auth state
+    // 3. Subscribe to Supabase Auth state
     const unsubscribeAuth = subscribeToAuthState(async (fbUser) => {
       if (fbUser) {
         try {
@@ -767,7 +772,7 @@ export default function App() {
           const email = (fbUser.email || '').trim();
           const emailPrefix = email ? email.split('@')[0] : '';
 
-          // Firestore profile values take top precedence so custom edited profiles NEVER revert back
+          // Supabase profile values take top precedence so custom edited profiles NEVER revert back
           const rawName = (profile?.name && profile.name.trim().length > 0)
             ? profile.name.trim()
             : realDisplayName || (emailPrefix ? emailPrefix.charAt(0).toUpperCase() + emailPrefix.slice(1) : 'Creator');
@@ -870,7 +875,7 @@ export default function App() {
             if (!a || !a.email || !a.email.includes('@')) return false;
             const emailLower = String(a.email).toLowerCase();
             const unameLower = String(a.username || '').toLowerCase();
-            const uidLower = String(a.firebaseUid || a.id || '').toLowerCase();
+            const uidLower = String(a.supabaseUid || a.id || '').toLowerCase();
             return !(
               emailLower.includes('guest') ||
               emailLower.includes('dummy') ||
@@ -901,7 +906,7 @@ export default function App() {
       }
     });
 
-    // 5. Listen for Firebase Cloud Storage media upload completion to bind permanent CDN URLs
+    // 5. Listen for Supabase Storage media upload completion to bind permanent CDN URLs
     const handleMediaUrlUpdated = (e: Event) => {
       const customEvt = e as CustomEvent<{ postId: string; mediaUrl: string; downloadURL?: string }>;
       const { postId, mediaUrl, downloadURL } = customEvt.detail || {};
@@ -3204,11 +3209,11 @@ export default function App() {
 
   // Google Login Handlers
   const handleGoogleLoginSuccess = (account: GoogleAccount) => {
-    // Generate unique user ID for this account (prefer authentic Firebase UID)
+    // Generate unique user ID for this account (prefer authentic Supabase UID)
     const rawId = account.email
       ? account.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '')
       : account.username.toLowerCase().replace(/[^a-z0-9_]/g, '');
-    const newUserId = account.firebaseUid || `user-${rawId}`;
+    const newUserId = account.supabaseUid || `user-${rawId}`;
 
     // Load any saved profile for THIS specific user ID
     let savedProfile: Partial<User> | null = null;
@@ -3341,105 +3346,20 @@ export default function App() {
     showToast(isGoogle ? `Welcome, ${updatedUser.name}! Signed in with Google 🎉` : `Welcome, ${updatedUser.name}! Profile created 🎉`);
   };
 
-  // Native Firebase Google Auth trigger (popup with automatic redirect fallback on mobile/PWA/Vercel)
+  // Supabase Google OAuth trigger (redirects to ${window.location.origin}/auth/callback)
   const handleTriggerGoogleAuth = async () => {
     setIsGoogleAuthLoading(true);
     setGoogleAuthError(null);
     let redirectedToGoogle = false;
     try {
-      const { user: fbUser, redirected } = await signInWithGoogle();
-      if (redirected || !fbUser) {
-        redirectedToGoogle = true;
-        showToast('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
-        return;
-      }
-      const realDisplayName = (fbUser.displayName || '').trim();
-      const realEmail = (fbUser.email || '').trim();
-      const rawName = realDisplayName || (realEmail ? realEmail.split('@')[0] : 'User');
-      
-      // Automatically set profile username to the user's real Google displayName
-      const cleanUsername = realDisplayName || (realEmail ? realEmail.split('@')[0] : 'User');
-      
-      // Display their real Google photoURL instead of "user_xxxx"
-      const avatar =
-        fbUser.photoURL ||
-        'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400';
-
-      const account: GoogleAccount = {
-        name: rawName,
-        email: realEmail,
-        avatar,
-        username: cleanUsername,
-        firebaseUid: fbUser.uid,
-      };
-
-      try {
-        await syncUserProfile({
-          id: fbUser.uid,
-          name: rawName,
-          username: cleanUsername,
-          email: realEmail,
-          avatar,
-          bio: 'Creator on Jhalak Reels 🇮🇳',
-          followersCount: 0,
-          followingCount: 0,
-          postsCount: 0,
-          watchHours: 0,
-          dailyReelsCount: 0,
-          dailyPhotosCount: 0,
-          lastUploadDate: new Date().toISOString().split('T')[0],
-        });
-      } catch {
-        // safe
-      }
-
-      // Add to saved accounts list for fast switching
-      try {
-        const raw = localStorage.getItem('ig_saved_accounts');
-        const list = raw ? JSON.parse(raw) : [];
-        const updated = [
-          account,
-          ...(Array.isArray(list)
-            ? list.filter((a: any) => {
-                if (!a || !a.email || !a.email.includes('@')) return false;
-                const emailLower = String(a.email).toLowerCase();
-                const unameLower = String(a.username || '').toLowerCase();
-                const uidLower = String(a.firebaseUid || a.id || '').toLowerCase();
-                return (
-                  emailLower !== realEmail.toLowerCase() &&
-                  !emailLower.includes('guest') &&
-                  !emailLower.includes('dummy') &&
-                  !emailLower.includes('mock') &&
-                  !unameLower.startsWith('guest') &&
-                  !unameLower.startsWith('dummy') &&
-                  !unameLower.startsWith('mock') &&
-                  !uidLower.startsWith('guest') &&
-                  !uidLower.startsWith('user_creator_')
-                );
-              })
-            : []),
-        ].slice(0, 5);
-        localStorage.setItem('ig_saved_accounts', JSON.stringify(updated));
-      } catch {
-        // safe
-      }
-
-      handleGoogleLoginSuccess(account);
+      await signInWithGoogle();
+      redirectedToGoogle = true;
+      showToast('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
     } catch (err: any) {
-      const code = String(err?.code || '').trim();
-      const msg = getGoogleAuthErrorMessage(err);
+      const msg = getAuthErrorMessage(err);
       setGoogleAuthError(msg);
       showToast(msg);
-      if (
-        code === 'auth/popup-blocked' ||
-        code === 'auth/cancelled-popup-request' ||
-        code === 'auth/unauthorized-domain' ||
-        code === 'auth/operation-not-supported-in-this-environment'
-      ) {
-        setIsGoogleAuthModalOpen(true);
-      } else if (code !== 'auth/popup-closed-by-user') {
-        setIsGoogleAuthModalOpen(true);
-      }
+      setIsGoogleAuthModalOpen(true);
     } finally {
       if (!redirectedToGoogle) {
         setIsGoogleAuthLoading(false);
@@ -3451,7 +3371,7 @@ export default function App() {
     setIsAuthenticated(false);
     setIsGuestMode(true);
     setIsSettingsModalOpen(false);
-    logOutFirebase().catch(() => {});
+    logOutSupabase().catch(() => {});
     try {
       localStorage.removeItem('ig_current_user_id');
       localStorage.removeItem('ig_current_user');
@@ -3579,7 +3499,7 @@ export default function App() {
     };
     setCurrentUser(finalized);
 
-    // Save directly to Firestore users/{uid} and update Firebase Auth displayName/photoURL
+    // Save directly to Supabase users table and update Supabase Auth user metadata
     if (finalized.id) {
       updateUserProfileInAuthAndFirestore(finalized.id, {
         name: finalized.name,
@@ -3588,7 +3508,7 @@ export default function App() {
         bio: finalized.bio,
         website: finalized.website,
       }).catch((err) => {
-        console.warn('Error syncing profile update to Firestore:', err);
+        console.warn('Error syncing profile update to Supabase:', err);
       });
     }
 
@@ -3848,7 +3768,7 @@ export default function App() {
   const savedPosts = posts.filter((p) => p.isSaved);
   const totalUnreadMessages = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
 
-  // Real Explore items from Firebase / uploaded posts (private items hidden from non-owners)
+  // Real Explore items from Supabase / uploaded posts (private items hidden from non-owners)
   const allExploreItems = useMemo(() => {
     return posts
       .filter((p) => {
@@ -3925,6 +3845,18 @@ export default function App() {
             handleDeleteAccount();
           }}
         />
+      </div>
+    );
+  }
+
+  if (isProcessingOAuthCallback) {
+    return (
+      <div className="min-h-screen bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4">
+        <JhalakLogo size={56} showGlow />
+        <div className="flex items-center gap-2.5 text-sm font-medium text-neutral-300">
+          <div className="w-4 h-4 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
+          <span>Completing Google Sign-In...</span>
+        </div>
       </div>
     );
   }
