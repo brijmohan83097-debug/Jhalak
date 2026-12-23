@@ -92,7 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       id="main-desktop-sidebar"
-      className="hidden md:flex flex-col justify-between shrink-0 w-[72px] xl:w-[256px] h-screen sticky top-0 border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black p-3 xl:p-4 z-40 overflow-x-hidden transition-colors select-none"
+      className="hidden lg:flex flex-col justify-between shrink-0 w-[72px] xl:w-[256px] h-screen sticky top-0 border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black p-3 xl:p-4 z-40 overflow-x-hidden transition-colors select-none"
     >
       <div className="flex flex-col gap-5">
         {/* Jhalak Brand Logo */}

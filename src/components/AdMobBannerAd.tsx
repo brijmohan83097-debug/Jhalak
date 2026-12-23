@@ -5,11 +5,13 @@ import { AdMobBannerData, adMobService, ADMOB_CONFIG } from '../services/adMobSe
 interface AdMobBannerAdProps {
   onAdClick?: (ad: AdMobBannerData) => void;
   className?: string;
+  isMobileLayout?: boolean;
 }
 
 export const AdMobBannerAd: React.FC<AdMobBannerAdProps> = ({
   onAdClick,
   className = '',
+  isMobileLayout,
 }) => {
   const [banner, setBanner] = useState<AdMobBannerData>(() => adMobService.getBannerAd());
   const [isMinimized, setIsMinimized] = useState(false);
@@ -35,7 +37,7 @@ export const AdMobBannerAd: React.FC<AdMobBannerAdProps> = ({
     return (
       <aside
         aria-label="Google AdMob Advertisement"
-        className="fixed bottom-[56px] md:bottom-2 right-3 z-30 transition-all duration-300"
+        className={`fixed ${isMobileLayout ? 'bottom-[56px]' : 'bottom-[56px] lg:bottom-2'} right-3 z-30 transition-all duration-300`}
       >
         <button
           id="admob-banner-restore-btn"
@@ -65,7 +67,7 @@ export const AdMobBannerAd: React.FC<AdMobBannerAdProps> = ({
       <aside
         id="admob-bottom-banner-container"
         aria-label="Google AdMob Banner Advertisement"
-        className={`fixed bottom-[52px] md:bottom-2 left-0 right-0 md:left-auto md:right-6 md:max-w-[480px] z-30 px-2 sm:px-3 pointer-events-auto transition-all duration-300 select-none ${className}`}
+        className={`fixed ${isMobileLayout ? 'bottom-[52px] left-0 right-0' : 'bottom-[52px] lg:bottom-2 left-0 right-0 lg:left-auto lg:right-6 lg:max-w-[480px]'} z-30 px-2 sm:px-3 pointer-events-auto transition-all duration-300 select-none ${className}`}
       >
         {/* Real AdSense Ad tag */}
         <ins

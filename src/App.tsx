@@ -90,6 +90,7 @@ import {
   sanitizeCrossUserPostUrls,
   normalizePlayableUrl,
 } from './utils/persistentMediaStore';
+import { useIsMobileLayout } from './hooks/useIsMobileLayout';
 
 const getCanonicalMediaId = (id?: string): string =>
   String(id || '').replace(/^(?:reel|post)-/i, '').trim();
@@ -119,6 +120,7 @@ export const DEFAULT_GUEST_USER: User = {
 };
 
 export default function App() {
+  const isMobileLayout = useIsMobileLayout();
   const [showSplash, setShowSplash] = useState<boolean>(true);
 
   // Language State with local persistence (default: 'en')
@@ -4245,7 +4247,10 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100 font-sans transition-colors duration-200">
+    <div
+      id="app-shell"
+      className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100 font-sans transition-colors duration-200"
+    >
       {/* 1.5s Top Upload Progress Bar with Green Checkmark */}
       {topUploadBar && (
         <aside
@@ -4290,16 +4295,20 @@ export default function App() {
 
       {/* Non-auth Toast Notification (positioned cleanly below mobile header) */}
       {toastMessage && (
-        <div className="fixed top-16 md:top-5 left-1/2 -translate-x-1/2 z-[150] pointer-events-none bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none">
+        <div className={`fixed ${isMobileLayout ? 'top-16' : 'top-16 lg:top-5'} left-1/2 -translate-x-1/2 z-[150] pointer-events-none bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none`}>
           {toastMessage}
         </div>
       )}
 
       {/* Main Layout (suspended with display:none when fullscreen camera is open to keep recording 30fps smooth) */}
-      <div className={isCreateModalOpen ? 'hidden' : 'flex w-full max-w-[100vw] min-h-screen overflow-x-clip'}>
-        {/* Left Sidebar (Desktop & Tablet) */}
-        <Sidebar
-          currentTab={currentTab}
+      <div
+        id="main-layout-container"
+        className={isCreateModalOpen ? 'hidden' : 'flex w-full max-w-[100vw] min-h-screen overflow-x-clip'}
+      >
+        {/* Left Sidebar (Strictly desktop only: width >= 1024px AND non-coarse pointer) */}
+        {!isMobileLayout && (
+          <Sidebar
+            currentTab={currentTab}
           onTabChange={handleTabChange}
           currentUser={currentUser}
           unreadMessagesCount={totalUnreadMessages}
@@ -4327,13 +4336,18 @@ export default function App() {
           onLogout={handleLogout}
           isAuthenticated={isAuthenticated}
           currentLanguage={currentLanguage}
-        />
+          />
+        )}
 
         {/* Content Area */}
-        <main className={`flex-1 flex flex-col min-w-0 w-full overflow-x-clip ${currentTab === 'reels' ? 'h-[100dvh] pb-0 overflow-hidden' : 'pb-28 md:pb-16 scroll-smooth'}`}>
-          {/* Mobile Top Header (only on mobile, hidden on reels for true edge-to-edge full-screen layout) */}
+        <main
+          id="main-content-area"
+          className={`flex-1 flex flex-col min-w-0 w-full max-w-[100vw] overflow-x-clip ${currentTab === 'reels' ? 'h-[100dvh] pb-0 overflow-hidden' : isMobileLayout ? 'pb-28 scroll-smooth' : 'pb-28 lg:pb-16 scroll-smooth'}`}
+        >
+          {/* Mobile Top Header (hidden on reels for true edge-to-edge full-screen layout) */}
           {currentTab !== 'reels' && (
             <MobileHeader
+              isMobileLayout={isMobileLayout}
               currentTab={currentTab}
               onTabChange={handleTabChange}
               currentUser={currentUser}
@@ -4375,10 +4389,13 @@ export default function App() {
               onTouchStart={handleHomeTouchStart}
               onTouchMove={handleHomeTouchMove}
               onTouchEnd={handleHomeTouchEnd}
-              className="flex justify-center w-full max-w-6xl mx-auto px-0 sm:px-4 py-0 md:py-6 touch-pan-y scroll-smooth overscroll-y-contain"
+              className={`flex justify-center w-full ${isMobileLayout ? 'max-w-[100vw] px-0 py-0' : 'max-w-6xl mx-auto px-0 sm:px-4 py-0 lg:py-6'} overflow-x-clip touch-pan-y scroll-smooth overscroll-y-contain`}
             >
               {/* Feed Column */}
-              <div className="w-full max-w-[470px] sm:max-w-[540px] shrink-0 flex flex-col">
+              <div
+                id="home-feed-column"
+                className={`w-full ${isMobileLayout ? 'max-w-[100vw]' : 'max-w-[470px] sm:max-w-[540px]'} shrink-0 flex flex-col overflow-x-clip`}
+              >
                 {/* Posts Feed */}
                 <div className="space-y-2">
                   {sortedFeedPosts.length === 0 ? (
@@ -4473,21 +4490,23 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Right Suggestions Column (Desktop only) */}
-              <RightSuggestionsSidebar
-                currentUser={currentUser}
-                onViewUser={handleViewUser}
-                creators={suggestedCreators}
-                currentLanguage={currentLanguage}
-                followedUsers={followedUsers}
-                onToggleFollow={handleToggleFollow}
-                onSeeAll={() => handleTabChange('explore')}
-                onOpenLegalPolicies={(tab) => {
-                  setLegalModalTab(tab || 'privacy');
-                  setIsLegalModalOpen(true);
-                }}
-                onDeleteAccount={() => setIsAccountDeletionModalOpen(true)}
-              />
+              {/* Right Suggestions Column (Strictly desktop only) */}
+              {!isMobileLayout && (
+                <RightSuggestionsSidebar
+                  currentUser={currentUser}
+                  onViewUser={handleViewUser}
+                  creators={suggestedCreators}
+                  currentLanguage={currentLanguage}
+                  followedUsers={followedUsers}
+                  onToggleFollow={handleToggleFollow}
+                  onSeeAll={() => handleTabChange('explore')}
+                  onOpenLegalPolicies={(tab) => {
+                    setLegalModalTab(tab || 'privacy');
+                    setIsLegalModalOpen(true);
+                  }}
+                  onDeleteAccount={() => setIsAccountDeletionModalOpen(true)}
+                />
+              )}
             </div>
           )}
 
@@ -4626,11 +4645,12 @@ export default function App() {
 
         {/* 1. Google AdMob / AdSense Banner Ad at the bottom (Unit ca-app-pub-7598643408736998/4957139129) */}
         {activeStoryIndex === null && currentTab !== 'reels' && (
-          <AdMobBannerAd />
+          <AdMobBannerAd isMobileLayout={isMobileLayout} />
         )}
 
-        {/* Mobile Bottom Navigation Bar (only on mobile) */}
+        {/* Mobile Bottom Navigation Bar */}
         <MobileBottomNav
+          isMobileLayout={isMobileLayout}
           currentTab={currentTab}
           onTabChange={handleTabChange}
           currentUser={currentUser}

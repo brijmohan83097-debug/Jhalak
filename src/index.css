@@ -104,3 +104,110 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
+/* Hard mobile-first layout lock: never show desktop sidebar/rail on phones or < 1024px */
+@media (max-width: 1023px) {
+  #main-desktop-sidebar,
+  #right-suggestions-sidebar {
+    display: none !important;
+    width: 0 !important;
+    min-width: 0 !important;
+    max-width: 0 !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
+  }
+
+  html,
+  body,
+  #root,
+  #app-shell,
+  #main-layout-container,
+  #main-content-area,
+  #home-feed-scroll-container,
+  #home-feed-column,
+  #mobile-top-header,
+  #mobile-bottom-navbar {
+    width: 100vw;
+    max-width: 100vw;
+    overflow-x: clip;
+    box-sizing: border-box;
+  }
+
+  #mobile-top-header,
+  #mobile-bottom-navbar {
+    display: flex !important;
+  }
+
+  #mobile-bottom-navbar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+  }
+}
+
+@media (pointer: coarse) {
+  #main-desktop-sidebar,
+  #right-suggestions-sidebar {
+    display: none !important;
+    width: 0 !important;
+    min-width: 0 !important;
+    max-width: 0 !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
+  }
+
+  #app-shell,
+  #main-layout-container,
+  #main-content-area,
+  #home-feed-scroll-container,
+  #home-feed-column,
+  #mobile-top-header,
+  #mobile-bottom-navbar {
+    width: 100vw;
+    max-width: 100vw;
+    overflow-x: clip;
+    box-sizing: border-box;
+  }
+
+  #mobile-top-header,
+  #mobile-bottom-navbar {
+    display: flex !important;
+  }
+
+  #mobile-bottom-navbar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+  }
+}
+
+html[data-layout-mode='mobile'] #main-desktop-sidebar,
+html[data-layout-mode='mobile'] #right-suggestions-sidebar {
+  display: none !important;
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  overflow: hidden !important;
+  pointer-events: none !important;
+}
+
+html[data-layout-mode='mobile'] #app-shell,
+html[data-layout-mode='mobile'] #main-layout-container,
+html[data-layout-mode='mobile'] #main-content-area,
+html[data-layout-mode='mobile'] #home-feed-scroll-container,
+html[data-layout-mode='mobile'] #home-feed-column,
+html[data-layout-mode='mobile'] #mobile-top-header,
+html[data-layout-mode='mobile'] #mobile-bottom-navbar {
+  width: 100vw;
+  max-width: 100vw;
+  overflow-x: clip;
+  box-sizing: border-box;
+}
+
+html[data-layout-mode='mobile'] #mobile-top-header,
+html[data-layout-mode='mobile'] #mobile-bottom-navbar {
+  display: flex !important;
+}
+
+
