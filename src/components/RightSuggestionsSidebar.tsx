@@ -12,7 +12,7 @@ export interface SuggestedCreator {
 
 interface RightSuggestionsSidebarProps {
   currentUser: User;
-  onViewUser: (username: string) => void;
+  onViewUser: (username: string, userObj?: User) => void;
   creators?: SuggestedCreator[];
   currentLanguage?: SupportedLanguage;
   onOpenLegalPolicies?: (tab?: 'privacy' | 'terms' | 'ugc' | 'data-safety') => void;
@@ -106,7 +106,7 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center gap-3">
           <button
-            onClick={() => onViewUser(currentUser.username)}
+            onClick={() => onViewUser(currentUser.username, currentUser)}
             className="w-12 h-12 rounded-full overflow-hidden hover:opacity-90 transition"
           >
             <img
@@ -117,7 +117,7 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
           </button>
           <div className="flex flex-col text-left">
             <button
-              onClick={() => onViewUser(currentUser.username)}
+              onClick={() => onViewUser(currentUser.username, currentUser)}
               className="font-semibold text-sm hover:underline truncate max-w-[130px]"
             >
               {currentUser.username}
@@ -129,7 +129,7 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
         </div>
 
         <button
-          onClick={() => onViewUser(currentUser.username)}
+          onClick={() => onViewUser(currentUser.username, currentUser)}
           className="text-xs font-semibold text-sky-500 hover:text-sky-600 transition"
         >
           {t.view || 'View'}
@@ -183,7 +183,7 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
               <div key={`suggestion-${u.id || 'creator'}-${u.username || ''}-${idx}`} className="flex items-center justify-between">
                 <button
                   type="button"
-                  onClick={() => onViewUser(u.username)}
+                  onClick={() => onViewUser(u.username, u as User)}
                   className="flex items-center gap-3 text-left cursor-pointer hover:opacity-85 transition"
                 >
                   <img

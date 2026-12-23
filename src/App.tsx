@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { NavTab, Post, StoryGroup, User, Conversation, Comment, Message, Reel, ContentCategory } from './types';
 import {
   currentUser as initialCurrentUser,
@@ -426,29 +426,62 @@ export default function App() {
     }
   });
 
-  // Sync followed users from Firestore for current user
-  useEffect(() => {
-    if (currentUser?.id) {
-      loadFollowedUsersFromFirestore(currentUser.id).then((list) => {
-        if (Array.isArray(list) && list.length > 0) {
-          setFollowedUsers((prev) => {
-            const next = { ...prev };
-            list.forEach((u) => {
-              const clean = (u || '').replace(/^@/, '').trim();
-              if (clean) {
-                next[clean] = true;
-                next[`@${clean}`] = true;
-              }
-            });
-            try {
-              localStorage.setItem('ig_followed_users', JSON.stringify(next));
-            } catch {}
-            return next;
-          });
+  const followOverridesRef = useRef<
+    Map<string, { value: boolean; ts: number; inFlight: boolean }>
+  >(new Map());
+  const likeOverridesRef = useRef<
+    Map<string, { isLiked: boolean; likesCount: number; ts: number; inFlight: boolean }>
+  >(new Map());
+
+  const applyFollowOverrides = useCallback((baseMap: Record<string, boolean>) => {
+    const next = { ...baseMap };
+    const now = Date.now();
+    followOverridesRef.current.forEach((entry, key) => {
+      if (entry.inFlight || now - entry.ts < 4000) {
+        next[key] = entry.value;
+        next[key.toLowerCase()] = entry.value;
+        if (!key.startsWith('@')) {
+          next[`@${key}`] = entry.value;
+          next[`@${key.toLowerCase()}`] = entry.value;
         }
-      }).catch(() => {});
+      } else {
+        followOverridesRef.current.delete(key);
+      }
+    });
+    return next;
+  }, []);
+
+  // Sync followed users from Supabase for current user (replace stale local cache with DB truth)
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.id === 'user-me' || currentUser.id.startsWith('guest')) {
+      return;
     }
-  }, [currentUser?.id]);
+    let cancelled = false;
+    loadFollowedUsersFromFirestore(currentUser.id)
+      .then((list) => {
+        if (cancelled || !Array.isArray(list)) return;
+        const dbMap: Record<string, boolean> = {};
+        list.forEach((u) => {
+          const clean = (u || '').replace(/^@/, '').trim();
+          if (clean) {
+            dbMap[clean] = true;
+            dbMap[clean.toLowerCase()] = true;
+            dbMap[`@${clean}`] = true;
+            dbMap[`@${clean.toLowerCase()}`] = true;
+          }
+        });
+        const merged = applyFollowOverrides(dbMap);
+        setFollowedUsers(merged);
+        try {
+          localStorage.setItem('ig_followed_users', JSON.stringify(merged));
+          localStorage.setItem(`ig_following_${currentUser.id}`, JSON.stringify(merged));
+        } catch {}
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, applyFollowOverrides]);
 
   // Home Feed Filter: 'all' (Personalized / For You) vs 'following' (Posts from followed friends)
   const [homeFeedFilter, setHomeFeedFilter] = useState<'all' | 'following'>('all');
@@ -524,37 +557,46 @@ export default function App() {
       return;
     }
     const cleanTarget = (targetUsername || '').replace(/^@/, '').trim();
-    if (!cleanTarget) return;
+    if (!cleanTarget && !targetUserId) return;
 
     // Block list enforcement: Cannot follow blocked users
-    if (moderationService.isUserBlocked(cleanTarget)) {
+    if (cleanTarget && moderationService.isUserBlocked(cleanTarget)) {
       showToast(`Cannot follow @${cleanTarget} because this user is blocked`);
       return;
     }
 
+    const keys = [
+      ...(cleanTarget
+        ? [cleanTarget, cleanTarget.toLowerCase(), `@${cleanTarget}`, `@${cleanTarget.toLowerCase()}`]
+        : []),
+      ...(targetUserId ? [targetUserId] : []),
+    ];
+
     const currentlyFollowing = Boolean(
-      followedUsers[cleanTarget] ||
-        followedUsers[cleanTarget.toLowerCase()] ||
-        followedUsers[`@${cleanTarget}`] ||
-        followedUsers[`@${cleanTarget.toLowerCase()}`] ||
+      (cleanTarget &&
+        (followedUsers[cleanTarget] ||
+          followedUsers[cleanTarget.toLowerCase()] ||
+          followedUsers[`@${cleanTarget}`] ||
+          followedUsers[`@${cleanTarget.toLowerCase()}`])) ||
         (targetUserId && followedUsers[targetUserId])
     );
     const nextFollowing = !currentlyFollowing;
 
+    // Snapshot previous values so we can roll back cleanly ONLY if Supabase fails
+    const prevFollowedSnapshot = { ...followedUsers };
+    const prevFollowingCount = currentUser.followingCount || 0;
+    const prevSelectedFollowersCount = selectedProfileUser?.followersCount;
+
+    const now = Date.now();
+    keys.forEach((k) => {
+      followOverridesRef.current.set(k, { value: nextFollowing, ts: now, inFlight: true });
+    });
+
     setFollowedUsers((prev) => {
-      const updated = {
-        ...prev,
-        [cleanTarget]: nextFollowing,
-        [cleanTarget.toLowerCase()]: nextFollowing,
-        [`@${cleanTarget}`]: nextFollowing,
-        [`@${cleanTarget.toLowerCase()}`]: nextFollowing,
-      };
-      if (targetUserId) {
-        updated[targetUserId] = nextFollowing;
-      }
-      try {
-        localStorage.setItem('ig_followed_users', JSON.stringify(updated));
-      } catch {}
+      const updated = { ...prev };
+      keys.forEach((k) => {
+        updated[k] = nextFollowing;
+      });
       return updated;
     });
 
@@ -590,7 +632,7 @@ export default function App() {
       return prev;
     });
 
-    // Save follow state directly to Firestore
+    // Persist to Supabase and roll back cleanly ONLY if the DB request actually fails
     toggleFollowUserInFirestore(
       currentUser.id,
       currentUser.username,
@@ -603,26 +645,87 @@ export default function App() {
         bio: currentUser.bio,
         isVerified: currentUser.isVerified,
       }
-    ).catch(() => {});
+    )
+      .then((res) => {
+        if (res && res.ok) {
+          const confirmedTs = Date.now();
+          const allKeys = res.targetUserId ? [...keys, res.targetUserId] : keys;
+          allKeys.forEach((k) => {
+            followOverridesRef.current.set(k, {
+              value: nextFollowing,
+              ts: confirmedTs,
+              inFlight: false,
+            });
+          });
+          setFollowedUsers((prev) => {
+            const updated = { ...prev };
+            allKeys.forEach((k) => {
+              updated[k] = nextFollowing;
+            });
+            try {
+              localStorage.setItem('ig_followed_users', JSON.stringify(updated));
+              localStorage.setItem(`ig_following_${currentUser.id}`, JSON.stringify(updated));
+            } catch {}
+            return updated;
+          });
+          if (nextFollowing) {
+            createNotificationInFirestore({
+              recipientUsername: cleanTarget,
+              recipientUserId: res.targetUserId || targetUserId,
+              senderUsername: currentUser.username,
+              senderUserId: currentUser.id,
+              senderAvatar: currentUser.avatar,
+              type: 'follow',
+              title: `@${currentUser.username.replace(/^@/, '')} started following you`,
+              description: `@${currentUser.username.replace(/^@/, '')} is now following your creator profile.`,
+            }).catch(() => {});
+          }
+          showToast(
+            nextFollowing
+              ? `Following @${cleanTarget || 'creator'} ✨`
+              : `Unfollowed @${cleanTarget || 'creator'}`
+          );
+          return;
+        }
 
-    // Send real Firestore notification if following
-    if (nextFollowing) {
-      createNotificationInFirestore({
-        recipientUsername: cleanTarget,
-        recipientUserId: targetUserId,
-        senderUsername: currentUser.username,
-        senderUserId: currentUser.id,
-        senderAvatar: currentUser.avatar,
-        type: 'follow',
-        title: `@${currentUser.username.replace(/^@/, '')} started following you`,
-        description: `@${currentUser.username.replace(/^@/, '')} is now following your creator profile.`,
-      }).catch(() => {});
-    }
-
-    showToast(nextFollowing ? `Following @${cleanTarget} ✨` : `Unfollowed @${cleanTarget}`);
+        // Roll back cleanly on real DB failure
+        keys.forEach((k) => followOverridesRef.current.delete(k));
+        setFollowedUsers(prevFollowedSnapshot);
+        try {
+          localStorage.setItem('ig_followed_users', JSON.stringify(prevFollowedSnapshot));
+          localStorage.setItem(
+            `ig_following_${currentUser.id}`,
+            JSON.stringify(prevFollowedSnapshot)
+          );
+        } catch {}
+        setCurrentUser((prev) => {
+          const restored = { ...prev, followingCount: prevFollowingCount };
+          try {
+            safeSetItem('ig_current_user', JSON.stringify(restored));
+          } catch {}
+          return restored;
+        });
+        if (typeof prevSelectedFollowersCount === 'number') {
+          setSelectedProfileUser((prev) => {
+            if (!prev) return prev;
+            const prevClean = (prev.username || '').replace(/^@/, '').trim().toLowerCase();
+            const isTarget =
+              (targetUserId && prev.id === targetUserId) ||
+              (cleanTarget && prevClean === cleanTarget.toLowerCase());
+            return isTarget ? { ...prev, followersCount: prevSelectedFollowersCount } : prev;
+          });
+        }
+        showToast(res?.error?.message || 'Could not update follow status. Please try again.');
+      })
+      .catch(() => {
+        keys.forEach((k) => followOverridesRef.current.delete(k));
+        setFollowedUsers(prevFollowedSnapshot);
+        setCurrentUser((prev) => ({ ...prev, followingCount: prevFollowingCount }));
+        showToast('Network error while updating follow status.');
+      });
   };
 
-  // Real-time sync for currentUser's Followers & Following lists and counts with Firestore
+  // Real-time sync for currentUser's Followers & Following lists and counts with Supabase
   useEffect(() => {
     if (!currentUser.id || currentUser.id === 'user-me' || currentUser.id.startsWith('guest')) {
       return;
@@ -631,18 +734,19 @@ export default function App() {
     const unsubFollowing = subscribeToFollowingList(
       currentUser.id,
       (followingUsers) => {
-        const syncedMap: Record<string, boolean> = {};
+        const dbMap: Record<string, boolean> = {};
         followingUsers.forEach((u) => {
           const clean = (u.username || '').replace(/^@/, '').trim();
           if (clean) {
-            syncedMap[clean] = true;
-            syncedMap[clean.toLowerCase()] = true;
-            syncedMap[`@${clean}`] = true;
-            syncedMap[`@${clean.toLowerCase()}`] = true;
+            dbMap[clean] = true;
+            dbMap[clean.toLowerCase()] = true;
+            dbMap[`@${clean}`] = true;
+            dbMap[`@${clean.toLowerCase()}`] = true;
           }
-          if (u.id) syncedMap[u.id] = true;
+          if (u.id) dbMap[u.id] = true;
         });
 
+        const syncedMap = applyFollowOverrides(dbMap);
         setFollowedUsers(syncedMap);
         try {
           localStorage.setItem('ig_followed_users', JSON.stringify(syncedMap));
@@ -852,19 +956,28 @@ export default function App() {
             safeSetItem('jhalak_guest_mode', 'false');
           } catch {}
 
-          // Load this specific user's followed accounts from Firestore
-          loadFollowedUsersFromFirestore(fbUser.uid).then((followedList) => {
-            if (Array.isArray(followedList)) {
-              const map: Record<string, boolean> = {};
-              followedList.forEach((u) => {
-                if (u) {
-                  map[u] = true;
-                  map[`@${u}`] = true;
-                }
-              });
-              setFollowedUsers(map);
-            }
-          }).catch(() => {});
+          // Load this specific user's followed accounts from Supabase
+          loadFollowedUsersFromFirestore(fbUser.uid)
+            .then((followedList) => {
+              if (Array.isArray(followedList)) {
+                const map: Record<string, boolean> = {};
+                followedList.forEach((u) => {
+                  if (u) {
+                    map[u] = true;
+                    map[u.toLowerCase()] = true;
+                    map[`@${u}`] = true;
+                    map[`@${u.toLowerCase()}`] = true;
+                  }
+                });
+                const merged = applyFollowOverrides(map);
+                setFollowedUsers(merged);
+                try {
+                  localStorage.setItem('ig_followed_users', JSON.stringify(merged));
+                  localStorage.setItem(`ig_following_${fbUser.uid}`, JSON.stringify(merged));
+                } catch {}
+              }
+            })
+            .catch(() => {});
 
           // Always ensure the user profile is synced to Cloud Firestore /users/{uid} so they appear globally for all users
           syncUserProfile({
@@ -1033,16 +1146,48 @@ export default function App() {
       // safe
     }
 
+    const activeAuthId = auth.currentUser?.uid || currentUser?.id || '';
+    const nowMs = Date.now();
+    const resolveLikeState = (
+      itemId: string,
+      likedBy: string[] | undefined,
+      dbLikesCount: number,
+      fallbackLiked: boolean
+    ): { isLiked: boolean; likesCount: number } => {
+      const canonical = getCanonicalMediaId(itemId);
+      const override = likeOverridesRef.current.get(canonical);
+      if (override) {
+        if (override.inFlight || nowMs - override.ts < 4000) {
+          return { isLiked: override.isLiked, likesCount: override.likesCount };
+        }
+        likeOverridesRef.current.delete(canonical);
+      }
+      // For authenticated users with DB liked_by array, trust Supabase DB truth so refreshes never revert likes/unlikes
+      if (Array.isArray(likedBy)) {
+        const likedByUser = Boolean(
+          (activeAuthId && likedBy.includes(activeAuthId)) ||
+            (currentUser?.id && likedBy.includes(currentUser.id))
+        );
+        return {
+          isLiked: likedByUser,
+          likesCount: Math.max(0, Number(dbLikesCount ?? likedBy.length)),
+        };
+      }
+      return {
+        isLiked: Boolean(fallbackLiked || userLikedSet.has(itemId) || userLikedSet.has(canonical)),
+        likesCount: Math.max(0, Number(dbLikesCount || 0)),
+      };
+    };
+
     const postMap = new Map<string, Post>();
     realLive.forEach((rawLp) => {
       const lp = ensurePermanentPostOnReload(rawLp);
       const cleanId = lp.id.replace(/^reel-/, '');
-      const isLiked = Boolean(
-        (currentUser?.id && lp.likedBy?.includes(currentUser.id)) ||
-        (currentUser?.username && lp.likedBy?.includes(currentUser.username)) ||
-        userLikedSet.has(lp.id) ||
-        userLikedSet.has(cleanId) ||
-        lp.isLiked
+      const { isLiked, likesCount } = resolveLikeState(
+        lp.id,
+        Array.isArray(lp.likedBy) ? lp.likedBy : undefined,
+        lp.likesCount || 0,
+        Boolean(lp.isLiked)
       );
 
       // Merge cached comments if available so comments never disappear
@@ -1074,6 +1219,7 @@ export default function App() {
       postMap.set(lp.id, {
         ...lp,
         isLiked,
+        likesCount,
         isSaved,
         comments: postComments,
         commentsCount: Math.max(postComments.length, lp.commentsCount || 0),
@@ -1108,14 +1254,6 @@ export default function App() {
     const mappedReels: Reel[] = videoPosts.map((vp) => {
       const cleanId = vp.id.replace(/^reel-/, '').replace(/^post-/, '');
       const normalizedReelId = vp.id.startsWith('reel-') ? vp.id : `reel-${cleanId}`;
-      const isLiked = Boolean(
-        (currentUser?.id && vp.likedBy?.includes(currentUser.id)) ||
-        (currentUser?.username && vp.likedBy?.includes(currentUser.username)) ||
-        userLikedSet.has(vp.id) ||
-        userLikedSet.has(cleanId) ||
-        userLikedSet.has(normalizedReelId) ||
-        vp.isLiked
-      );
       const isSaved = Boolean(
         userSavedSet.has(vp.id) ||
         userSavedSet.has(cleanId) ||
@@ -1144,7 +1282,7 @@ export default function App() {
         likesCount: vp.likesCount || 0,
         commentsCount: (vp.comments || []).length,
         sharesCount: 0,
-        isLiked,
+        isLiked: Boolean(vp.isLiked),
         likedBy: vp.likedBy || [],
         isSaved,
         comments: vp.comments || [],
@@ -1173,14 +1311,13 @@ export default function App() {
       // safe
     }
 
-    // Build a unique, deduplicated map of reels
-    // User's newly uploaded reels in local session have highest precedence
+    // Build a unique, deduplicated map of reels where live Supabase engagement stats win
     const reelMap = new Map<string, Reel>();
     const seenMediaUrls = new Set<string>();
     const FALLBACK_URL =
       'https://assets.mixkit.co/videos/preview/mixkit-young-woman-skater-performing-a-trick-in-a-skatepark-42861-large.mp4';
 
-    const addReelIfUnique = (rawReel: Reel) => {
+    const addReelIfUnique = (rawReel: Reel, isFromLiveDb: boolean) => {
       const r = ensurePermanentReelOnReload(rawReel);
       if (!r || !r.id || moderationService.isPermanentlyDeleted(r.id)) return;
       const cleanId = getCanonicalMediaId(r.id);
@@ -1209,6 +1346,14 @@ export default function App() {
           existing.downloadURL = betterUrl;
           existing.videoUrl = betterUrl;
         }
+        // Always update likes/likedBy/comments from authoritative live DB rows so stale local cache never wins
+        if (isFromLiveDb) {
+          existing.isLiked = r.isLiked;
+          existing.likesCount = r.likesCount;
+          existing.likedBy = r.likedBy;
+          existing.comments = r.comments;
+          existing.commentsCount = r.commentsCount;
+        }
         return;
       }
 
@@ -1222,31 +1367,32 @@ export default function App() {
       if (vUrl && vUrl !== FALLBACK_URL) seenMediaUrls.add(vUrl);
     };
 
-    // First add local session reels (user uploads have priority)
-    localReels.forEach(addReelIfUnique);
-    // Then add mapped video reels
-    mappedReels.forEach(addReelIfUnique);
+    // First add local session reels (keeps immediate video previews)
+    localReels.forEach((r) => addReelIfUnique(r, false));
+    // Then merge live Supabase reels (updates permanent URLs and authoritative like/comment state)
+    mappedReels.forEach((r) => addReelIfUnique(r, true));
 
     const finalReels = Array.from(new Set(reelMap.values()))
       .filter((r) => !moderationService.isPermanentlyDeleted(r.id))
       .map((r) => {
         const sanitized = ensurePermanentReelOnReload(r);
         const cId = getCanonicalMediaId(sanitized.id);
-        const liked = Boolean(
-          (currentUser?.id && sanitized.likedBy?.includes(currentUser.id)) ||
-          (currentUser?.username && sanitized.likedBy?.includes(currentUser.username)) ||
-          userLikedSet.has(sanitized.id) ||
-          userLikedSet.has(cId) ||
-          sanitized.isLiked
+        const resolved = resolveLikeState(
+          sanitized.id,
+          Array.isArray(sanitized.likedBy) ? sanitized.likedBy : undefined,
+          sanitized.likesCount || 0,
+          Boolean(sanitized.isLiked)
         );
         const saved = Boolean(
           userSavedSet.has(sanitized.id) ||
           userSavedSet.has(cId) ||
           sanitized.isSaved
         );
-        return liked === sanitized.isLiked && saved === sanitized.isSaved
+        return resolved.isLiked === sanitized.isLiked &&
+          resolved.likesCount === sanitized.likesCount &&
+          saved === sanitized.isSaved
           ? sanitized
-          : { ...sanitized, isLiked: liked, isSaved: saved };
+          : { ...sanitized, isLiked: resolved.isLiked, likesCount: resolved.likesCount, isSaved: saved };
       });
     finalReels.sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
     setReels(finalReels);
@@ -1622,7 +1768,7 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as any });
   };
 
-  // Toggle Like Handler
+  // Toggle Like Handler (optimistic with Supabase persistence & rollback ONLY on DB failure)
   const handleToggleLike = (postId: string) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
@@ -1630,102 +1776,158 @@ export default function App() {
       return;
     }
 
-    const post = posts.find((p) => p.id === postId);
-    if (post) {
-      const isLiked = !post.isLiked;
-      const cleanId = postId.replace(/^reel-/, '');
+    const post = posts.find((p) => p.id === postId || isSameMediaId(p.id, postId));
+    const targetId = post?.id || postId;
+    const cleanId = getCanonicalMediaId(targetId);
+    const prevLiked = Boolean(post?.isLiked);
+    const prevLikesCount = Math.max(0, post?.likesCount || 0);
+    const prevLikedBy = Array.isArray(post?.likedBy) ? [...post.likedBy] : undefined;
+    const nextLiked = !prevLiked;
+    const nextLikesCount = nextLiked ? prevLikesCount + 1 : Math.max(0, prevLikesCount - 1);
+    const activeId = auth.currentUser?.uid || currentUser.id;
+    const cacheKey = `ig_user_likes_${currentUser.id || 'me'}`;
 
-      // Persist in local user liked cache
+    const applyLikeToState = (
+      isLikedValue: boolean,
+      likesCountValue: number,
+      likedByValue?: string[]
+    ) => {
+      setPosts((prev) =>
+        prev.map((p) =>
+          isSameMediaId(p.id, targetId)
+            ? {
+                ...p,
+                isLiked: isLikedValue,
+                likesCount: likesCountValue,
+                ...(likedByValue ? { likedBy: likedByValue } : {}),
+              }
+            : p
+        )
+      );
+      setReels((prev) =>
+        prev.map((r) =>
+          isSameMediaId(r.id, targetId)
+            ? {
+                ...r,
+                isLiked: isLikedValue,
+                likesCount: likesCountValue,
+                ...(likedByValue ? { likedBy: likedByValue } : {}),
+              }
+            : r
+        )
+      );
+      setSelectedPostDetail((prev) =>
+        prev && isSameMediaId(prev.id, targetId)
+          ? {
+              ...prev,
+              isLiked: isLikedValue,
+              likesCount: likesCountValue,
+              ...(likedByValue ? { likedBy: likedByValue } : {}),
+            }
+          : prev
+      );
+      setFullScreenViewerState((prev) =>
+        prev && prev.isOpen
+          ? {
+              ...prev,
+              posts: prev.posts.map((p) =>
+                isSameMediaId(p.id, targetId)
+                  ? {
+                      ...p,
+                      isLiked: isLikedValue,
+                      likesCount: likesCountValue,
+                      ...(likedByValue ? { likedBy: likedByValue } : {}),
+                    }
+                  : p
+              ),
+            }
+          : prev
+      );
+    };
+
+    const writeLocalLikeCache = (liked: boolean) => {
       try {
-        const activeId = currentUser.id || localStorage.getItem('ig_current_user_id') || 'me';
-        const cacheKey = `ig_user_likes_${activeId}`;
         const raw = localStorage.getItem(cacheKey);
         const list = raw ? JSON.parse(raw) : [];
         let updated = Array.isArray(list) ? list : [];
-        if (isLiked) {
-          updated = Array.from(new Set([...updated, postId, cleanId]));
+        if (liked) {
+          updated = Array.from(new Set([...updated, targetId, cleanId]));
         } else {
-          updated = updated.filter((id: string) => id !== postId && id !== cleanId);
+          updated = updated.filter(
+            (id: string) => id !== targetId && id !== cleanId && !isSameMediaId(id, targetId)
+          );
         }
         localStorage.setItem(cacheKey, JSON.stringify(updated));
-      } catch {
-        // safe
-      }
+      } catch {}
+    };
 
-      if (isLiked) {
-        const cat = post.category || inferCategory(post);
-        recommendationEngine.recordInteraction(cat, 'like', post.id);
-        recommendationEngine.recordLanguageInteraction(inferLanguage(post), 'like');
+    likeOverridesRef.current.set(cleanId, {
+      isLiked: nextLiked,
+      likesCount: nextLikesCount,
+      ts: Date.now(),
+      inFlight: true,
+    });
+    const optimisticLikedBy = prevLikedBy
+      ? Array.from(
+          nextLiked
+            ? new Set([...prevLikedBy, activeId])
+            : new Set(prevLikedBy.filter((id) => id !== activeId && id !== currentUser.id))
+        )
+      : undefined;
+    applyLikeToState(nextLiked, nextLikesCount, optimisticLikedBy);
 
-        // Create real Firestore notification for video / post creator
-        const authorUsername = (post.username || '').replace(/^@/, '').toLowerCase().trim();
-        const currentClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
-        if (authorUsername && authorUsername !== currentClean) {
-          createNotificationInFirestore({
-            recipientUsername: authorUsername,
-            recipientUserId: post.userId,
-            senderUsername: currentUser.username,
-            senderUserId: currentUser.id,
-            senderAvatar: currentUser.avatar,
-            type: 'like',
-            title: `@${currentUser.username.replace(/^@/, '')} liked your ${post.mediaType === 'video' ? 'video reel' : 'post'}`,
-            description: post.caption ? `Liked: "${post.caption}"` : 'Liked your video in Reels',
-            postId: post.id,
-          }).catch(() => {});
-        }
-      }
-
-      // Save user like state directly into Firestore
-      toggleLikeInFirestore(postId, isLiked, currentUser.id, currentUser.username).catch(() => {});
+    if (post && nextLiked) {
+      const cat = post.category || inferCategory(post);
+      recommendationEngine.recordInteraction(cat, 'like', post.id);
+      recommendationEngine.recordLanguageInteraction(inferLanguage(post), 'like');
     }
 
-    setPosts((prev) =>
-      prev.map((post) => {
-        if (post.id === postId) {
-          const isLiked = !post.isLiked;
-          const likesCount = isLiked ? post.likesCount + 1 : Math.max(0, post.likesCount - 1);
-          return { ...post, isLiked, likesCount };
-        }
-        return post;
-      })
-    );
+    toggleLikeInFirestore(targetId, nextLiked, activeId, currentUser.username)
+      .then((res) => {
+        if (res && res.ok) {
+          const finalCount = typeof res.likesCount === 'number' ? res.likesCount : nextLikesCount;
+          const finalLikedBy = res.likedBy || optimisticLikedBy;
+          likeOverridesRef.current.set(cleanId, {
+            isLiked: nextLiked,
+            likesCount: finalCount,
+            ts: Date.now(),
+            inFlight: false,
+          });
+          applyLikeToState(nextLiked, finalCount, finalLikedBy);
+          writeLocalLikeCache(nextLiked);
 
-    setReels((prev) =>
-      prev.map((reel) => {
-        if (isSameMediaId(reel.id, postId)) {
-          const isLiked = !reel.isLiked;
-          const likesCount = isLiked ? reel.likesCount + 1 : Math.max(0, reel.likesCount - 1);
-          return { ...reel, isLiked, likesCount };
-        }
-        return reel;
-      })
-    );
-
-    if (selectedPostDetail && selectedPostDetail.id === postId) {
-      setSelectedPostDetail((prev) => {
-        if (!prev) return null;
-        const isLiked = !prev.isLiked;
-        const likesCount = isLiked ? prev.likesCount + 1 : Math.max(0, prev.likesCount - 1);
-        return { ...prev, isLiked, likesCount };
-      });
-    }
-
-    if (fullScreenViewerState && fullScreenViewerState.isOpen) {
-      setFullScreenViewerState((prev) => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          posts: prev.posts.map((p) => {
-            if (p.id === postId) {
-              const isLiked = !p.isLiked;
-              const likesCount = isLiked ? p.likesCount + 1 : Math.max(0, p.likesCount - 1);
-              return { ...p, isLiked, likesCount };
+          if (post && nextLiked) {
+            const authorUsername = (post.username || '').replace(/^@/, '').toLowerCase().trim();
+            const currentClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
+            if (authorUsername && authorUsername !== currentClean) {
+              createNotificationInFirestore({
+                recipientUsername: authorUsername,
+                recipientUserId: post.userId,
+                senderUsername: currentUser.username,
+                senderUserId: currentUser.id,
+                senderAvatar: currentUser.avatar,
+                type: 'like',
+                title: `@${currentUser.username.replace(/^@/, '')} liked your ${post.mediaType === 'video' ? 'video reel' : 'post'}`,
+                description: post.caption ? `Liked: "${post.caption}"` : 'Liked your video in Reels',
+                postId: post.id,
+              }).catch(() => {});
             }
-            return p;
-          }),
-        };
+          }
+          return;
+        }
+
+        // Roll back cleanly ONLY when the Supabase request actually fails
+        likeOverridesRef.current.delete(cleanId);
+        applyLikeToState(prevLiked, prevLikesCount, prevLikedBy);
+        writeLocalLikeCache(prevLiked);
+        showToast(res?.error?.message || 'Could not save like. Please try again.');
+      })
+      .catch(() => {
+        likeOverridesRef.current.delete(cleanId);
+        applyLikeToState(prevLiked, prevLikesCount, prevLikedBy);
+        writeLocalLikeCache(prevLiked);
+        showToast('Network error while saving like.');
       });
-    }
   };
 
   // Toggle Save Handler
@@ -2956,7 +3158,7 @@ export default function App() {
     }
   };
 
-  // Reels Handlers
+  // Reels Handlers (optimistic with Supabase persistence & rollback ONLY on DB failure)
   const handleToggleLikeReel = (reelId: string) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
@@ -2964,80 +3166,136 @@ export default function App() {
       return;
     }
 
-    const targetReel = reels.find((r) => r.id === reelId);
-    if (targetReel) {
-      const isLiked = !targetReel.isLiked;
-      const cleanPostId = reelId.replace(/^reel-/, '');
+    const targetReel = reels.find((r) => r.id === reelId || isSameMediaId(r.id, reelId));
+    const matchingPost = posts.find((p) => isSameMediaId(p.id, reelId));
+    const canonicalPostId = matchingPost?.id || reelId.replace(/^reel-/, '');
+    const cleanId = getCanonicalMediaId(reelId);
+    const prevLiked = Boolean(targetReel?.isLiked ?? matchingPost?.isLiked);
+    const prevLikesCount = Math.max(0, targetReel?.likesCount ?? matchingPost?.likesCount ?? 0);
+    const prevLikedBy = Array.isArray(targetReel?.likedBy)
+      ? [...targetReel.likedBy]
+      : Array.isArray(matchingPost?.likedBy)
+      ? [...matchingPost.likedBy]
+      : undefined;
+    const nextLiked = !prevLiked;
+    const nextLikesCount = nextLiked ? prevLikesCount + 1 : Math.max(0, prevLikesCount - 1);
+    const activeId = auth.currentUser?.uid || currentUser.id;
+    const cacheKey = `ig_user_likes_${currentUser.id || 'me'}`;
 
-      // Persist in local user liked cache
+    const applyReelLikeState = (
+      isLikedValue: boolean,
+      likesCountValue: number,
+      likedByValue?: string[]
+    ) => {
+      setReels((prev) =>
+        prev.map((reel) =>
+          isSameMediaId(reel.id, reelId)
+            ? {
+                ...reel,
+                isLiked: isLikedValue,
+                likesCount: likesCountValue,
+                ...(likedByValue ? { likedBy: likedByValue } : {}),
+              }
+            : reel
+        )
+      );
+      setPosts((prev) =>
+        prev.map((post) =>
+          isSameMediaId(post.id, reelId)
+            ? {
+                ...post,
+                isLiked: isLikedValue,
+                likesCount: likesCountValue,
+                ...(likedByValue ? { likedBy: likedByValue } : {}),
+              }
+            : post
+        )
+      );
+    };
+
+    const writeLocalLikeCache = (liked: boolean) => {
       try {
-        const activeId = currentUser.id || localStorage.getItem('ig_current_user_id') || 'me';
-        const cacheKey = `ig_user_likes_${activeId}`;
         const raw = localStorage.getItem(cacheKey);
         const list = raw ? JSON.parse(raw) : [];
         let updated = Array.isArray(list) ? list : [];
-        if (isLiked) {
-          updated = Array.from(new Set([...updated, reelId, cleanPostId]));
+        if (liked) {
+          updated = Array.from(new Set([...updated, reelId, canonicalPostId, cleanId]));
         } else {
-          updated = updated.filter((id: string) => id !== reelId && id !== cleanPostId);
+          updated = updated.filter(
+            (id: string) =>
+              id !== reelId && id !== canonicalPostId && id !== cleanId && !isSameMediaId(id, reelId)
+          );
         }
         localStorage.setItem(cacheKey, JSON.stringify(updated));
-      } catch {
-        // safe
-      }
+      } catch {}
+    };
 
-      if (isLiked) {
-        const cat = targetReel.category || inferCategory(targetReel);
-        recommendationEngine.recordInteraction(cat, 'like', targetReel.id);
-        recommendationEngine.recordLanguageInteraction(inferLanguage(targetReel), 'like');
+    likeOverridesRef.current.set(cleanId, {
+      isLiked: nextLiked,
+      likesCount: nextLikesCount,
+      ts: Date.now(),
+      inFlight: true,
+    });
+    const optimisticLikedBy = prevLikedBy
+      ? Array.from(
+          nextLiked
+            ? new Set([...prevLikedBy, activeId])
+            : new Set(prevLikedBy.filter((id) => id !== activeId && id !== currentUser.id))
+        )
+      : undefined;
+    applyReelLikeState(nextLiked, nextLikesCount, optimisticLikedBy);
 
-        // Create real Firestore notification for reel creator
-        const authorUsername = (targetReel.username || '').replace(/^@/, '').toLowerCase().trim();
-        const currentClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
-        if (authorUsername && authorUsername !== currentClean) {
-          createNotificationInFirestore({
-            recipientUsername: authorUsername,
-            recipientUserId: targetReel.userId,
-            senderUsername: currentUser.username,
-            senderUserId: currentUser.id,
-            senderAvatar: currentUser.avatar,
-            type: 'like',
-            title: `@${currentUser.username.replace(/^@/, '')} liked your video reel`,
-            description: targetReel.caption ? `Liked: "${targetReel.caption}"` : 'Liked your video in Reels',
-            postId: cleanPostId,
-          }).catch(() => {});
-        }
-      }
-      toggleLikeInFirestore(cleanPostId, isLiked, currentUser.id, currentUser.username).catch(() => {});
+    if (targetReel && nextLiked) {
+      const cat = targetReel.category || inferCategory(targetReel);
+      recommendationEngine.recordInteraction(cat, 'like', targetReel.id);
+      recommendationEngine.recordLanguageInteraction(inferLanguage(targetReel), 'like');
     }
 
-    setReels((prev) =>
-      prev.map((reel) => {
-        if (reel.id === reelId) {
-          const isLiked = !reel.isLiked;
-          return {
-            ...reel,
-            isLiked,
-            likesCount: isLiked ? reel.likesCount + 1 : Math.max(0, reel.likesCount - 1),
-          };
-        }
-        return reel;
-      })
-    );
+    toggleLikeInFirestore(canonicalPostId, nextLiked, activeId, currentUser.username)
+      .then((res) => {
+        if (res && res.ok) {
+          const finalCount = typeof res.likesCount === 'number' ? res.likesCount : nextLikesCount;
+          const finalLikedBy = res.likedBy || optimisticLikedBy;
+          likeOverridesRef.current.set(cleanId, {
+            isLiked: nextLiked,
+            likesCount: finalCount,
+            ts: Date.now(),
+            inFlight: false,
+          });
+          applyReelLikeState(nextLiked, finalCount, finalLikedBy);
+          writeLocalLikeCache(nextLiked);
 
-    setPosts((prev) =>
-      prev.map((post) => {
-        if (isSameMediaId(post.id, reelId)) {
-          const isLiked = !post.isLiked;
-          return {
-            ...post,
-            isLiked,
-            likesCount: isLiked ? post.likesCount + 1 : Math.max(0, post.likesCount - 1),
-          };
+          if (targetReel && nextLiked) {
+            const authorUsername = (targetReel.username || '').replace(/^@/, '').toLowerCase().trim();
+            const currentClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
+            if (authorUsername && authorUsername !== currentClean) {
+              createNotificationInFirestore({
+                recipientUsername: authorUsername,
+                recipientUserId: targetReel.userId,
+                senderUsername: currentUser.username,
+                senderUserId: currentUser.id,
+                senderAvatar: currentUser.avatar,
+                type: 'like',
+                title: `@${currentUser.username.replace(/^@/, '')} liked your video reel`,
+                description: targetReel.caption ? `Liked: "${targetReel.caption}"` : 'Liked your video in Reels',
+                postId: canonicalPostId,
+              }).catch(() => {});
+            }
+          }
+          return;
         }
-        return post;
+
+        likeOverridesRef.current.delete(cleanId);
+        applyReelLikeState(prevLiked, prevLikesCount, prevLikedBy);
+        writeLocalLikeCache(prevLiked);
+        showToast(res?.error?.message || 'Could not save like. Please try again.');
       })
-    );
+      .catch(() => {
+        likeOverridesRef.current.delete(cleanId);
+        applyReelLikeState(prevLiked, prevLikesCount, prevLikedBy);
+        writeLocalLikeCache(prevLiked);
+        showToast('Network error while saving like.');
+      });
   };
 
   const handleToggleSaveReel = (reelId: string) => {
@@ -3562,20 +3820,25 @@ export default function App() {
     showToast(t.profileUpdated || t.profileUpdatedSuccess || 'Profile updated successfully');
   };
 
-  // View User Profile handler - opens Instagram-style profile & videos folder for specific creator
+  // View User Profile handler - strictly isolates target user by targetUserId (never falls back to logged-in user)
   const handleViewUser = (rawUsername: string, userObj?: User) => {
     pauseAllMedia();
     const cleanUsername = (rawUsername || userObj?.username || '').replace(/^@/, '').trim();
-    if (!cleanUsername) return;
+    const providedId = (userObj?.id || '').trim();
+    if (!cleanUsername && !providedId) return;
 
-    // Check if user is clicking on their OWN authenticated profile
+    // Strictly compare IDs when both sides have IDs; only compare username if target has no explicit ID
     const isCurrentLoggedInUser = Boolean(
       isAuthenticated &&
-      currentUser &&
-      (
-        (userObj?.id && currentUser.id && userObj.id.toLowerCase() === currentUser.id.toLowerCase()) ||
-        (currentUser.username && cleanUsername.toLowerCase() === (currentUser.username || '').replace(/^@/, '').toLowerCase())
-      )
+        currentUser?.id &&
+        (providedId
+          ? providedId.toLowerCase() === currentUser.id.toLowerCase()
+          : Boolean(
+              cleanUsername &&
+                currentUser.username &&
+                cleanUsername.toLowerCase() ===
+                  (currentUser.username || '').replace(/^@/, '').toLowerCase()
+            ))
     );
 
     if (isCurrentLoggedInUser) {
@@ -3584,42 +3847,67 @@ export default function App() {
       return;
     }
 
-    // Find in allSearchableUsers or provided userObj
-    const matchingFromList = userObj || allSearchableUsers.find(
-      (u) => (u.username || '').replace(/^@/, '').toLowerCase() === cleanUsername.toLowerCase() ||
-             (u.name || '').toLowerCase() === cleanUsername.toLowerCase()
-    );
+    // Find in allSearchableUsers strictly matching providedId first, otherwise exact username
+    const matchingFromList =
+      userObj ||
+      (providedId
+        ? allSearchableUsers.find((u) => u.id && u.id.toLowerCase() === providedId.toLowerCase())
+        : allSearchableUsers.find(
+            (u) =>
+              (u.username || '').replace(/^@/, '').toLowerCase() === cleanUsername.toLowerCase()
+          ));
 
-    // Find any post or reel from this user to gather profile details
-    const matchingPost = posts.find(
-      (p) => (p.username || '').replace(/^@/, '').toLowerCase() === cleanUsername.toLowerCase()
-    );
-    const matchingReel = reels.find(
-      (r) => (r.username || '').replace(/^@/, '').toLowerCase() === cleanUsername.toLowerCase()
-    );
+    // Find a post or reel belonging strictly to this target user
+    const matchingPost = providedId
+      ? posts.find((p) => (p.userId || '').toLowerCase() === providedId.toLowerCase())
+      : posts.find(
+          (p) =>
+            (p.username || '').replace(/^@/, '').toLowerCase() === cleanUsername.toLowerCase()
+        );
+    const matchingReel = providedId
+      ? reels.find((r) => (r.userId || '').toLowerCase() === providedId.toLowerCase())
+      : reels.find(
+          (r) =>
+            (r.username || '').replace(/^@/, '').toLowerCase() === cleanUsername.toLowerCase()
+        );
+
+    const targetUserId =
+      providedId || matchingFromList?.id || matchingPost?.userId || matchingReel?.userId || '';
+    const resolvedUsername =
+      cleanUsername ||
+      matchingFromList?.username ||
+      matchingPost?.username ||
+      matchingReel?.username ||
+      '';
 
     const avatar =
       userObj?.avatar ||
       matchingFromList?.avatar ||
       matchingPost?.userAvatar ||
       matchingReel?.userAvatar ||
-      `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(cleanUsername)}`;
+      `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(
+        resolvedUsername || targetUserId
+      )}`;
 
-    const name = userObj?.name || matchingFromList?.name || matchingPost?.username || cleanUsername;
-    const isVerified = Boolean(userObj?.isVerified || matchingFromList?.isVerified || matchingPost?.isVerified || matchingReel?.isVerified);
-
-    const targetUserId = userObj?.id || matchingFromList?.id || matchingPost?.userId || matchingReel?.userId || `user-${cleanUsername}`;
+    const name = userObj?.name || matchingFromList?.name || resolvedUsername;
+    const isVerified = Boolean(
+      userObj?.isVerified ||
+        matchingFromList?.isVerified ||
+        matchingPost?.isVerified ||
+        matchingReel?.isVerified
+    );
 
     const targetUser: User = {
       id: targetUserId,
-      username: cleanUsername,
-      name: name,
-      avatar: avatar,
-      bio: matchingFromList?.bio || `Creator on Jhalak ✨ Bhojpuri & Hindi Reels | @${cleanUsername}`,
-      postsCount: matchingFromList?.postsCount || 0,
+      username: resolvedUsername,
+      name,
+      avatar,
+      bio: matchingFromList?.bio || '',
+      website: matchingFromList?.website || '',
+      postsCount: matchingFromList?.postsCount ?? 0,
       followersCount: matchingFromList?.followersCount ?? 0,
       followingCount: matchingFromList?.followingCount ?? 0,
-      isVerified: isVerified,
+      isVerified,
     };
 
     // Close any conflicting sub-modals
@@ -3630,25 +3918,35 @@ export default function App() {
 
     setSelectedProfileUser(targetUser);
 
-    // Load fresh creator profile details from Firestore
-    if (targetUserId && !targetUserId.startsWith('guest')) {
-      getUserProfile(targetUserId).then((remoteProfile) => {
-        if (remoteProfile) {
+    // Fetch authoritative target user profile strictly from Supabase (never falls back to currentUser)
+    const lookupKey = targetUserId || resolvedUsername;
+    if (lookupKey && !lookupKey.startsWith('guest')) {
+      getUserProfile(lookupKey, undefined, { strictById: Boolean(targetUserId) })
+        .then((remoteProfile) => {
+          if (!remoteProfile) return;
           setSelectedProfileUser((prev) => {
-            if (!prev || (prev.id !== targetUserId && prev.username !== cleanUsername)) return prev;
+            if (!prev) return prev;
+            const sameTarget = targetUserId
+              ? prev.id === targetUserId
+              : prev.username.toLowerCase() === resolvedUsername.toLowerCase();
+            if (!sameTarget) return prev;
             return {
               ...prev,
               ...remoteProfile,
+              id: remoteProfile.id || prev.id,
+              username: remoteProfile.username || prev.username,
               name: remoteProfile.name || prev.name,
               avatar: remoteProfile.avatar || prev.avatar,
-              bio: remoteProfile.bio || prev.bio,
+              bio: remoteProfile.bio ?? prev.bio,
+              website: remoteProfile.website ?? prev.website,
               followersCount: remoteProfile.followersCount ?? prev.followersCount,
               followingCount: remoteProfile.followingCount ?? prev.followingCount,
+              postsCount: remoteProfile.postsCount ?? prev.postsCount,
               isVerified: remoteProfile.isVerified ?? prev.isVerified,
             };
           });
-        }
-      }).catch(() => {});
+        })
+        .catch(() => {});
     }
   };
 
@@ -4713,11 +5011,11 @@ export default function App() {
             </div>
 
             {(() => {
-              const isSelf = isSameUserProfile(
-                selectedProfileUser,
-                currentUser,
-                auth.currentUser?.uid,
-                auth.currentUser?.email
+              const isSelf = Boolean(
+                isAuthenticated &&
+                  selectedProfileUser.id &&
+                  currentUser.id &&
+                  selectedProfileUser.id.toLowerCase() === currentUser.id.toLowerCase()
               );
 
               return !isSelf ? (
@@ -4746,11 +5044,11 @@ export default function App() {
 
           <div className="pt-2 pb-16">
             {(() => {
-              const isSelf = isSameUserProfile(
-                selectedProfileUser,
-                currentUser,
-                auth.currentUser?.uid,
-                auth.currentUser?.email
+              const isSelf = Boolean(
+                isAuthenticated &&
+                  selectedProfileUser.id &&
+                  currentUser.id &&
+                  selectedProfileUser.id.toLowerCase() === currentUser.id.toLowerCase()
               );
 
               return (

@@ -30,7 +30,7 @@ interface ExploreViewProps {
   posts: Post[];
   currentUser?: User;
   onSelectPost: (post: Post) => void;
-  onViewUser?: (username: string) => void;
+  onViewUser?: (username: string, userObj?: User) => void;
   onUseAudio?: (audioTitle: string, artist?: string) => void;
   currentLanguage?: SupportedLanguage;
   autoFocusSearch?: boolean;
@@ -382,10 +382,10 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     handleSaveRecentSearch(`#${cleanTag}`);
   };
 
-  const handleSelectCreator = (username: string) => {
+  const handleSelectCreator = (username: string, userObj?: User) => {
     handleSaveRecentSearch(`@${username}`);
     if (onViewUser) {
-      onViewUser(username);
+      onViewUser(username, userObj);
     }
   };
 
@@ -626,7 +626,19 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                 return (
                   <div
                     key={`creator-${creator.id || ''}-${creator.username || ''}-${idx}`}
-                    onClick={() => handleSelectCreator(creator.username)}
+                    onClick={() =>
+                      handleSelectCreator(creator.username, {
+                        id: creator.id || '',
+                        username: creator.username,
+                        name: creator.name || creator.username,
+                        avatar: creator.avatar || '',
+                        bio: creator.bio || '',
+                        isVerified: Boolean(creator.isVerified),
+                        followersCount: creator.followersCount ?? 0,
+                        followingCount: 0,
+                        postsCount: 0,
+                      })
+                    }
                     className="p-3 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl flex items-center justify-between gap-3 hover:border-neutral-400 dark:hover:border-neutral-700 transition cursor-pointer shadow-xs"
                   >
                     <div className="flex items-center gap-3 min-w-0">

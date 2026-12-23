@@ -856,6 +856,48 @@ function mapPostRow(row: any): Post {
 }
 
 // ==============================================================================
+// DEBUG & AUTH HELPERS FOR DB READS/WRITES
+// ==============================================================================
+export interface DbMutationResult {
+  ok: boolean;
+  error?: { code?: string; message: string; status?: number | string };
+  likesCount?: number;
+  likedBy?: string[];
+  targetUserId?: string;
+}
+
+function logDbFailure(
+  table: string,
+  operation: string,
+  error: unknown,
+  status?: number | string
+): void {
+  const errObj = (error && typeof error === 'object' ? error : {}) as Record<string, any>;
+  const resolvedStatus = status ?? errObj.status ?? errObj.statusCode ?? errObj.code;
+  recordDebugError('db', error, `table:${table} (${operation})`, resolvedStatus);
+  console.warn(`[Supabase] ${table} (${operation}) failed:`, {
+    status: resolvedStatus,
+    code: errObj.code,
+    message: errObj.message || String(error),
+  });
+}
+
+export async function getAuthenticatedUserId(): Promise<string> {
+  if (!supabase) return '';
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) {
+      logDbFailure('auth', 'getSession', error);
+    }
+    const sessionUserId = data?.session?.user?.id;
+    if (sessionUserId) return sessionUserId;
+  } catch (err) {
+    logDbFailure('auth', 'getSession', err);
+  }
+  return cachedAuthUser?.uid || '';
+}
+
+// ==============================================================================
 // USERS & PROFILES (SUPABASE POSTGRES)
 // ==============================================================================
 export async function syncUserProfile(userData: Partial<User> & { id: string }): Promise<void> {
@@ -898,10 +940,10 @@ export async function syncUserProfile(userData: Partial<User> & { id: string }):
     };
 
     const { error } = await supabase.from('users').upsert(payload, { onConflict: 'id' });
-    if (error) console.warn('[Supabase] syncUserProfile notice:', error.message);
+    if (error) logDbFailure('users', 'upsert', error);
     else emitDbChange('users', { id: userData.id });
   } catch (err) {
-    console.warn('[Supabase] syncUserProfile notice:', err);
+    logDbFailure('users', 'upsert', err);
   }
 }
 
@@ -929,7 +971,7 @@ export async function updateUserProfile(
       })
       .eq('id', userId);
 
-    if (error) console.warn('[Supabase] updateUserProfile notice:', error.message);
+    if (error) logDbFailure('users', 'update', error);
 
     if (cachedAuthUser?.uid === userId) {
       await supabase.auth.updateUser({
@@ -943,41 +985,57 @@ export async function updateUserProfile(
     }
     emitDbChange('users', { id: userId });
   } catch (err) {
-    console.warn('[Supabase] updateUserProfile notice:', err);
+    logDbFailure('users', 'update', err);
   }
 }
 
 export async function getUserProfile(
   userId: string,
-  userEmail?: string
+  userEmail?: string,
+  options?: { strictById?: boolean }
 ): Promise<Partial<User> | null> {
   if (!supabase) return null;
   try {
     const cleanId = (userId || '').trim();
     if (cleanId) {
-      const { data } = await supabase.from('users').select('*').eq('id', cleanId).maybeSingle();
+      const { data, error } = await supabase
+        .from('users')
+        .select('*')
+        .eq('id', cleanId)
+        .maybeSingle();
+      if (error) logDbFailure('users', 'select:by_id', error);
       if (data) return mapUserRow(data);
 
+      // When viewing a specific targetUserId, never fall back to a different user by username/email
+      if (options?.strictById) {
+        return null;
+      }
+
       const cleanUname = cleanId.replace(/^@/, '');
-      const { data: byUname } = await supabase
+      const { data: byUname, error: unameErr } = await supabase
         .from('users')
         .select('*')
         .ilike('username', cleanUname)
         .maybeSingle();
+      if (unameErr) logDbFailure('users', 'select:by_username', unameErr);
       if (byUname) return mapUserRow(byUname);
     }
 
+    if (options?.strictById) return null;
+
     const cleanEmail = (userEmail || '').trim().toLowerCase();
     if (cleanEmail) {
-      const { data: byEmail } = await supabase
+      const { data: byEmail, error: emailErr } = await supabase
         .from('users')
         .select('*')
         .eq('email', cleanEmail)
         .maybeSingle();
+      if (emailErr) logDbFailure('users', 'select:by_email', emailErr);
       if (byEmail) return mapUserRow(byEmail);
     }
     return null;
-  } catch {
+  } catch (err) {
+    logDbFailure('users', 'getUserProfile', err);
     return null;
   }
 }
@@ -990,9 +1048,14 @@ export async function loadUsers(): Promise<User[]> {
       .select('*')
       .order('updated_at', { ascending: false })
       .limit(500);
-    if (error || !Array.isArray(data)) return [];
+    if (error) {
+      logDbFailure('users', 'select:list', error);
+      return [];
+    }
+    if (!Array.isArray(data)) return [];
     return data.map(mapUserRow);
-  } catch {
+  } catch (err) {
+    logDbFailure('users', 'select:list', err);
     return [];
   }
 }
@@ -1233,9 +1296,14 @@ export async function loadPosts(): Promise<Post[]> {
       .select('*')
       .order('created_at_ms', { ascending: false })
       .limit(200);
-    if (error || !Array.isArray(data)) return [];
+    if (error) {
+      logDbFailure('posts', 'select:feed', error);
+      return [];
+    }
+    if (!Array.isArray(data)) return [];
     return data.map(mapPostRow).filter((p) => !moderationService.isPermanentlyDeleted(p.id));
-  } catch {
+  } catch (err) {
+    logDbFailure('posts', 'select:feed', err);
     return [];
   }
 }
@@ -1243,14 +1311,21 @@ export async function loadPosts(): Promise<Post[]> {
 export async function loadUserPosts(
   userId: string,
   userEmail?: string,
-  username?: string
+  username?: string,
+  options?: { strictById?: boolean }
 ): Promise<Post[]> {
   if (!supabase) return [];
   try {
+    const cleanId = (userId || '').trim();
     const filters: string[] = [];
-    if (userId) filters.push(`user_id.eq.${userId}`, `author_id.eq.${userId}`);
-    if (userEmail) filters.push(`user_email.eq.${userEmail.trim().toLowerCase()}`);
-    if (username) filters.push(`username.ilike.${username.replace(/^@/, '').trim()}`);
+    if (cleanId) filters.push(`user_id.eq.${cleanId}`, `author_id.eq.${cleanId}`);
+    // When strictly viewing a target user by ID, do not broaden the query with email or username
+    if (!options?.strictById || !cleanId) {
+      if (userEmail) filters.push(`user_email.eq.${userEmail.trim().toLowerCase()}`);
+      if (username && (!options?.strictById || !cleanId)) {
+        filters.push(`username.ilike.${username.replace(/^@/, '').trim()}`);
+      }
+    }
     if (filters.length === 0) return [];
 
     const { data, error } = await supabase
@@ -1259,9 +1334,14 @@ export async function loadUserPosts(
       .or(filters.join(','))
       .order('created_at_ms', { ascending: false })
       .limit(200);
-    if (error || !Array.isArray(data)) return [];
+    if (error) {
+      logDbFailure('posts', 'select:user_posts', error);
+      return [];
+    }
+    if (!Array.isArray(data)) return [];
     return data.map(mapPostRow).filter((p) => !moderationService.isPermanentlyDeleted(p.id));
-  } catch {
+  } catch (err) {
+    logDbFailure('posts', 'select:user_posts', err);
     return [];
   }
 }
@@ -1288,30 +1368,96 @@ export async function toggleLike(
   isLiked: boolean,
   userId?: string,
   _username?: string
-): Promise<void> {
-  if (!supabase || !postId) return;
-  const actorId = userId || cachedAuthUser?.uid || '';
-  if (!actorId) return;
+): Promise<DbMutationResult> {
+  if (!supabase || !postId) {
+    return { ok: false, error: { code: 'CLIENT_UNAVAILABLE', message: 'Supabase unavailable' } };
+  }
+  const actorId = await getAuthenticatedUserId();
+  const effectiveUserId = actorId || '';
+  if (!effectiveUserId) {
+    const authErr = { code: 'AUTH_REQUIRED', message: 'Please sign in to like posts.' };
+    logDbFailure('posts', 'toggleLike:auth', authErr, 401);
+    return { ok: false, error: authErr };
+  }
+  if (userId && userId !== effectiveUserId) {
+    // Always enforce the authenticated session user's ID for DB writes
+    console.warn('[Supabase] toggleLike using authenticated session user ID over caller ID');
+  }
+
   try {
-    const { data } = await supabase
+    const cleanId = postId.replace(/^(?:reel|post)-/i, '').trim();
+    const candidateIds = Array.from(
+      new Set([postId, cleanId, `post-${cleanId}`, `reel-${cleanId}`].filter(Boolean))
+    );
+
+    const { data, error: selectError } = await supabase
       .from('posts')
-      .select('liked_by')
-      .eq('id', postId)
+      .select('id, liked_by')
+      .in('id', candidateIds)
+      .limit(1)
       .maybeSingle();
-    const current = new Set<string>(Array.isArray(data?.liked_by) ? data.liked_by : []);
-    if (isLiked) current.add(actorId);
-    else current.delete(actorId);
+
+    if (selectError) {
+      logDbFailure('posts', 'select:liked_by', selectError);
+      return {
+        ok: false,
+        error: { code: selectError.code, message: selectError.message },
+      };
+    }
+
+    if (!data?.id) {
+      const notFoundErr = {
+        code: 'PGRST116',
+        message: `Post not found in database (${postId})`,
+        status: 404,
+      };
+      logDbFailure('posts', 'select:liked_by', notFoundErr, 404);
+      return { ok: false, error: notFoundErr };
+    }
+
+    const current = new Set<string>(Array.isArray(data.liked_by) ? data.liked_by : []);
+    if (isLiked) current.add(effectiveUserId);
+    else current.delete(effectiveUserId);
     const likedBy = Array.from(current);
-    await supabase
+
+    const { data: updatedRows, error: updateError } = await supabase
       .from('posts')
       .update({
         liked_by: likedBy,
         likes_count: likedBy.length,
         updated_at: new Date().toISOString(),
       })
-      .eq('id', postId);
-    emitDbChange('posts', { id: postId });
-  } catch {}
+      .eq('id', data.id)
+      .select('id, liked_by, likes_count');
+
+    if (updateError) {
+      logDbFailure('posts', 'update:liked_by', updateError);
+      return {
+        ok: false,
+        error: { code: updateError.code, message: updateError.message },
+      };
+    }
+
+    if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+      const rlsErr = {
+        code: 'RLS_NO_ROWS',
+        message: 'Like update did not affect any rows (check RLS or session).',
+        status: 403,
+      };
+      logDbFailure('posts', 'update:liked_by', rlsErr, 403);
+      return { ok: false, error: rlsErr };
+    }
+
+    const persisted = updatedRows[0];
+    const persistedLikedBy = Array.isArray(persisted.liked_by) ? persisted.liked_by : likedBy;
+    const persistedLikesCount = Number(persisted.likes_count ?? persistedLikedBy.length);
+
+    emitDbChange('posts', { id: data.id });
+    return { ok: true, likedBy: persistedLikedBy, likesCount: persistedLikesCount };
+  } catch (err: any) {
+    logDbFailure('posts', 'toggleLike', err);
+    return { ok: false, error: { code: err?.code, message: err?.message || 'Failed to update like' } };
+  }
 }
 
 export async function incrementViewCount(
@@ -1335,16 +1481,20 @@ export async function incrementViewCount(
 export async function addComment(postId: string, comment: Comment): Promise<void> {
   if (!supabase || !cachedAuthUser || !postId) return;
   try {
-    const { data } = await supabase
+    const { data, error: selectErr } = await supabase
       .from('posts')
       .select('comments')
       .eq('id', postId)
       .maybeSingle();
+    if (selectErr) {
+      logDbFailure('posts', 'select:comments', selectErr);
+      return;
+    }
     const list: Comment[] = Array.isArray(data?.comments) ? [...data.comments] : [];
     if (!list.some((c) => c.id === comment.id)) {
       list.push(comment);
     }
-    await supabase
+    const { error: updateErr } = await supabase
       .from('posts')
       .update({
         comments: list,
@@ -1352,8 +1502,11 @@ export async function addComment(postId: string, comment: Comment): Promise<void
         updated_at: new Date().toISOString(),
       })
       .eq('id', postId);
-    emitDbChange('posts', { id: postId });
-  } catch {}
+    if (updateErr) logDbFailure('posts', 'update:comments', updateErr);
+    else emitDbChange('posts', { id: postId });
+  } catch (err) {
+    logDbFailure('posts', 'addComment', err);
+  }
 }
 
 export async function deletePost(
@@ -1363,50 +1516,130 @@ export async function deletePost(
 ): Promise<void> {
   if (!supabase || !postId) return;
   try {
-    await supabase.from('posts').delete().eq('id', postId);
-    emitDbChange('posts', { id: postId });
-  } catch {}
+    const { error } = await supabase.from('posts').delete().eq('id', postId);
+    if (error) logDbFailure('posts', 'delete', error);
+    else emitDbChange('posts', { id: postId });
+  } catch (err) {
+    logDbFailure('posts', 'delete', err);
+  }
 }
 
 // ==============================================================================
 // FOLLOWS / FOLLOWERS / FOLLOWING (SUPABASE POSTGRES)
 // ==============================================================================
-async function resolveUserId(identifier?: string): Promise<string> {
-  if (!supabase || !identifier) return '';
-  const clean = identifier.replace(/^@/, '').trim();
-  const { data: direct } = await supabase.from('users').select('id').eq('id', clean).maybeSingle();
-  if (direct?.id) return direct.id;
-  const { data: byUname } = await supabase
-    .from('users')
-    .select('id')
-    .ilike('username', clean)
-    .maybeSingle();
-  return byUname?.id || clean;
+async function resolveUserId(
+  identifier?: string,
+  fallbackUsername?: string
+): Promise<string> {
+  if (!supabase) return '';
+  const clean = (identifier || '').replace(/^@/, '').trim();
+  if (clean) {
+    const { data: direct, error: directErr } = await supabase
+      .from('users')
+      .select('id')
+      .eq('id', clean)
+      .maybeSingle();
+    if (directErr) logDbFailure('users', 'resolveUserId:by_id', directErr);
+    if (direct?.id) return direct.id;
+
+    const { data: byUname, error: unameErr } = await supabase
+      .from('users')
+      .select('id')
+      .ilike('username', clean)
+      .maybeSingle();
+    if (unameErr) logDbFailure('users', 'resolveUserId:by_username', unameErr);
+    if (byUname?.id) return byUname.id;
+  }
+
+  const cleanFallback = (fallbackUsername || '').replace(/^@/, '').trim();
+  if (cleanFallback && cleanFallback !== clean) {
+    const { data: byFallback, error: fbErr } = await supabase
+      .from('users')
+      .select('id')
+      .ilike('username', cleanFallback)
+      .maybeSingle();
+    if (fbErr) logDbFailure('users', 'resolveUserId:by_fallback', fbErr);
+    if (byFallback?.id) return byFallback.id;
+  }
+  return '';
 }
 
 async function syncFollowCounts(followerId: string, targetId: string) {
   if (!supabase) return;
-  const [{ count: followingCount }, { count: followersCount }] = await Promise.all([
-    supabase
-      .from('follows')
-      .select('*', { count: 'exact', head: true })
-      .eq('follower_id', followerId),
-    supabase
-      .from('follows')
-      .select('*', { count: 'exact', head: true })
-      .eq('following_id', targetId),
-  ]);
+  try {
+    const [{ count: followingCount, error: followingErr }, { count: followersCount, error: followersErr }] =
+      await Promise.all([
+        supabase
+          .from('follows')
+          .select('*', { count: 'exact', head: true })
+          .eq('follower_id', followerId),
+        supabase
+          .from('follows')
+          .select('*', { count: 'exact', head: true })
+          .eq('following_id', targetId),
+      ]);
 
-  await Promise.all([
-    supabase
-      .from('users')
-      .update({ following_count: followingCount || 0, updated_at: new Date().toISOString() })
-      .eq('id', followerId),
-    supabase
-      .from('users')
-      .update({ followers_count: followersCount || 0, updated_at: new Date().toISOString() })
-      .eq('id', targetId),
-  ]);
+    if (followingErr) logDbFailure('follows', 'count:following', followingErr);
+    if (followersErr) logDbFailure('follows', 'count:followers', followersErr);
+
+    // Update the authenticated user's own following_count (allowed by RLS auth.uid() = id)
+    if (!followingErr) {
+      const { error: selfUpdateErr } = await supabase
+        .from('users')
+        .update({ following_count: followingCount || 0, updated_at: new Date().toISOString() })
+        .eq('id', followerId);
+      if (selfUpdateErr) logDbFailure('users', 'update:following_count', selfUpdateErr);
+    }
+
+    // Attempt target followers_count sync non-fatally (RLS may restrict updating another user's row)
+    if (!followersErr && targetId && targetId !== followerId) {
+      const { error: targetUpdateErr } = await supabase
+        .from('users')
+        .update({ followers_count: followersCount || 0, updated_at: new Date().toISOString() })
+        .eq('id', targetId);
+      if (targetUpdateErr) {
+        recordDebugError(
+          'db',
+          targetUpdateErr,
+          'table:users (update:followers_count non-fatal)',
+          targetUpdateErr.code
+        );
+      }
+    }
+  } catch (err) {
+    logDbFailure('users', 'syncFollowCounts', err);
+  }
+}
+
+function updateLocalFollowCache(
+  userId: string,
+  targetUsername: string,
+  targetUserId: string | undefined,
+  isFollowing: boolean
+): void {
+  try {
+    const cleanTarget = (targetUsername || '').replace(/^@/, '').trim();
+    const apply = (map: Record<string, boolean>) => {
+      if (cleanTarget) {
+        map[cleanTarget] = isFollowing;
+        map[`@${cleanTarget}`] = isFollowing;
+        map[cleanTarget.toLowerCase()] = isFollowing;
+        map[`@${cleanTarget.toLowerCase()}`] = isFollowing;
+      }
+      if (targetUserId) map[targetUserId] = isFollowing;
+    };
+
+    const localKey = `ig_following_${userId}`;
+    const raw = localStorage.getItem(localKey);
+    const map = raw ? JSON.parse(raw) : {};
+    apply(map);
+    localStorage.setItem(localKey, JSON.stringify(map));
+
+    const globalRaw = localStorage.getItem('ig_followed_users');
+    const globalMap = globalRaw ? JSON.parse(globalRaw) : {};
+    apply(globalMap);
+    localStorage.setItem('ig_followed_users', JSON.stringify(globalMap));
+  } catch {}
 }
 
 export async function toggleFollowUser(
@@ -1416,70 +1649,104 @@ export async function toggleFollowUser(
   targetUserId?: string,
   isFollowing: boolean = true,
   _currentUserInfo?: { name?: string; avatar?: string; bio?: string; isVerified?: boolean }
-): Promise<void> {
-  if (!currentUserId || (!targetUsername && !targetUserId)) return;
+): Promise<DbMutationResult> {
+  if (!supabase) {
+    return { ok: false, error: { code: 'CLIENT_UNAVAILABLE', message: 'Supabase unavailable' } };
+  }
   const cleanTargetUsername = (targetUsername || '').replace(/^@/, '').trim();
+  if (!cleanTargetUsername && !targetUserId) {
+    return { ok: false, error: { code: 'INVALID_TARGET', message: 'Missing target user' } };
+  }
+
+  const authUserId = await getAuthenticatedUserId();
+  if (!authUserId) {
+    const authErr = { code: 'AUTH_REQUIRED', message: 'Please sign in to follow users.' };
+    logDbFailure('follows', 'toggleFollowUser:auth', authErr, 401);
+    return { ok: false, error: authErr };
+  }
+  if (currentUserId && currentUserId !== authUserId) {
+    console.warn('[Supabase] toggleFollowUser using authenticated session user ID over caller ID');
+  }
 
   try {
-    const localKey = `ig_following_${currentUserId}`;
-    const raw = localStorage.getItem(localKey);
-    const map = raw ? JSON.parse(raw) : {};
-    if (cleanTargetUsername) {
-      map[cleanTargetUsername] = isFollowing;
-      map[`@${cleanTargetUsername}`] = isFollowing;
-      map[cleanTargetUsername.toLowerCase()] = isFollowing;
+    const resolvedTarget = await resolveUserId(targetUserId, cleanTargetUsername);
+    if (!resolvedTarget) {
+      const notFoundErr = {
+        code: 'USER_NOT_FOUND',
+        message: `Target user not found in Supabase (${targetUserId || cleanTargetUsername})`,
+        status: 404,
+      };
+      logDbFailure('follows', 'resolveUserId', notFoundErr, 404);
+      return { ok: false, error: notFoundErr };
     }
-    if (targetUserId) map[targetUserId] = isFollowing;
-    localStorage.setItem(localKey, JSON.stringify(map));
-
-    const globalRaw = localStorage.getItem('ig_followed_users');
-    const globalMap = globalRaw ? JSON.parse(globalRaw) : {};
-    if (cleanTargetUsername) {
-      globalMap[cleanTargetUsername] = isFollowing;
-      globalMap[`@${cleanTargetUsername}`] = isFollowing;
-      globalMap[cleanTargetUsername.toLowerCase()] = isFollowing;
+    if (resolvedTarget === authUserId) {
+      return { ok: false, error: { code: 'SELF_FOLLOW', message: 'You cannot follow yourself.' } };
     }
-    if (targetUserId) globalMap[targetUserId] = isFollowing;
-    localStorage.setItem('ig_followed_users', JSON.stringify(globalMap));
-  } catch {}
-
-  if (!supabase) return;
-  try {
-    const resolvedTarget = await resolveUserId(targetUserId || cleanTargetUsername);
-    if (!resolvedTarget || resolvedTarget === currentUserId) return;
 
     if (isFollowing) {
-      await supabase
+      const { error } = await supabase
         .from('follows')
         .upsert(
-          { follower_id: currentUserId, following_id: resolvedTarget },
+          { follower_id: authUserId, following_id: resolvedTarget },
           { onConflict: 'follower_id,following_id' }
         );
+      if (error) {
+        logDbFailure('follows', 'upsert', error);
+        return { ok: false, error: { code: error.code, message: error.message } };
+      }
     } else {
-      await supabase
+      const { error } = await supabase
         .from('follows')
         .delete()
-        .eq('follower_id', currentUserId)
+        .eq('follower_id', authUserId)
         .eq('following_id', resolvedTarget);
+      if (error) {
+        logDbFailure('follows', 'delete', error);
+        return { ok: false, error: { code: error.code, message: error.message } };
+      }
     }
 
-    await syncFollowCounts(currentUserId, resolvedTarget);
-    emitDbChange('follows', { targetUserId: resolvedTarget, targetUsername: cleanTargetUsername, isFollowing });
-  } catch (err) {
-    console.warn('[Supabase] toggleFollowUser notice:', err);
+    // Only persist to localStorage cache after Supabase confirms the write succeeded
+    updateLocalFollowCache(authUserId, cleanTargetUsername, resolvedTarget, isFollowing);
+    if (targetUserId && targetUserId !== resolvedTarget) {
+      updateLocalFollowCache(authUserId, cleanTargetUsername, targetUserId, isFollowing);
+    }
+
+    // Non-fatal follow count sync (never fails a succeeded follow/unfollow)
+    syncFollowCounts(authUserId, resolvedTarget).catch(() => {});
+    emitDbChange('follows', {
+      targetUserId: resolvedTarget,
+      targetUsername: cleanTargetUsername,
+      isFollowing,
+    });
+    return { ok: true, targetUserId: resolvedTarget };
+  } catch (err: any) {
+    logDbFailure('follows', isFollowing ? 'upsert' : 'delete', err);
+    return {
+      ok: false,
+      error: { code: err?.code, message: err?.message || 'Follow request failed' },
+    };
   }
 }
 
 export async function loadFollowedUsers(userId: string): Promise<string[]> {
   if (!supabase || !userId) return [];
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('follows')
       .select('following_id')
       .eq('follower_id', userId);
+    if (error) {
+      logDbFailure('follows', 'select:followed_users', error);
+      return [];
+    }
     const ids = (data || []).map((r: any) => String(r.following_id));
     if (ids.length === 0) return [];
-    const { data: userRows } = await supabase.from('users').select('id, username').in('id', ids);
+    const { data: userRows, error: usersErr } = await supabase
+      .from('users')
+      .select('id, username')
+      .in('id', ids);
+    if (usersErr) logDbFailure('users', 'select:followed_usernames', usersErr);
     const keys = new Set<string>(ids);
     for (const row of userRows || []) {
       if (row.username) {
@@ -1488,7 +1755,8 @@ export async function loadFollowedUsers(userId: string): Promise<string[]> {
       }
     }
     return Array.from(keys);
-  } catch {
+  } catch (err) {
+    logDbFailure('follows', 'select:followed_users', err);
     return [];
   }
 }
@@ -1496,17 +1764,29 @@ export async function loadFollowedUsers(userId: string): Promise<string[]> {
 export async function loadFollowersList(userId: string, username?: string): Promise<User[]> {
   if (!supabase) return [];
   try {
-    const resolved = await resolveUserId(userId || username);
+    const resolved = await resolveUserId(userId, username);
     if (!resolved) return [];
-    const { data: edges } = await supabase
+    const { data: edges, error: edgeErr } = await supabase
       .from('follows')
       .select('follower_id')
       .eq('following_id', resolved);
+    if (edgeErr) {
+      logDbFailure('follows', 'select:followers', edgeErr);
+      return [];
+    }
     const ids = (edges || []).map((e: any) => String(e.follower_id));
     if (ids.length === 0) return [];
-    const { data: usersData } = await supabase.from('users').select('*').in('id', ids);
+    const { data: usersData, error: usersErr } = await supabase
+      .from('users')
+      .select('*')
+      .in('id', ids);
+    if (usersErr) {
+      logDbFailure('users', 'select:followers_profiles', usersErr);
+      return [];
+    }
     return (usersData || []).map(mapUserRow);
-  } catch {
+  } catch (err) {
+    logDbFailure('follows', 'select:followers', err);
     return [];
   }
 }
@@ -1514,17 +1794,29 @@ export async function loadFollowersList(userId: string, username?: string): Prom
 export async function loadFollowingList(userId: string, username?: string): Promise<User[]> {
   if (!supabase) return [];
   try {
-    const resolved = await resolveUserId(userId || username);
+    const resolved = await resolveUserId(userId, username);
     if (!resolved) return [];
-    const { data: edges } = await supabase
+    const { data: edges, error: edgeErr } = await supabase
       .from('follows')
       .select('following_id')
       .eq('follower_id', resolved);
+    if (edgeErr) {
+      logDbFailure('follows', 'select:following', edgeErr);
+      return [];
+    }
     const ids = (edges || []).map((e: any) => String(e.following_id));
     if (ids.length === 0) return [];
-    const { data: usersData } = await supabase.from('users').select('*').in('id', ids);
+    const { data: usersData, error: usersErr } = await supabase
+      .from('users')
+      .select('*')
+      .in('id', ids);
+    if (usersErr) {
+      logDbFailure('users', 'select:following_profiles', usersErr);
+      return [];
+    }
     return (usersData || []).map(mapUserRow);
-  } catch {
+  } catch (err) {
+    logDbFailure('follows', 'select:following', err);
     return [];
   }
 }
@@ -1542,7 +1834,8 @@ export function subscribeToFollowersList(
   runFetch();
   const offFollows = onDbChange('follows', runFetch);
   const offUsers = onDbChange('users', runFetch);
-  const offRealtime = subscribeToTableChanges(`public:followers-${userId}`, 'follows', runFetch);
+  const channelKey = `public:followers-${(userId || username || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const offRealtime = subscribeToTableChanges(channelKey, 'follows', runFetch);
 
   return () => {
     cancelled = true;
@@ -1565,7 +1858,8 @@ export function subscribeToFollowingList(
   runFetch();
   const offFollows = onDbChange('follows', runFetch);
   const offUsers = onDbChange('users', runFetch);
-  const offRealtime = subscribeToTableChanges(`public:following-${userId}`, 'follows', runFetch);
+  const channelKey = `public:following-${(userId || username || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const offRealtime = subscribeToTableChanges(channelKey, 'follows', runFetch);
 
   return () => {
     cancelled = true;

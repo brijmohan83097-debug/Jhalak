@@ -117,6 +117,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    setFollowersList([]);
+    setFollowingList([]);
+    setLocalFollowedMap({});
     setHasLoadedFollowers(false);
     setHasLoadedFollowing(false);
 
@@ -213,6 +216,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    if (onToggleFollow) {
+      // Delegate to parent App.tsx so rollback & Supabase persistence stay in one source of truth
+      onToggleFollow(targetUser.username, targetUser.id);
+      return;
+    }
+
+    if (!currentUser?.id) return;
+
+    const prevFollowingListSnapshot = followingList;
+    const prevLocalMapSnapshot = { ...localFollowedMap };
+
     setLocalFollowedMap((prev) => ({
       ...prev,
       [targetUser.username]: nextFollowing,
@@ -220,7 +234,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ...(targetUser.id ? { [targetUser.id]: nextFollowing } : {}),
     }));
 
-    // Optimistically sync own profile's followingList so Following (N) and list stay identical immediately
     if (isOwnProfile) {
       setFollowingList((prev) => {
         const matchesTarget = (u: User) => {
@@ -235,26 +248,37 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       });
     }
 
-    if (onToggleFollow) {
-      onToggleFollow(targetUser.username, targetUser.id);
-    } else if (currentUser?.id) {
-      toggleFollowUserInFirestore(
-        currentUser.id,
-        currentUser.username || 'creator',
-        targetUser.username,
-        targetUser.id,
-        nextFollowing,
-        {
-          name: currentUser.name,
-          avatar: currentUser.avatar,
-          bio: currentUser.bio,
-          isVerified: currentUser.isVerified,
+    toggleFollowUserInFirestore(
+      currentUser.id,
+      currentUser.username || 'creator',
+      targetUser.username,
+      targetUser.id,
+      nextFollowing,
+      {
+        name: currentUser.name,
+        avatar: currentUser.avatar,
+        bio: currentUser.bio,
+        isVerified: currentUser.isVerified,
+      }
+    )
+      .then((res) => {
+        if (res && res.ok) {
+          setToastMsg(nextFollowing ? `Following @${clean}` : `Unfollowed @${clean}`);
+          setTimeout(() => setToastMsg(null), 2500);
+          return;
         }
-      ).catch(() => {});
-    }
-
-    setToastMsg(nextFollowing ? `Following @${clean}` : `Unfollowed @${clean}`);
-    setTimeout(() => setToastMsg(null), 2500);
+        // Roll back cleanly only if DB request fails
+        setLocalFollowedMap(prevLocalMapSnapshot);
+        if (isOwnProfile) setFollowingList(prevFollowingListSnapshot);
+        setToastMsg(res?.error?.message || 'Could not update follow status.');
+        setTimeout(() => setToastMsg(null), 2800);
+      })
+      .catch(() => {
+        setLocalFollowedMap(prevLocalMapSnapshot);
+        if (isOwnProfile) setFollowingList(prevFollowingListSnapshot);
+        setToastMsg('Network error while updating follow status.');
+        setTimeout(() => setToastMsg(null), 2800);
+      });
   };
 
   const handleViewUserFromList = (targetUser: User) => {
@@ -266,15 +290,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [highlights, setHighlights] = useState<any[]>(() => {
     try {
-      const userKey = user?.id ? `ig_profile_highlights_${user.id}` : 'ig_profile_highlights';
-      const saved = localStorage.getItem(userKey);
+      if (!user?.id) return [];
+      const saved = localStorage.getItem(`ig_profile_highlights_${user.id}`);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-      const fallback = localStorage.getItem('ig_profile_highlights');
-      if (fallback) {
-        const parsed = JSON.parse(fallback);
         if (Array.isArray(parsed)) return parsed;
       }
       return [];
@@ -302,15 +321,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }, [user?.id]);
   const [firestoreUserPosts, setFirestoreUserPosts] = useState<Post[]>([]);
 
-  // Load and keep Firestore posts permanently synced for this profile
+  // Load and keep Supabase posts strictly synced for this profile (never show previous user's stale posts)
   useEffect(() => {
+    setFirestoreUserPosts([]);
     if (!user?.id && !user?.username) return;
     let isMounted = true;
     const fetchUserPosts = () => {
-      loadUserPostsFromFirestore(user.id, user.email, user.username)
+      const strictById = !isOwnProfile && Boolean(user.id);
+      loadUserPostsFromFirestore(
+        user.id,
+        isOwnProfile ? user.email : undefined,
+        user.username,
+        { strictById }
+      )
         .then((posts) => {
           if (isMounted && Array.isArray(posts)) {
-            setFirestoreUserPosts(posts.filter((p) => p && p.id && !moderationService.isPermanentlyDeleted(p.id)));
+            setFirestoreUserPosts(
+              posts.filter((p) => {
+                if (!p || !p.id || moderationService.isPermanentlyDeleted(p.id)) return false;
+                if (!isOwnProfile && (p.privacy === 'private' || p.isPrivate)) return false;
+                return true;
+              })
+            );
           }
         })
         .catch(() => {});
@@ -329,7 +361,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       window.removeEventListener('jhalak:refresh_feed', handleGlobalRefresh);
       window.removeEventListener('jhalak:new_post_created', handleGlobalRefresh);
     };
-  }, [user?.id, user?.username, user?.email]);
+  }, [user?.id, user?.username, user?.email, isOwnProfile]);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -338,45 +370,44 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [postToDeleteConfirm, setPostToDeleteConfirm] = useState<Post | null>(null);
 
+  const activeAuthUid = (currentUser?.id || auth.currentUser?.uid || '').trim().toLowerCase();
+  const profileUserIdLower = (user?.id || '').trim().toLowerCase();
   const canManageOwnProfile = Boolean(
     isOwnProfile &&
-      isSameUserProfile(
-        user,
-        currentUser || user,
-        auth.currentUser?.uid,
-        auth.currentUser?.email
-      )
+      activeAuthUid &&
+      profileUserIdLower &&
+      activeAuthUid === profileUserIdLower &&
+      isSameUserProfile(user, currentUser, auth.currentUser?.uid, auth.currentUser?.email)
   );
 
-  // Helper to determine if a post belongs strictly to current profile user
+  // Helper to determine if a post belongs strictly to the target profile user (never falls back to currentUser)
   const isMatchingUser = React.useCallback((p: any): boolean => {
     if (!p || typeof p !== 'object' || !p.id) return false;
-    const targetUserId = (isOwnProfile ? (currentUser?.id || user?.id) : user?.id || '').trim().toLowerCase();
-    const targetUsername = (isOwnProfile ? (currentUser?.username || user?.username) : user?.username || '').replace(/^@/, '').trim().toLowerCase();
-    const targetEmail = (isOwnProfile ? (currentUser?.email || user?.email) : user?.email || '').trim().toLowerCase();
+    const targetUserId = (user?.id || '').trim().toLowerCase();
+    const targetUsername = (user?.username || '').replace(/^@/, '').trim().toLowerCase();
+    const targetEmail = canManageOwnProfile ? (user?.email || '').trim().toLowerCase() : '';
 
     const postUserId = (p.userId || p.authorId || p.creatorId || '').trim().toLowerCase();
     const postUsername = (p.username || '').replace(/^@/, '').trim().toLowerCase();
     const postEmail = (p.userEmail || p.email || '').trim().toLowerCase();
 
     if (targetUserId && postUserId) {
-      if (targetUserId === postUserId) return true;
-      if (targetEmail && postEmail && targetEmail === postEmail) return true;
-      return false;
+      return targetUserId === postUserId;
     }
-    if (targetEmail && postEmail) {
+    if (canManageOwnProfile && targetEmail && postEmail) {
       return targetEmail === postEmail;
     }
     if (targetUsername && postUsername && !postUserId) {
       return targetUsername === postUsername;
     }
     return false;
-  }, [isOwnProfile, currentUser?.id, currentUser?.username, currentUser?.email, user?.id, user?.username, user?.email]);
+  }, [canManageOwnProfile, user?.id, user?.username, user?.email]);
 
-  // Load and display this profile user's uploaded posts (strictly filtered by current user)
+  // Load and display strictly this target profile user's posts/reels
   const resolvedUserPosts = React.useMemo(() => {
-    const targetUserId = (isOwnProfile ? (currentUser?.id || user?.id) : user?.id || '').trim();
-    if (!targetUserId) return [];
+    const targetUserId = (user?.id || '').trim();
+    const targetUsername = (user?.username || '').trim();
+    if (!targetUserId && !targetUsername) return [];
     const postMap = new Map<string, Post>();
 
     const getCanonicalId = (id?: string) => String(id || '').replace(/^(?:reel|post)-/i, '').trim();
@@ -387,49 +418,45 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     };
 
     const addIfMatching = (p: any) => {
-      if (p && p.id && isMatchingUser(p) && !moderationService.isPermanentlyDeleted(p.id)) {
-        const key = getCanonicalId(p.id) || p.id;
-        const existing = postMap.get(key);
-        if (!existing || (!hasPermanentUrl(existing) && hasPermanentUrl(p))) {
-          postMap.set(key, p);
-        }
+      if (!p || !p.id || !isMatchingUser(p) || moderationService.isPermanentlyDeleted(p.id)) return;
+      if (!canManageOwnProfile && (p.privacy === 'private' || p.isPrivate)) return;
+      const key = getCanonicalId(p.id) || p.id;
+      const existing = postMap.get(key);
+      if (!existing || (!hasPermanentUrl(existing) && hasPermanentUrl(p))) {
+        postMap.set(key, p);
       }
     };
 
-    // 1. Prefer fresh Firestore remote posts first so permanent URLs win over stale local cache
+    // 1. Prefer fresh Supabase remote posts for the target user
     (firestoreUserPosts || []).forEach(addIfMatching);
 
-    // 2. Posts from props that match this user strictly
+    // 2. Posts from props that strictly match the target user
     (userPosts || []).forEach(addIfMatching);
 
-    // 3. Posts directly attached to profile user object
+    // 3. Posts directly attached to target profile user object
     (user.userPosts || user.posts || []).forEach(addIfMatching);
 
-    // 4. Check user-specific localStorage key
-    try {
-      const userPostsKey = `ig_user_posts_${targetUserId}`;
-      const raw = localStorage.getItem(userPostsKey);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          parsed.forEach(addIfMatching);
+    // 4. Local cache fallback ONLY on the logged-in user's own profile (never leak local uploads onto another user's profile)
+    if (canManageOwnProfile && targetUserId) {
+      try {
+        const raw = localStorage.getItem(`ig_user_posts_${targetUserId}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) parsed.forEach(addIfMatching);
         }
-      }
-    } catch {}
+      } catch {}
 
-    // 5. Global uploaded posts strictly matching target user ID
-    try {
-      const rawAll = localStorage.getItem('jhalak_uploaded_posts_v1');
-      if (rawAll) {
-        const parsedAll = JSON.parse(rawAll);
-        if (Array.isArray(parsedAll)) {
-          parsedAll.forEach(addIfMatching);
+      try {
+        const rawAll = localStorage.getItem('jhalak_uploaded_posts_v1');
+        if (rawAll) {
+          const parsedAll = JSON.parse(rawAll);
+          if (Array.isArray(parsedAll)) parsedAll.forEach(addIfMatching);
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     return Array.from(postMap.values());
-  }, [userPosts, user, currentUser, isOwnProfile, firestoreUserPosts, isMatchingUser]);
+  }, [userPosts, user, canManageOwnProfile, firestoreUserPosts, isMatchingUser]);
 
   const [deletedPostIds, setDeletedPostIds] = useState<string[]>([]);
 
@@ -681,7 +708,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       )}
 
       {/* Guest Mode Banner (only for own profile) */}
-      {isOwnProfile && !user?.email && !user?.isGoogleAuth && onOpenGoogleLogin && (
+      {canManageOwnProfile && !user?.email && !user?.isGoogleAuth && onOpenGoogleLogin && (
         <div
           id="profile-guest-banner"
           className="mb-6 p-4 rounded-2xl bg-gradient-to-r from-amber-500/10 via-rose-500/10 to-fuchsia-600/10 border border-amber-500/20 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left"
@@ -714,9 +741,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         {/* Avatar with gradient border */}
         <div className="relative mx-auto md:mx-0 flex-shrink-0">
           <div
-            onClick={onOpenStoryModal}
-            className="p-[3px] rounded-full bg-gradient-to-tr from-amber-500 via-rose-500 to-fuchsia-600 cursor-pointer hover:scale-105 transition"
-            title="View user story"
+            onClick={canManageOwnProfile ? onOpenStoryModal : undefined}
+            className={`p-[3px] rounded-full bg-gradient-to-tr from-amber-500 via-rose-500 to-fuchsia-600 transition ${
+              canManageOwnProfile ? 'cursor-pointer hover:scale-105' : ''
+            }`}
+            title={canManageOwnProfile ? 'View user story' : user?.username || 'Profile'}
           >
             <div className="bg-white dark:bg-black p-[3px] rounded-full">
               <img
@@ -726,7 +755,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               />
             </div>
           </div>
-          {isOwnProfile && (
+          {canManageOwnProfile && (
             <button
               onClick={onOpenEditProfile}
               title="Change profile photo"
@@ -747,7 +776,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 {user?.isVerified && (
                   <BadgeCheck className="w-5 h-5 text-sky-500 fill-sky-500" />
                 )}
-                {isOwnProfile && isSuperAdmin(user) && (
+                {canManageOwnProfile && isSuperAdmin(user) && (
                   <span className="text-[10px] uppercase font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-black shadow-xs tracking-wider">
                     Super Admin
                   </span>
@@ -762,21 +791,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <button
                   id={`profile-follow-btn-${user?.username}`}
                   onClick={() => {
-                    const nextFollow = !isActuallyFollowing;
-                    if (!isOwnProfile && currentUser?.id) {
-                      const selfClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
-                      setFollowersList((prev) => {
-                        const matchesSelf = (u: User) => {
-                          const uClean = (u.username || '').replace(/^@/, '').toLowerCase().trim();
-                          return (selfClean && uClean === selfClean) || (currentUser.id && u.id === currentUser.id);
-                        };
-                        if (nextFollow) {
-                          if (prev.some(matchesSelf)) return prev;
-                          return [currentUser, ...prev];
-                        }
-                        return prev.filter((u) => !matchesSelf(u));
-                      });
-                    }
                     if (onToggleFollow) onToggleFollow(user.username, user.id);
                   }}
                   className={`px-5 py-2 rounded-xl text-xs sm:text-sm font-bold transition active:scale-95 cursor-pointer shadow-sm flex items-center gap-1.5 ${
@@ -959,13 +973,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       </div>
 
       {/* Story Highlights */}
-      {(isOwnProfile || (highlights && highlights.length > 0)) && (
+      {(canManageOwnProfile || (highlights && highlights.length > 0)) && (
         <div className="flex items-center gap-4 overflow-x-auto no-scrollbar pb-6 border-b border-neutral-200 dark:border-neutral-800/80 mb-4">
           {(highlights || []).map((hl) => (
             <div
               key={hl.id}
-              onClick={onOpenStoryModal}
-              className="flex flex-col items-center gap-1 flex-shrink-0 cursor-pointer group"
+              onClick={canManageOwnProfile ? onOpenStoryModal : undefined}
+              className={`flex flex-col items-center gap-1 flex-shrink-0 group ${canManageOwnProfile ? 'cursor-pointer' : ''}`}
             >
               <div className="w-16 h-16 rounded-full p-[2px] border border-neutral-300 dark:border-neutral-700 group-hover:scale-105 transition">
                 <img
@@ -981,7 +995,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           ))}
 
           {/* Add Highlight (Own Profile Only) */}
-          {isOwnProfile && (
+          {canManageOwnProfile && (
             <div
               onClick={handleAddHighlight}
               className="flex flex-col items-center gap-1 flex-shrink-0 cursor-pointer group"
@@ -1025,7 +1039,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <span>Videos Folder ({videoPosts.length})</span>
         </button>
 
-        {isOwnProfile && (
+        {canManageOwnProfile && (
           <button
             id="profile-tab-saved"
             onClick={() => setActiveTab('saved')}
@@ -1040,7 +1054,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </button>
         )}
 
-        {isOwnProfile && (
+        {canManageOwnProfile && (
           <button
             id="profile-tab-tagged"
             onClick={() => setActiveTab('tagged')}
@@ -1080,7 +1094,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               ? 'Uploaded video reels will appear in this folder.'
               : activeTab === 'saved'
               ? 'Save photos and videos that you want to see again. Only you can see what you have saved.'
-              : 'Share your first photo or video reel to see it on your profile.'}
+              : canManageOwnProfile
+              ? 'Share your first photo or video reel to see it on your profile.'
+              : 'This creator has not shared any public posts or reels yet.'}
           </p>
         </div>
       ) : (
