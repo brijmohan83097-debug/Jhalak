@@ -14,7 +14,6 @@ import {
   Heart,
   ShieldAlert,
   Bell,
-  ImagePlus,
 } from 'lucide-react';
 import { NavTab, User } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -93,7 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       id="main-desktop-sidebar"
-      className="hidden md:flex flex-col justify-between w-18 xl:w-64 h-screen sticky top-0 border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black p-3 xl:p-4 z-40 transition-colors select-none"
+      className="hidden md:flex flex-col justify-between shrink-0 w-[72px] xl:w-[256px] h-screen sticky top-0 border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black p-3 xl:p-4 z-40 overflow-x-hidden transition-colors select-none"
     >
       <div className="flex flex-col gap-5">
         {/* Jhalak Brand Logo */}
@@ -203,19 +202,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <PlusSquare className="w-6 h-6 mx-auto xl:mx-0 stroke-[1.8] group-hover:scale-105 transition-transform" />
             <span className="hidden xl:inline text-sm font-medium">{t.create}</span>
           </button>
-
-          {/* Photo + Audio to Reel Creator */}
-          {onOpenPhotoToReel && (
-            <button
-              id="sidebar-photo-reel-btn"
-              onClick={onOpenPhotoToReel}
-              className="flex items-center gap-4 p-3 rounded-xl text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition group cursor-pointer"
-              title="Photo + Audio to Reel"
-            >
-              <ImagePlus className="w-6 h-6 mx-auto xl:mx-0 stroke-[1.8] text-rose-500 group-hover:scale-105 transition-transform" />
-              <span className="hidden xl:inline text-sm font-medium">Photo Reel</span>
-            </button>
-          )}
 
           {/* Profile link */}
           <button

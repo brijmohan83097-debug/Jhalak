@@ -100,7 +100,7 @@ export const RightSuggestionsSidebar: React.FC<RightSuggestionsSidebarProps> = (
   return (
     <aside
       id="right-suggestions-sidebar"
-      className="hidden lg:block w-80 pl-8 py-4 text-neutral-900 dark:text-white select-none"
+      className="hidden lg:block shrink-0 w-80 pl-8 py-4 text-neutral-900 dark:text-white select-none"
     >
       {/* Current User Card */}
       <div className="flex items-center justify-between mb-6">

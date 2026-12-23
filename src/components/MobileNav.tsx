@@ -18,7 +18,6 @@ import {
   Film,
   User as UserIcon,
   Bell,
-  ImagePlus,
 } from 'lucide-react';
 import { NavTab, User } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -157,7 +156,7 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
   return (
     <header
       id="mobile-top-header"
-      className="md:hidden sticky top-0 z-40 h-14 bg-white/95 dark:bg-black/95 backdrop-blur-md border-b border-neutral-200/80 dark:border-neutral-800/80 px-2.5 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2 transition-colors select-none"
+      className="md:hidden sticky top-0 z-40 w-full max-w-[100vw] h-14 bg-white/95 dark:bg-black/95 backdrop-blur-md border-b border-neutral-200/80 dark:border-neutral-800/80 px-2.5 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2 overflow-x-clip transition-colors select-none"
     >
       {/* 1. Left side: Square Tiranga 'J' badge logo and "Jhalak Reels: Made in India" branding */}
       <div className="flex items-center flex-shrink-0">
@@ -307,21 +306,7 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
         )}
       </div>
 
-      {/* 3. Photo + Audio to Reel quick creator button */}
-      {onOpenPhotoToReel && (
-        <button
-          id="top-header-photo-reel-btn"
-          type="button"
-          onClick={onOpenPhotoToReel}
-          className="relative flex-shrink-0 p-2 rounded-full text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition active:scale-95 cursor-pointer"
-          aria-label="Create Photo + Audio Reel"
-          title="Photo + Audio to Reel"
-        >
-          <ImagePlus className="w-5 h-5" />
-        </button>
-      )}
-
-      {/* 4. Top Notification Bell icon for new alerts */}
+      {/* 3. Top Notification Bell icon for new alerts */}
       <button
         id="top-header-notifications-btn"
         type="button"
@@ -355,7 +340,7 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
   return (
     <nav
       id="mobile-bottom-navbar"
-      className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white dark:bg-black border-t border-neutral-200 dark:border-neutral-800 py-2 px-4 flex items-center justify-around transition-colors select-none"
+      className="md:hidden fixed bottom-0 left-0 right-0 z-40 w-full max-w-[100vw] h-14 box-border bg-white dark:bg-black border-t border-neutral-200 dark:border-neutral-800 px-4 flex items-center justify-around transition-colors select-none"
     >
       <button
         id="mobile-nav-home"

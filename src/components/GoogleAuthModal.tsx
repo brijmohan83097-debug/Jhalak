@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { X, Shield, Loader2, AlertCircle, ExternalLink } from 'lucide-react';
 import {
   signInWithGoogle,
-  getAuthErrorMessage,
   isEmbeddedPreview,
   getOpenInNewTabUrl,
 } from '../services/supabaseService';
@@ -78,15 +77,12 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
 
     try {
       setIsRedirecting(true);
-      onShowToast?.('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
       await signInWithGoogle();
-    } catch (err: any) {
-      const msg = getAuthErrorMessage(err);
+    } catch {
       setAuthError(null);
       onClearError?.();
       setIsRedirecting(false);
       setIsLoading(false);
-      onShowToast?.(msg);
       onClose();
     }
   };
@@ -189,7 +185,7 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
                     Google Sign-In requires a new browser tab
                   </p>
                   <p className="text-[11px] text-neutral-700 dark:text-amber-100/85 leading-relaxed">
-                    Google blocks sign-in inside embedded preview frames (403). Open Jhalak Reels in a new tab to sign in, or continue as Guest to browse and use the Photo Reel Creator.
+                    Google blocks sign-in inside embedded preview frames (403). Open Jhalak Reels in a new tab to sign in, or continue browsing as Guest.
                   </p>
                 </div>
               </div>

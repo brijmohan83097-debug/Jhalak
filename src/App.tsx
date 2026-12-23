@@ -152,10 +152,13 @@ export default function App() {
   const [isProcessingOAuthCallback, setIsProcessingOAuthCallback] = useState<boolean>(() =>
     hasPendingOAuthCallback()
   );
+  const [isAuthHydrating, setIsAuthHydrating] = useState<boolean>(() =>
+    hasPendingOAuthCallback()
+  );
   const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
-  const shownOAuthCallbackNoticeRef = useRef<boolean>(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [isPhotoToReelOpen, setIsPhotoToReelOpen] = useState(false);
+  const ENABLE_PHOTO_TO_REEL_ENTRY = false;
 
   // First app setup: Creator Niche Selection (shown once, saved permanently)
   const [showNicheSetup, setShowNicheSetup] = useState<boolean>(() => {
@@ -560,7 +563,6 @@ export default function App() {
       !auth.currentUser?.uid
     ) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to follow creators ✨');
       return;
     }
     const cleanTarget = (targetUsername || '').replace(/^@/, '').trim();
@@ -724,7 +726,6 @@ export default function App() {
         }
         if (res?.error?.code === 'AUTH_REQUIRED') {
           setIsGoogleAuthModalOpen(true);
-          showToast('Sign in with Google to follow creators ✨');
           return;
         }
         showToast(res?.error?.message || 'Could not update follow status. Please try again.');
@@ -829,29 +830,22 @@ export default function App() {
     window.addEventListener('pageshow', handlePageShow);
 
     // 2. Complete Supabase Google OAuth /auth/callback PKCE code/hash/session exchange
-    handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect, cancelled }) => {
+    handleOAuthCallback().then(async ({ user: authUser, error }) => {
       if (!isMounted) return;
 
       if (error) {
-        // Always clear stale errors and close the auth modal cleanly back to the normal feed
+        // Always clear stale errors and close the auth modal cleanly back to the normal feed without floating banners
         setGoogleAuthError(null);
         setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
         setIsProcessingOAuthCallback(false);
+        setIsAuthHydrating(false);
 
         if (authSessionResolved || auth.currentUser) {
           return;
         }
 
         setIsGuestMode(true);
-        if (hadPendingRedirect && !shownOAuthCallbackNoticeRef.current) {
-          shownOAuthCallbackNoticeRef.current = true;
-          showToast(
-            cancelled
-              ? 'Google sign-in cancelled.'
-              : getAuthErrorMessage(error)
-          );
-        }
         return;
       }
 
@@ -860,6 +854,7 @@ export default function App() {
         setGoogleAuthError(null);
         setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
+        setIsAuthHydrating(true);
         const realDisplayName = (authUser.displayName || '').trim();
         const email = (authUser.email || '').trim();
         const rawName = realDisplayName || (email ? email.split('@')[0] : 'User');
@@ -904,13 +899,16 @@ export default function App() {
           name: syncedProfile?.name || account.name,
           avatar: syncedProfile?.avatar || account.avatar,
         });
-      } else if (hadPendingRedirect) {
+        setIsAuthHydrating(false);
+      } else {
         setIsGoogleAuthLoading(false);
+        setIsAuthHydrating(false);
       }
       setIsProcessingOAuthCallback(false);
     });
 
     // 3. Subscribe to Supabase Auth state
+    let lastHydratedUid: string | null = null;
     const unsubscribeAuth = subscribeToAuthState(async (fbUser) => {
       if (!isMounted) return;
       if (fbUser) {
@@ -919,7 +917,12 @@ export default function App() {
         setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
         setIsProcessingOAuthCallback(false);
+        const isAccountSwitch = lastHydratedUid !== fbUser.uid;
+        if (isAccountSwitch) {
+          setIsAuthHydrating(true);
+        }
         try {
+          lastHydratedUid = fbUser.uid;
           const profile = await getUserProfile(fbUser.uid, undefined, { strictById: true });
           const realDisplayName = (fbUser.displayName || '').trim();
           const email = (fbUser.email || '').trim();
@@ -1030,7 +1033,12 @@ export default function App() {
           }
         } catch {
           // Handled
+        } finally {
+          if (isMounted) setIsAuthHydrating(false);
         }
+      } else {
+        lastHydratedUid = null;
+        setIsAuthHydrating(false);
       }
     });
 
@@ -1809,7 +1817,6 @@ export default function App() {
   const handleToggleLike = (postId: string) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to like posts ❤️');
       return;
     }
 
@@ -1971,7 +1978,6 @@ export default function App() {
   const handleToggleSave = (postId: string) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to save posts 🔖');
       return;
     }
 
@@ -2042,7 +2048,6 @@ export default function App() {
   ) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to comment on posts 💬');
       return;
     }
 
@@ -2953,7 +2958,6 @@ export default function App() {
     pauseAllMedia();
     if (tab === 'profile' && !isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to view your profile 👤');
       return;
     }
     setCurrentTab(tab);
@@ -3199,7 +3203,6 @@ export default function App() {
   const handleToggleLikeReel = (reelId: string) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to like reels ❤️');
       return;
     }
 
@@ -3338,7 +3341,6 @@ export default function App() {
   const handleToggleSaveReel = (reelId: string) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to save reels 🔖');
       return;
     }
 
@@ -3391,7 +3393,6 @@ export default function App() {
   ) => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to comment on reels 💬');
       return;
     }
 
@@ -3675,7 +3676,6 @@ export default function App() {
       })
       .catch(() => {});
 
-    showToast(isGoogle ? `Welcome, ${updatedUser.name}! Signed in with Google 🎉` : `Welcome, ${updatedUser.name}! Profile created 🎉`);
   };
 
   // Supabase Google OAuth trigger (redirects to clean ${origin}/auth/callback)
@@ -3692,13 +3692,10 @@ export default function App() {
     try {
       await signInWithGoogle();
       redirectedToGoogle = true;
-      showToast('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
-    } catch (err: any) {
-      const msg = getAuthErrorMessage(err);
+    } catch {
       setGoogleAuthError(null);
       setIsGoogleAuthModalOpen(false);
       setIsGuestMode(true);
-      showToast(msg);
     } finally {
       if (!redirectedToGoogle) {
         setIsGoogleAuthLoading(false);
@@ -3724,7 +3721,6 @@ export default function App() {
     setFollowedUsers({});
     setSelectedProfileUser(null);
     setCurrentTab('home');
-    showToast('Signed out. You are now browsing as Guest.');
   };
 
   const handleExploreAsGuest = (guestName?: string) => {
@@ -3761,7 +3757,6 @@ export default function App() {
     } catch {
       // quota handled
     }
-    showToast(`Welcome, ${name}! Exploring Jhalak Reels`);
   };
 
   // Mark Story as seen
@@ -3782,7 +3777,6 @@ export default function App() {
   const handleAddStory = () => {
     if (!isAuthenticated) {
       setIsGoogleAuthModalOpen(true);
-      showToast('Sign in with Google to add stories 📸');
       return;
     }
     setIsCreateStoryModalOpen(true);
@@ -4172,14 +4166,6 @@ export default function App() {
     return (
       <div className={`min-h-screen ${darkMode ? 'dark bg-black text-white' : 'bg-neutral-50 text-neutral-900'}`}>
         {showSplash && <SplashScreen onFinished={() => setShowSplash(false)} />}
-        {toastMessage && (
-          <div
-            id="welcome-toast-notification"
-            className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none"
-          >
-            {toastMessage}
-          </div>
-        )}
         <GoogleWelcomeScreen
           onContinueWithGoogle={handleTriggerGoogleAuth}
           isLoading={isGoogleAuthLoading}
@@ -4233,13 +4219,13 @@ export default function App() {
     );
   }
 
-  if (isProcessingOAuthCallback) {
+  if (isProcessingOAuthCallback || isAuthHydrating) {
     return (
       <div
         id="oauth-callback-loading"
         role="status"
         aria-live="polite"
-        className="min-h-screen bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4"
+        className="min-h-screen w-full overflow-x-clip bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4"
       >
         <JhalakLogo size={56} showGlow />
         <div className="flex items-center gap-2.5 text-sm font-medium text-neutral-300">
@@ -4251,7 +4237,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100 font-sans transition-colors duration-200">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100 font-sans transition-colors duration-200">
       {/* 1.5s Top Upload Progress Bar with Green Checkmark */}
       {topUploadBar && (
         <aside
@@ -4294,15 +4280,15 @@ export default function App() {
       {/* Launch Splash Screen */}
       {showSplash && <SplashScreen onFinished={() => setShowSplash(false)} />}
 
-      {/* Toast Notification */}
+      {/* Non-auth Toast Notification (positioned cleanly below mobile header) */}
       {toastMessage && (
-        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-[150] bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none">
+        <div className="fixed top-16 md:top-5 left-1/2 -translate-x-1/2 z-[150] pointer-events-none bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 px-5 py-2.5 rounded-full text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10 transition transform animate-fade-in select-none">
           {toastMessage}
         </div>
       )}
 
       {/* Main Layout (suspended with display:none when fullscreen camera is open to keep recording 30fps smooth) */}
-      <div className={isCreateModalOpen ? 'hidden' : 'flex w-full min-h-screen'}>
+      <div className={isCreateModalOpen ? 'hidden' : 'flex w-full max-w-[100vw] min-h-screen overflow-x-clip'}>
         {/* Left Sidebar (Desktop & Tablet) */}
         <Sidebar
           currentTab={currentTab}
@@ -4313,7 +4299,7 @@ export default function App() {
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode((d) => !d)}
           onOpenCreateModal={handleOpenCreateModal}
-          onOpenPhotoToReel={() => setIsPhotoToReelOpen(true)}
+          onOpenPhotoToReel={ENABLE_PHOTO_TO_REEL_ENTRY ? () => setIsPhotoToReelOpen(true) : undefined}
           onOpenNotifications={() => {
             setIsNotificationsModalOpen(true);
             setUnreadAlertsCount(0);
@@ -4336,7 +4322,7 @@ export default function App() {
         />
 
         {/* Content Area */}
-        <main className={`flex-1 flex flex-col min-w-0 ${currentTab === 'reels' ? 'h-[100dvh] pb-0 overflow-hidden' : 'pb-28 md:pb-16 scroll-smooth'}`}>
+        <main className={`flex-1 flex flex-col min-w-0 w-full overflow-x-clip ${currentTab === 'reels' ? 'h-[100dvh] pb-0 overflow-hidden' : 'pb-28 md:pb-16 scroll-smooth'}`}>
           {/* Mobile Top Header (only on mobile, hidden on reels for true edge-to-edge full-screen layout) */}
           {currentTab !== 'reels' && (
             <MobileHeader
@@ -4348,7 +4334,7 @@ export default function App() {
               darkMode={darkMode}
               onToggleDarkMode={() => setDarkMode((d) => !d)}
               onOpenCreateModal={handleOpenCreateModal}
-              onOpenPhotoToReel={() => setIsPhotoToReelOpen(true)}
+              onOpenPhotoToReel={ENABLE_PHOTO_TO_REEL_ENTRY ? () => setIsPhotoToReelOpen(true) : undefined}
               onShowNotifications={() => {
                 setIsNotificationsModalOpen(true);
                 setUnreadAlertsCount(0);
@@ -4384,7 +4370,7 @@ export default function App() {
               className="flex justify-center w-full max-w-6xl mx-auto px-0 sm:px-4 py-0 md:py-6 touch-pan-y scroll-smooth overscroll-y-contain"
             >
               {/* Feed Column */}
-              <div className="w-full max-w-[470px] sm:max-w-[540px] flex flex-col">
+              <div className="w-full max-w-[470px] sm:max-w-[540px] shrink-0 flex flex-col">
                 {/* Posts Feed */}
                 <div className="space-y-2">
                   {sortedFeedPosts.length === 0 ? (
@@ -4461,7 +4447,6 @@ export default function App() {
                           onOpenComments={(p) => {
                             if (!isAuthenticated) {
                               setIsGoogleAuthModalOpen(true);
-                              showToast('Sign in with Google to comment 💬');
                               return;
                             }
                             setActiveCommentsPostId(p.id);
@@ -4555,9 +4540,8 @@ export default function App() {
                   onUploadReel={handleOpenCreateModal}
                   onRefreshReels={handleRefreshFeed}
                   isRefreshing={isRefreshingFeed}
-                  onRequireAuth={(action) => {
+                  onRequireAuth={() => {
                     setIsGoogleAuthModalOpen(true);
-                    showToast(`Sign in with Google to ${action === 'like' ? 'like reels ❤️' : action === 'comment' ? 'comment on reels 💬' : 'upload reels 📸'}`);
                   }}
                   currentLanguage={currentLanguage}
                 />
@@ -4684,17 +4668,19 @@ export default function App() {
         />
       )}
 
-      {/* MODAL 2B: Photo + Audio to Reel Creator (no AI images) */}
-      <PhotoToReelModal
-        isOpen={isPhotoToReelOpen}
-        currentUser={currentUser}
-        onClose={() => setIsPhotoToReelOpen(false)}
-        onPostCreated={(newPost, newReel) => {
-          handlePostCreated(newPost, newReel);
-          setIsPhotoToReelOpen(false);
-        }}
-        onShowToast={showToast}
-      />
+      {/* MODAL 2B: Photo + Audio to Reel Creator (disabled via ENABLE_PHOTO_TO_REEL_ENTRY flag) */}
+      {ENABLE_PHOTO_TO_REEL_ENTRY && (
+        <PhotoToReelModal
+          isOpen={isPhotoToReelOpen}
+          currentUser={currentUser}
+          onClose={() => setIsPhotoToReelOpen(false)}
+          onPostCreated={(newPost, newReel) => {
+            handlePostCreated(newPost, newReel);
+            setIsPhotoToReelOpen(false);
+          }}
+          onShowToast={showToast}
+        />
+      )}
 
       {/* MODAL 3: Post Detail View */}
       {selectedPostDetail && (
