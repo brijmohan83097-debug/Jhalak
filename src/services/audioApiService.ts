@@ -16,8 +16,13 @@ export const MAX_CUSTOM_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MIN_CUSTOM_AUDIO_DURATION_SEC = 1;
 export const MAX_CUSTOM_AUDIO_DURATION_SEC = 180; // 3 minutes
 
+export const AUDIO_DEFAULT_FILTER = 'Verified / My Uploads';
+
 export const AUDIO_RIGHTS_CONFIRMATION_TEXT =
   'I confirm I own or have rights/license to use this audio.';
+
+export const AUDIO_UPLOAD_POLICY_NOTE =
+  'Reminder: Do not upload commercial film, music label, or copyrighted DJ tracks. Upload only audio you own or have a valid license to use.';
 
 export interface RealAudioTrack {
   id: string;
@@ -223,9 +228,12 @@ function getCoverForLanguage(language?: string): string {
 }
 
 function matchesTrackCategory(track: RealAudioTrack, category: string): boolean {
-  if (!category || category === 'All') return true;
+  if (!category || category === 'All' || category === AUDIO_DEFAULT_FILTER) return true;
   const catLower = category.toLowerCase();
   if (catLower === 'my audio') return Boolean(track.isCustomUpload);
+  if (catLower === 'verified safe') {
+    return !track.isCustomUpload && track.source === 'Supabase Storage';
+  }
   if (catLower === 'licensed' || catLower === 'original' || catLower === 'royalty-free') {
     return track.isRoyaltyFree;
   }
@@ -280,7 +288,7 @@ export async function fetchVerifiedSupabaseAudioTracks(
  */
 export async function searchRealAudioTracks(
   query: string,
-  category: string = 'All'
+  category: string = AUDIO_DEFAULT_FILTER
 ): Promise<RealAudioTrack[]> {
   const supabaseTracks = await fetchVerifiedSupabaseAudioTracks();
   const combined = [...getSessionAudioTracks(), ...supabaseTracks];

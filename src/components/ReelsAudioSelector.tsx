@@ -22,7 +22,9 @@ import {
   removeSessionAudioTrack,
   subscribeSessionAudioTracks,
   formatAudioDuration,
+  AUDIO_DEFAULT_FILTER,
   AUDIO_RIGHTS_CONFIRMATION_TEXT,
+  AUDIO_UPLOAD_POLICY_NOTE,
 } from '../services/audioApiService';
 import { BhojpuriTrack } from '../data/bhojpuriMusic';
 import { SAMPLE_COVER_ASSETS } from '../data/sampleAudioTracks';
@@ -43,6 +45,7 @@ export interface ReelsAudioSelectorProps {
 }
 
 const AUDIO_CATEGORIES = [
+  AUDIO_DEFAULT_FILTER,
   'All',
   'Hindi',
   'Bhojpuri',
@@ -68,7 +71,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'library' | 'upload'>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const [selectedCategory, setSelectedCategory] = useState<string>(AUDIO_DEFAULT_FILTER);
   const [tracks, setTracks] = useState<RealAudioTrack[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [previewingTrackId, setPreviewingTrackId] = useState<string | null>(null);
@@ -275,6 +278,118 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
   if (!isOpen && !isInline) return null;
 
   const isPreviewingUpload = previewingTrackId === 'pending-upload-preview';
+  const verifiedSafeTracks = tracks.filter(
+    (track) => !track.isCustomUpload && track.source === 'Supabase Storage'
+  );
+  const myAudioTracks = tracks.filter((track) => Boolean(track.isCustomUpload));
+
+  const renderTrackRow = (track: RealAudioTrack) => {
+    const isPlaying = previewingTrackId === track.id;
+    const isSelected =
+      selectedTrackId === track.id ||
+      (currentTrackTitle &&
+        currentTrackTitle.toLowerCase().trim() === track.title.toLowerCase().trim());
+    const displayLang = track.language || track.category;
+
+    return (
+      <div
+        key={track.id}
+        id={`audio-track-${track.id}`}
+        onClick={(e) => handleTogglePlay(track, e)}
+        className={`group flex items-center justify-between p-2 sm:p-2.5 rounded-xl border transition cursor-pointer ${
+          isPlaying
+            ? 'bg-emerald-500/10 dark:bg-neutral-800 border-emerald-500/60 ring-1 ring-emerald-500/35'
+            : isSelected
+            ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-500 shadow-xs'
+            : 'bg-white dark:bg-neutral-800/60 border-neutral-200/80 dark:border-neutral-700/60 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+        }`}
+      >
+        <div className="flex items-center gap-2.5 min-w-0 pr-2">
+          <button
+            type="button"
+            onClick={(e) => handleTogglePlay(track, e)}
+            className="relative w-11 h-11 rounded-xl overflow-hidden flex-shrink-0 border border-neutral-200/60 dark:border-neutral-700 cursor-pointer"
+            title={isPlaying ? 'Pause preview' : 'Play preview'}
+            aria-label={isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
+          >
+            <img
+              src={track.coverUrl}
+              alt={track.title}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+            <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-white">
+              {isPlaying ? (
+                <Pause className="w-4 h-4 fill-white" />
+              ) : (
+                <Play className="w-4 h-4 fill-white ml-0.5" />
+              )}
+            </span>
+          </button>
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h4 className="text-xs sm:text-sm font-bold text-neutral-900 dark:text-white truncate max-w-[160px] sm:max-w-[200px]">
+                {track.title}
+              </h4>
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[9px] font-bold whitespace-nowrap flex-shrink-0">
+                <ShieldCheck className="w-2.5 h-2.5" />
+                Licensed / Original
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+              <span className="truncate">{track.artist}</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-emerald-600 dark:text-emerald-400 font-semibold flex-shrink-0">
+                {displayLang}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums flex-shrink-0">{track.duration}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 flex-shrink-0">
+          {track.isCustomUpload && (
+            <button
+              type="button"
+              onClick={(e) => handleRemoveSessionTrack(track.id, e)}
+              className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-500 hover:bg-neutral-200 dark:hover:bg-neutral-700 cursor-pointer"
+              title="Remove session audio"
+              aria-label={`Remove ${track.title}`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            id={`use-audio-track-${track.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleSelect(track);
+            }}
+            className={`min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-bold transition active:scale-95 cursor-pointer flex items-center gap-1 whitespace-nowrap ${
+              isSelected
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:opacity-95'
+            }`}
+          >
+            {isSelected ? (
+              <>
+                <Check className="w-3.5 h-3.5" />
+                <span>Selected</span>
+              </>
+            ) : (
+              <span>Use audio</span>
+            )}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const showBothSections =
+    selectedCategory === AUDIO_DEFAULT_FILTER || selectedCategory === 'All';
 
   const content = (
     <div
@@ -434,8 +549,8 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
             </div>
           )}
 
-          {/* Track List */}
-          <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 min-h-[160px] max-h-[360px] sm:max-h-[420px]">
+          {/* Track List Grouped into Verified Safe & My Audio */}
+          <div className="flex-1 overflow-y-auto space-y-3 pr-1 min-h-[160px] max-h-[360px] sm:max-h-[420px]">
             {tracks.length === 0 && !isLoading ? (
               <div className="py-8 px-4 text-center text-xs text-neutral-400 space-y-2">
                 <ShieldCheck className="w-8 h-8 text-emerald-500/70 mx-auto" />
@@ -450,16 +565,16 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                   Only Licensed / Original tracks from Supabase Storage and audio you upload in this session are shown.
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  {(searchQuery || selectedCategory !== 'All') && (
+                  {(searchQuery || selectedCategory !== AUDIO_DEFAULT_FILTER) && (
                     <button
                       type="button"
                       onClick={() => {
                         setSearchQuery('');
-                        setSelectedCategory('All');
+                        setSelectedCategory(AUDIO_DEFAULT_FILTER);
                       }}
                       className="px-3 py-1.5 text-xs font-semibold text-neutral-700 dark:text-neutral-200 bg-neutral-200 dark:bg-neutral-800 rounded-lg hover:bg-neutral-300 dark:hover:bg-neutral-700 transition cursor-pointer"
                     >
-                      Show All
+                      Reset Filter
                     </button>
                   )}
                   <button
@@ -473,110 +588,74 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                 </div>
               </div>
             ) : (
-              tracks.map((track) => {
-                const isPlaying = previewingTrackId === track.id;
-                const isSelected =
-                  selectedTrackId === track.id ||
-                  (currentTrackTitle &&
-                    currentTrackTitle.toLowerCase().trim() === track.title.toLowerCase().trim());
-                const displayLang = track.language || track.category;
-
-                return (
-                  <div
-                    key={track.id}
-                    id={`audio-track-${track.id}`}
-                    onClick={(e) => handleTogglePlay(track, e)}
-                    className={`group flex items-center justify-between p-2 sm:p-2.5 rounded-xl border transition cursor-pointer ${
-                      isPlaying
-                        ? 'bg-emerald-500/10 dark:bg-neutral-800 border-emerald-500/60 ring-1 ring-emerald-500/35'
-                        : isSelected
-                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-500 shadow-xs'
-                        : 'bg-white dark:bg-neutral-800/60 border-neutral-200/80 dark:border-neutral-700/60 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0 pr-2">
-                      <button
-                        type="button"
-                        onClick={(e) => handleTogglePlay(track, e)}
-                        className="relative w-11 h-11 rounded-xl overflow-hidden flex-shrink-0 border border-neutral-200/60 dark:border-neutral-700 cursor-pointer"
-                        title={isPlaying ? 'Pause preview' : 'Play preview'}
-                        aria-label={isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
-                      >
-                        <img
-                          src={track.coverUrl}
-                          alt={track.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                        <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-white">
-                          {isPlaying ? (
-                            <Pause className="w-4 h-4 fill-white" />
-                          ) : (
-                            <Play className="w-4 h-4 fill-white ml-0.5" />
-                          )}
+              <>
+                {(verifiedSafeTracks.length > 0 ||
+                  (showBothSections && !isLoading)) && (
+                  <section aria-label="Verified Safe" className="space-y-1.5">
+                    <div className="flex items-center justify-between px-1">
+                      <div className="flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 flex-shrink-0" />
+                        <h4 className="text-[11px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                          Verified Safe
+                        </h4>
+                        <span className="text-[10px] text-neutral-500 dark:text-neutral-400 hidden sm:inline">
+                          Supabase Storage
                         </span>
-                      </button>
-
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <h4 className="text-xs sm:text-sm font-bold text-neutral-900 dark:text-white truncate max-w-[160px] sm:max-w-[200px]">
-                            {track.title}
-                          </h4>
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[9px] font-bold whitespace-nowrap flex-shrink-0">
-                            <ShieldCheck className="w-2.5 h-2.5" />
-                            Licensed / Original
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
-                          <span className="truncate">{track.artist}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold flex-shrink-0">
-                            {displayLang}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums flex-shrink-0">{track.duration}</span>
-                        </div>
                       </div>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        {verifiedSafeTracks.length}
+                      </span>
                     </div>
+                    {verifiedSafeTracks.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {verifiedSafeTracks.map(renderTrackRow)}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400 px-2.5 py-2 rounded-xl border border-dashed border-neutral-200 dark:border-neutral-700/80">
+                        No approved tracks found in Supabase Storage yet.
+                      </p>
+                    )}
+                  </section>
+                )}
 
-                    <div className="flex items-center gap-1 flex-shrink-0">
-                      {track.isCustomUpload && (
+                {(myAudioTracks.length > 0 ||
+                  (showBothSections && !isLoading)) && (
+                  <section aria-label="My Audio" className="space-y-1.5">
+                    <div className="flex items-center justify-between px-1">
+                      <div className="flex items-center gap-1.5">
+                        <Upload className="w-3.5 h-3.5 text-amber-500 flex-shrink-0" />
+                        <h4 className="text-[11px] font-bold uppercase tracking-wide text-amber-700 dark:text-amber-400">
+                          My Audio
+                        </h4>
+                        <span className="text-[10px] text-neutral-500 dark:text-neutral-400 hidden sm:inline">
+                          Uploaded this session
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums">
+                        {myAudioTracks.length}
+                      </span>
+                    </div>
+                    {myAudioTracks.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {myAudioTracks.map(renderTrackRow)}
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-dashed border-neutral-200 dark:border-neutral-700/80">
+                        <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                          No audio uploaded in this session yet.
+                        </span>
                         <button
                           type="button"
-                          onClick={(e) => handleRemoveSessionTrack(track.id, e)}
-                          className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-500 hover:bg-neutral-200 dark:hover:bg-neutral-700 cursor-pointer"
-                          title="Remove session audio"
-                          aria-label={`Remove ${track.title}`}
+                          onClick={() => setActiveTab('upload')}
+                          className="text-[11px] font-bold text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          Upload file
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        id={`use-audio-track-${track.id}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSelect(track);
-                        }}
-                        className={`min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-bold transition active:scale-95 cursor-pointer flex items-center gap-1 whitespace-nowrap ${
-                          isSelected
-                            ? 'bg-emerald-600 text-white shadow-xs'
-                            : 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:opacity-95'
-                        }`}
-                      >
-                        {isSelected ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Selected</span>
-                          </>
-                        ) : (
-                          <span>Use audio</span>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
             )}
           </div>
 
@@ -614,6 +693,14 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
               </p>
             </div>
           </button>
+
+          <p
+            id="audio-upload-policy-note"
+            className="flex items-start gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] leading-snug text-amber-900 dark:text-amber-200"
+          >
+            <AlertCircle className="w-3.5 h-3.5 text-amber-500 flex-shrink-0 mt-0.5" />
+            <span>{AUDIO_UPLOAD_POLICY_NOTE}</span>
+          </p>
 
           {uploadError && (
             <div

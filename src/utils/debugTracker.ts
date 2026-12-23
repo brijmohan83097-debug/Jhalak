@@ -4,6 +4,8 @@ export interface DebugEntry {
   source: 'oauth' | 'fetch' | 'auth' | 'db' | 'storage' | 'runtime';
   status?: number | string;
   code?: string;
+  table?: string;
+  columns?: string;
   message: string;
   endpoint?: string;
   details?: string;
@@ -213,7 +215,8 @@ export function recordDebugError(
   source: DebugEntry['source'],
   err: unknown,
   endpoint?: string,
-  status?: number | string
+  status?: number | string,
+  meta?: { table?: string; columns?: string }
 ): void {
   if (!isDebugModeEnabled()) return;
   const errObj = (err && typeof err === 'object' ? err : {}) as Record<string, any>;
@@ -235,6 +238,8 @@ export function recordDebugError(
     source,
     status: status ?? errObj.status ?? errObj.statusCode,
     code,
+    table: meta?.table,
+    columns: meta?.columns,
     message,
     endpoint,
     details,

@@ -870,31 +870,67 @@ function logDbFailure(
   table: string,
   operation: string,
   error: unknown,
-  status?: number | string
+  status?: number | string,
+  columns?: string
 ): void {
   const errObj = (error && typeof error === 'object' ? error : {}) as Record<string, any>;
   const resolvedStatus = status ?? errObj.status ?? errObj.statusCode ?? errObj.code;
-  recordDebugError('db', error, `table:${table} (${operation})`, resolvedStatus);
-  console.warn(`[Supabase] ${table} (${operation}) failed:`, {
+  const qualifiedTable = table.includes('.') ? table : `public.${table}`;
+  recordDebugError(
+    'db',
+    error,
+    `${qualifiedTable} (${operation})${columns ? ` [${columns}]` : ''}`,
+    resolvedStatus,
+    { table: qualifiedTable, columns }
+  );
+  console.warn(`[Supabase] ${qualifiedTable} (${operation}) failed:`, {
+    table: qualifiedTable,
+    columns,
     status: resolvedStatus,
     code: errObj.code,
     message: errObj.message || String(error),
   });
 }
 
-export async function getAuthenticatedUserId(): Promise<string> {
-  if (!supabase) return '';
+export async function requireActiveAuthSession(): Promise<{
+  userId: string;
+  accessToken: string;
+  reason?: string;
+}> {
+  if (!supabase) return { userId: '', accessToken: '', reason: 'client_unavailable' };
   try {
     const { data, error } = await supabase.auth.getSession();
     if (error) {
-      logDbFailure('auth', 'getSession', error);
+      logDbFailure('auth', 'getSession', error, (error as any)?.status);
+      return { userId: '', accessToken: '', reason: error.message };
     }
-    const sessionUserId = data?.session?.user?.id;
-    if (sessionUserId) return sessionUserId;
-  } catch (err) {
+
+    let session = data?.session || null;
+    if (!session || !session.access_token || !session.user?.id) {
+      return { userId: '', accessToken: '', reason: 'no_active_session' };
+    }
+
+    // Refresh once if the JWT is expired or within 15 seconds of expiring
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (session.expires_at && session.expires_at <= nowSec + 15) {
+      const { data: refreshed, error: refreshErr } = await supabase.auth.refreshSession();
+      if (refreshErr || !refreshed?.session?.access_token || !refreshed?.session?.user?.id) {
+        if (refreshErr) logDbFailure('auth', 'refreshSession', refreshErr, (refreshErr as any)?.status);
+        return { userId: '', accessToken: '', reason: 'session_expired' };
+      }
+      session = refreshed.session;
+    }
+
+    return { userId: session.user.id, accessToken: session.access_token };
+  } catch (err: any) {
     logDbFailure('auth', 'getSession', err);
+    return { userId: '', accessToken: '', reason: err?.message || 'session_check_failed' };
   }
-  return cachedAuthUser?.uid || '';
+}
+
+export async function getAuthenticatedUserId(): Promise<string> {
+  const { userId } = await requireActiveAuthSession();
+  return userId;
 }
 
 // ==============================================================================
@@ -1567,33 +1603,37 @@ async function resolveUserId(
 async function syncFollowCounts(followerId: string, targetId: string) {
   if (!supabase) return;
   try {
-    const [{ count: followingCount, error: followingErr }, { count: followersCount, error: followersErr }] =
-      await Promise.all([
-        supabase
-          .from('follows')
-          .select('*', { count: 'exact', head: true })
-          .eq('follower_id', followerId),
-        supabase
-          .from('follows')
-          .select('*', { count: 'exact', head: true })
-          .eq('following_id', targetId),
-      ]);
+    const [
+      { count: followingCount, error: followingErr, status: followingStatus },
+      { count: followersCount, error: followersErr, status: followersStatus },
+    ] = await Promise.all([
+      supabase
+        .from('follows')
+        .select('follower_id', { count: 'exact', head: true })
+        .eq('follower_id', followerId),
+      supabase
+        .from('follows')
+        .select('following_id', { count: 'exact', head: true })
+        .eq('following_id', targetId),
+    ]);
 
-    if (followingErr) logDbFailure('follows', 'count:following', followingErr);
-    if (followersErr) logDbFailure('follows', 'count:followers', followersErr);
+    if (followingErr) logDbFailure('follows', 'count:following', followingErr, followingStatus, 'follower_id');
+    if (followersErr) logDbFailure('follows', 'count:followers', followersErr, followersStatus, 'following_id');
 
     // Update the authenticated user's own following_count (allowed by RLS auth.uid() = id)
     if (!followingErr) {
-      const { error: selfUpdateErr } = await supabase
+      const { error: selfUpdateErr, status: selfStatus } = await supabase
         .from('users')
         .update({ following_count: followingCount || 0, updated_at: new Date().toISOString() })
         .eq('id', followerId);
-      if (selfUpdateErr) logDbFailure('users', 'update:following_count', selfUpdateErr);
+      if (selfUpdateErr) {
+        logDbFailure('users', 'update:following_count', selfUpdateErr, selfStatus, 'following_count, updated_at');
+      }
     }
 
     // Attempt target followers_count sync non-fatally (RLS may restrict updating another user's row)
     if (!followersErr && targetId && targetId !== followerId) {
-      const { error: targetUpdateErr } = await supabase
+      const { error: targetUpdateErr, status: targetStatus } = await supabase
         .from('users')
         .update({ followers_count: followersCount || 0, updated_at: new Date().toISOString() })
         .eq('id', targetId);
@@ -1601,8 +1641,9 @@ async function syncFollowCounts(followerId: string, targetId: string) {
         recordDebugError(
           'db',
           targetUpdateErr,
-          'table:users (update:followers_count non-fatal)',
-          targetUpdateErr.code
+          'public.users (update:followers_count non-fatal) [followers_count, updated_at]',
+          targetStatus || targetUpdateErr.code,
+          { table: 'public.users', columns: 'followers_count, updated_at' }
         );
       }
     }
@@ -1658,16 +1699,28 @@ export async function toggleFollowUser(
     return { ok: false, error: { code: 'INVALID_TARGET', message: 'Missing target user' } };
   }
 
-  const authUserId = await getAuthenticatedUserId();
+  const session = await requireActiveAuthSession();
+  const authUserId = session.userId;
   if (!authUserId) {
-    const authErr = { code: 'AUTH_REQUIRED', message: 'Please sign in to follow users.' };
-    logDbFailure('follows', 'toggleFollowUser:auth', authErr, 401);
+    const authErr = {
+      code: 'AUTH_REQUIRED',
+      message: 'Please sign in with Google to follow creators.',
+      status: 401,
+    };
+    logDbFailure(
+      'follows',
+      `auth_required (${session.reason || 'no_session'})`,
+      authErr,
+      401,
+      'follower_id, following_id'
+    );
     return { ok: false, error: authErr };
   }
   if (currentUserId && currentUserId !== authUserId) {
     console.warn('[Supabase] toggleFollowUser using authenticated session user ID over caller ID');
   }
 
+  const followColumns = 'follower_id, following_id';
   try {
     const resolvedTarget = await resolveUserId(targetUserId, cleanTargetUsername);
     if (!resolvedTarget) {
@@ -1676,7 +1729,7 @@ export async function toggleFollowUser(
         message: `Target user not found in Supabase (${targetUserId || cleanTargetUsername})`,
         status: 404,
       };
-      logDbFailure('follows', 'resolveUserId', notFoundErr, 404);
+      logDbFailure('follows', 'resolveUserId', notFoundErr, 404, followColumns);
       return { ok: false, error: notFoundErr };
     }
     if (resolvedTarget === authUserId) {
@@ -1684,25 +1737,31 @@ export async function toggleFollowUser(
     }
 
     if (isFollowing) {
-      const { error } = await supabase
+      // Use INSERT (not UPSERT) because public.follows only grants SELECT/INSERT/DELETE (no UPDATE)
+      const { error, status } = await supabase
         .from('follows')
-        .upsert(
-          { follower_id: authUserId, following_id: resolvedTarget },
-          { onConflict: 'follower_id,following_id' }
-        );
-      if (error) {
-        logDbFailure('follows', 'upsert', error);
-        return { ok: false, error: { code: error.code, message: error.message } };
+        .insert({ follower_id: authUserId, following_id: resolvedTarget });
+
+      // 23505 = unique_violation (already following) — treat as idempotent success
+      if (error && error.code !== '23505') {
+        logDbFailure('follows', 'insert', error, status, followColumns);
+        return {
+          ok: false,
+          error: { code: error.code, message: error.message, status },
+        };
       }
     } else {
-      const { error } = await supabase
+      const { error, status } = await supabase
         .from('follows')
         .delete()
         .eq('follower_id', authUserId)
         .eq('following_id', resolvedTarget);
       if (error) {
-        logDbFailure('follows', 'delete', error);
-        return { ok: false, error: { code: error.code, message: error.message } };
+        logDbFailure('follows', 'delete', error, status, followColumns);
+        return {
+          ok: false,
+          error: { code: error.code, message: error.message, status },
+        };
       }
     }
 
@@ -1721,10 +1780,10 @@ export async function toggleFollowUser(
     });
     return { ok: true, targetUserId: resolvedTarget };
   } catch (err: any) {
-    logDbFailure('follows', isFollowing ? 'upsert' : 'delete', err);
+    logDbFailure('follows', isFollowing ? 'insert' : 'delete', err, err?.status, followColumns);
     return {
       ok: false,
-      error: { code: err?.code, message: err?.message || 'Follow request failed' },
+      error: { code: err?.code, message: err?.message || 'Follow request failed', status: err?.status },
     };
   }
 }
@@ -1732,21 +1791,21 @@ export async function toggleFollowUser(
 export async function loadFollowedUsers(userId: string): Promise<string[]> {
   if (!supabase || !userId) return [];
   try {
-    const { data, error } = await supabase
+    const { data, error, status } = await supabase
       .from('follows')
       .select('following_id')
       .eq('follower_id', userId);
     if (error) {
-      logDbFailure('follows', 'select:followed_users', error);
+      logDbFailure('follows', 'select:followed_users', error, status, 'follower_id, following_id');
       return [];
     }
     const ids = (data || []).map((r: any) => String(r.following_id));
     if (ids.length === 0) return [];
-    const { data: userRows, error: usersErr } = await supabase
+    const { data: userRows, error: usersErr, status: usersStatus } = await supabase
       .from('users')
       .select('id, username')
       .in('id', ids);
-    if (usersErr) logDbFailure('users', 'select:followed_usernames', usersErr);
+    if (usersErr) logDbFailure('users', 'select:followed_usernames', usersErr, usersStatus, 'id, username');
     const keys = new Set<string>(ids);
     for (const row of userRows || []) {
       if (row.username) {
@@ -1756,7 +1815,7 @@ export async function loadFollowedUsers(userId: string): Promise<string[]> {
     }
     return Array.from(keys);
   } catch (err) {
-    logDbFailure('follows', 'select:followed_users', err);
+    logDbFailure('follows', 'select:followed_users', err, undefined, 'follower_id, following_id');
     return [];
   }
 }
@@ -1766,27 +1825,27 @@ export async function loadFollowersList(userId: string, username?: string): Prom
   try {
     const resolved = await resolveUserId(userId, username);
     if (!resolved) return [];
-    const { data: edges, error: edgeErr } = await supabase
+    const { data: edges, error: edgeErr, status: edgeStatus } = await supabase
       .from('follows')
       .select('follower_id')
       .eq('following_id', resolved);
     if (edgeErr) {
-      logDbFailure('follows', 'select:followers', edgeErr);
+      logDbFailure('follows', 'select:followers', edgeErr, edgeStatus, 'follower_id, following_id');
       return [];
     }
     const ids = (edges || []).map((e: any) => String(e.follower_id));
     if (ids.length === 0) return [];
-    const { data: usersData, error: usersErr } = await supabase
+    const { data: usersData, error: usersErr, status: usersStatus } = await supabase
       .from('users')
       .select('*')
       .in('id', ids);
     if (usersErr) {
-      logDbFailure('users', 'select:followers_profiles', usersErr);
+      logDbFailure('users', 'select:followers_profiles', usersErr, usersStatus, '*');
       return [];
     }
     return (usersData || []).map(mapUserRow);
   } catch (err) {
-    logDbFailure('follows', 'select:followers', err);
+    logDbFailure('follows', 'select:followers', err, undefined, 'follower_id, following_id');
     return [];
   }
 }
@@ -1796,27 +1855,27 @@ export async function loadFollowingList(userId: string, username?: string): Prom
   try {
     const resolved = await resolveUserId(userId, username);
     if (!resolved) return [];
-    const { data: edges, error: edgeErr } = await supabase
+    const { data: edges, error: edgeErr, status: edgeStatus } = await supabase
       .from('follows')
       .select('following_id')
       .eq('follower_id', resolved);
     if (edgeErr) {
-      logDbFailure('follows', 'select:following', edgeErr);
+      logDbFailure('follows', 'select:following', edgeErr, edgeStatus, 'follower_id, following_id');
       return [];
     }
     const ids = (edges || []).map((e: any) => String(e.following_id));
     if (ids.length === 0) return [];
-    const { data: usersData, error: usersErr } = await supabase
+    const { data: usersData, error: usersErr, status: usersStatus } = await supabase
       .from('users')
       .select('*')
       .in('id', ids);
     if (usersErr) {
-      logDbFailure('users', 'select:following_profiles', usersErr);
+      logDbFailure('users', 'select:following_profiles', usersErr, usersStatus, '*');
       return [];
     }
     return (usersData || []).map(mapUserRow);
   } catch (err) {
-    logDbFailure('follows', 'select:following', err);
+    logDbFailure('follows', 'select:following', err, undefined, 'follower_id, following_id');
     return [];
   }
 }

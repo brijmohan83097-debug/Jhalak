@@ -222,7 +222,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
-    if (!currentUser?.id) return;
+    if (
+      !currentUser?.id ||
+      currentUser.id === 'user-me' ||
+      currentUser.id.startsWith('guest') ||
+      !auth.currentUser?.uid
+    ) {
+      if (onOpenGoogleLogin) onOpenGoogleLogin();
+      setToastMsg('Sign in with Google to follow creators ✨');
+      setTimeout(() => setToastMsg(null), 2600);
+      return;
+    }
 
     const prevFollowingListSnapshot = followingList;
     const prevLocalMapSnapshot = { ...localFollowedMap };
@@ -270,6 +280,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         // Roll back cleanly only if DB request fails
         setLocalFollowedMap(prevLocalMapSnapshot);
         if (isOwnProfile) setFollowingList(prevFollowingListSnapshot);
+        if (res?.error?.code === 'AUTH_REQUIRED' && onOpenGoogleLogin) {
+          onOpenGoogleLogin();
+        }
         setToastMsg(res?.error?.message || 'Could not update follow status.');
         setTimeout(() => setToastMsg(null), 2800);
       })

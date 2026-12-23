@@ -111,20 +111,26 @@ export const DebugAuthPanel: React.FC = () => {
     if (!supabase) return;
     setIsProbing(true);
     const results: ProbeResult[] = [];
-    const tables = ['users', 'follows', 'posts', 'conversations', 'notifications'];
+    const tables: Array<{ name: string; cols: string }> = [
+      { name: 'users', cols: 'id' },
+      { name: 'follows', cols: 'follower_id,following_id' },
+      { name: 'posts', cols: 'id' },
+      { name: 'conversations', cols: 'id' },
+      { name: 'notifications', cols: 'id' },
+    ];
     for (const tbl of tables) {
       try {
-        const { error } = await supabase.from(tbl).select('id').limit(1);
+        const { error, status } = await supabase.from(tbl.name).select(tbl.cols).limit(1);
         results.push({
-          name: `table:${tbl}`,
-          status: error ? error.code || 'ERR' : '200',
+          name: `public.${tbl.name} (${tbl.cols})`,
+          status: error ? `${status || 'ERR'}${error.code ? `/${error.code}` : ''}` : String(status || 200),
           code: error?.code,
           message: error ? error.message : 'OK',
           ok: !error,
         });
       } catch (err: any) {
         results.push({
-          name: `table:${tbl}`,
+          name: `public.${tbl.name} (${tbl.cols})`,
           status: 'ERR',
           message: err?.message || 'Network error',
           ok: false,
@@ -356,6 +362,13 @@ export const DebugAuthPanel: React.FC = () => {
                   </div>
                   {e.endpoint && (
                     <div className="text-amber-200 text-[10px]">{e.endpoint}</div>
+                  )}
+                  {(e.table || e.columns) && (
+                    <div className="text-sky-300 text-[10px]">
+                      {e.table ? `table: ${e.table}` : ''}
+                      {e.table && e.columns ? ' • ' : ''}
+                      {e.columns ? `columns: ${e.columns}` : ''}
+                    </div>
                   )}
                   <div className="text-neutral-100">{e.message}</div>
                   {e.details && (

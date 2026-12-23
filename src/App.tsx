@@ -551,7 +551,13 @@ export default function App() {
   }, [followedUsers]);
 
   const handleToggleFollow = (targetUsername: string, targetUserId?: string) => {
-    if (!isAuthenticated) {
+    if (
+      !isAuthenticated ||
+      !currentUser?.id ||
+      currentUser.id === 'user-me' ||
+      currentUser.id.startsWith('guest') ||
+      !auth.currentUser?.uid
+    ) {
       setIsGoogleAuthModalOpen(true);
       showToast('Sign in with Google to follow creators ✨');
       return;
@@ -714,6 +720,11 @@ export default function App() {
               (cleanTarget && prevClean === cleanTarget.toLowerCase());
             return isTarget ? { ...prev, followersCount: prevSelectedFollowersCount } : prev;
           });
+        }
+        if (res?.error?.code === 'AUTH_REQUIRED') {
+          setIsGoogleAuthModalOpen(true);
+          showToast('Sign in with Google to follow creators ✨');
+          return;
         }
         showToast(res?.error?.message || 'Could not update follow status. Please try again.');
       })

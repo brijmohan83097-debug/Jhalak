@@ -29,6 +29,7 @@ import {
   validateCustomAudioFile,
   formatAudioDuration,
   AUDIO_RIGHTS_CONFIRMATION_TEXT,
+  AUDIO_UPLOAD_POLICY_NOTE,
 } from '../services/audioApiService';
 import { SAMPLE_COVER_ASSETS } from '../data/sampleAudioTracks';
 import {
@@ -1055,6 +1056,14 @@ export const PhotoToReelModal: React.FC<PhotoToReelModalProps> = ({
                       </div>
                     </button>
                   </div>
+
+                  <p
+                    id="photo-reel-audio-policy-note"
+                    className="flex items-start gap-2 px-3 py-2 rounded-xl bg-amber-950/30 border border-amber-500/30 text-[11px] leading-snug text-amber-200"
+                  >
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
+                    <span>{AUDIO_UPLOAD_POLICY_NOTE}</span>
+                  </p>
 
                   {selectedAudio && (
                     <div className="space-y-2">
