@@ -229,8 +229,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       !auth.currentUser?.uid
     ) {
       if (onOpenGoogleLogin) onOpenGoogleLogin();
-      setToastMsg('Sign in with Google to follow creators ✨');
-      setTimeout(() => setToastMsg(null), 2600);
       return;
     }
 
@@ -280,8 +278,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         // Roll back cleanly only if DB request fails
         setLocalFollowedMap(prevLocalMapSnapshot);
         if (isOwnProfile) setFollowingList(prevFollowingListSnapshot);
-        if (res?.error?.code === 'AUTH_REQUIRED' && onOpenGoogleLogin) {
-          onOpenGoogleLogin();
+        if (res?.error?.code === 'AUTH_REQUIRED') {
+          if (onOpenGoogleLogin) onOpenGoogleLogin();
+          return;
         }
         setToastMsg(res?.error?.message || 'Could not update follow status.');
         setTimeout(() => setToastMsg(null), 2800);

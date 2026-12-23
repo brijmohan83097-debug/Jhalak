@@ -562,7 +562,7 @@ export default function App() {
       currentUser.id.startsWith('guest') ||
       !auth.currentUser?.uid
     ) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
     const cleanTarget = (targetUsername || '').replace(/^@/, '').trim();
@@ -725,7 +725,7 @@ export default function App() {
           });
         }
         if (res?.error?.code === 'AUTH_REQUIRED') {
-          setIsGoogleAuthModalOpen(true);
+          handleTriggerGoogleAuth();
           return;
         }
         showToast(res?.error?.message || 'Could not update follow status. Please try again.');
@@ -826,6 +826,9 @@ export default function App() {
 
     const handlePageShow = () => {
       setIsGoogleAuthLoading(false);
+      if (!hasPendingOAuthCallback()) {
+        setIsAuthHydrating(false);
+      }
     };
     window.addEventListener('pageshow', handlePageShow);
 
@@ -1816,7 +1819,7 @@ export default function App() {
   // Toggle Like Handler (optimistic with Supabase persistence & rollback ONLY on DB failure)
   const handleToggleLike = (postId: string) => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -1977,7 +1980,7 @@ export default function App() {
   // Toggle Save Handler
   const handleToggleSave = (postId: string) => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -2047,7 +2050,7 @@ export default function App() {
     mediaType?: 'image' | 'gif'
   ) => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -2723,8 +2726,7 @@ export default function App() {
     }
 
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
-      showToast('Apna video delete karne ke liye sign in karein 🔒');
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -2957,7 +2959,7 @@ export default function App() {
   const handleTabChange = (tab: NavTab) => {
     pauseAllMedia();
     if (tab === 'profile' && !isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
     setCurrentTab(tab);
@@ -3202,7 +3204,7 @@ export default function App() {
   // Reels Handlers (optimistic with Supabase persistence & rollback ONLY on DB failure)
   const handleToggleLikeReel = (reelId: string) => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -3340,7 +3342,7 @@ export default function App() {
 
   const handleToggleSaveReel = (reelId: string) => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -3392,7 +3394,7 @@ export default function App() {
     mediaType?: 'image' | 'gif'
   ) => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
 
@@ -3678,16 +3680,19 @@ export default function App() {
 
   };
 
-  // Supabase Google OAuth trigger (redirects to clean ${origin}/auth/callback)
+  // Supabase Google OAuth trigger (direct redirect to clean ${origin}/auth/callback; iframe guard shows modal)
   const handleTriggerGoogleAuth = async () => {
     if (isEmbeddedPreview()) {
       setGoogleAuthError(null);
       setIsGoogleAuthLoading(false);
+      setIsAuthHydrating(false);
       setIsGoogleAuthModalOpen(true);
       return;
     }
-    setIsGoogleAuthLoading(true);
     setGoogleAuthError(null);
+    setIsGoogleAuthModalOpen(false);
+    setIsGoogleAuthLoading(true);
+    setIsAuthHydrating(true);
     let redirectedToGoogle = false;
     try {
       await signInWithGoogle();
@@ -3695,10 +3700,12 @@ export default function App() {
     } catch {
       setGoogleAuthError(null);
       setIsGoogleAuthModalOpen(false);
+      setIsAuthHydrating(false);
       setIsGuestMode(true);
     } finally {
       if (!redirectedToGoogle) {
         setIsGoogleAuthLoading(false);
+        setIsAuthHydrating(false);
       }
     }
   };
@@ -3776,7 +3783,7 @@ export default function App() {
   // Add a story (prompting sign-in if guest)
   const handleAddStory = () => {
     if (!isAuthenticated) {
-      setIsGoogleAuthModalOpen(true);
+      handleTriggerGoogleAuth();
       return;
     }
     setIsCreateStoryModalOpen(true);
@@ -4161,6 +4168,24 @@ export default function App() {
       .sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
   }, [posts, currentUser, blockedVersion]);
 
+  // Full-width loading screen during OAuth redirect, callback, and account switching (never shows sidebar or shifted feed)
+  if (isProcessingOAuthCallback || isAuthHydrating || isGoogleAuthLoading) {
+    return (
+      <div
+        id="oauth-callback-loading"
+        role="status"
+        aria-live="polite"
+        className="fixed inset-0 z-[200] w-screen h-[100dvh] overflow-hidden bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4"
+      >
+        <JhalakLogo size={56} showGlow />
+        <div className="flex items-center gap-2.5 text-sm font-medium text-neutral-300">
+          <div className="w-4 h-4 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
+          <span>Signing in...</span>
+        </div>
+      </div>
+    );
+  }
+
   // If not logged in and not in guest mode, show the realistic Google Welcome & Sign-In Screen
   if (!isAuthenticated && !isGuestMode) {
     return (
@@ -4215,23 +4240,6 @@ export default function App() {
             handleDeleteAccount();
           }}
         />
-      </div>
-    );
-  }
-
-  if (isProcessingOAuthCallback || isAuthHydrating) {
-    return (
-      <div
-        id="oauth-callback-loading"
-        role="status"
-        aria-live="polite"
-        className="min-h-screen w-full overflow-x-clip bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4"
-      >
-        <JhalakLogo size={56} showGlow />
-        <div className="flex items-center gap-2.5 text-sm font-medium text-neutral-300">
-          <div className="w-4 h-4 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
-          <span>Signing in...</span>
-        </div>
       </div>
     );
   }
@@ -4304,7 +4312,7 @@ export default function App() {
             setIsNotificationsModalOpen(true);
             setUnreadAlertsCount(0);
           }}
-          onOpenGoogleLogin={() => setIsGoogleAuthModalOpen(true)}
+          onOpenGoogleLogin={handleTriggerGoogleAuth}
           onOpenSettings={() => setIsSettingsModalOpen(true)}
           onOpenLegalPolicies={() => {
             setLegalModalTab('privacy');
@@ -4339,7 +4347,7 @@ export default function App() {
                 setIsNotificationsModalOpen(true);
                 setUnreadAlertsCount(0);
               }}
-              onOpenGoogleLogin={() => setIsGoogleAuthModalOpen(true)}
+              onOpenGoogleLogin={handleTriggerGoogleAuth}
               onOpenSettings={() => setIsSettingsModalOpen(true)}
               onOpenLegalPolicies={() => {
                 setLegalModalTab('privacy');
@@ -4446,7 +4454,7 @@ export default function App() {
                           }}
                           onOpenComments={(p) => {
                             if (!isAuthenticated) {
-                              setIsGoogleAuthModalOpen(true);
+                              handleTriggerGoogleAuth();
                               return;
                             }
                             setActiveCommentsPostId(p.id);
@@ -4541,7 +4549,7 @@ export default function App() {
                   onRefreshReels={handleRefreshFeed}
                   isRefreshing={isRefreshingFeed}
                   onRequireAuth={() => {
-                    setIsGoogleAuthModalOpen(true);
+                    handleTriggerGoogleAuth();
                   }}
                   currentLanguage={currentLanguage}
                 />
@@ -4599,7 +4607,7 @@ export default function App() {
                 if (stories.length > 0) setActiveStoryIndex(0);
                 else showToast('No active stories 📸');
               }}
-              onOpenGoogleLogin={() => setIsGoogleAuthModalOpen(true)}
+              onOpenGoogleLogin={handleTriggerGoogleAuth}
               onOpenLegalPolicies={() => {
                 setLegalModalTab('privacy');
                 setIsLegalModalOpen(true);
