@@ -16,9 +16,32 @@ export interface DebugUrlSnapshot {
   capturedAt: string;
 }
 
+export type OAuthCallbackReason =
+  | 'ok'
+  | 'missing_verifier'
+  | 'exchange_error'
+  | 'hash_error'
+  | 'no_session_after_timeout';
+
+export interface DebugOAuthDiagnostics {
+  reason: OAuthCallbackReason;
+  detail?: string;
+  currentOrigin: string;
+  redirectTo: string;
+  originMatchesRedirect: boolean;
+  verifierInLocalStorage: boolean;
+  verifierInSessionStorage: boolean;
+  hadCode: boolean;
+  hadHashToken: boolean;
+  hadSession: boolean;
+  timestamp: string;
+}
+
 const DEBUG_STORAGE_KEY = 'jhalak_debug_panel_enabled';
 const DEBUG_URL_KEY = 'jhalak_debug_initial_url';
 const DEBUG_ENTRIES_KEY = 'jhalak_debug_entries';
+const DEBUG_OAUTH_KEY = 'jhalak_debug_oauth_diagnostics';
+const DEBUG_REDIRECT_TO_KEY = 'jhalak_debug_last_redirect_to';
 const DEBUG_EVENT = 'jhalak:debug_update';
 
 const SENSITIVE_PARAMS = new Set([
@@ -65,6 +88,8 @@ export function isDebugModeEnabled(): boolean {
       window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
       window.sessionStorage.removeItem(DEBUG_URL_KEY);
       window.sessionStorage.removeItem(DEBUG_ENTRIES_KEY);
+      window.sessionStorage.removeItem(DEBUG_OAUTH_KEY);
+      window.sessionStorage.removeItem(DEBUG_REDIRECT_TO_KEY);
       return false;
     }
     return window.sessionStorage.getItem(DEBUG_STORAGE_KEY) === '1';
@@ -79,12 +104,16 @@ export function disableDebugMode(): void {
     window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
     window.sessionStorage.removeItem(DEBUG_URL_KEY);
     window.sessionStorage.removeItem(DEBUG_ENTRIES_KEY);
+    window.sessionStorage.removeItem(DEBUG_OAUTH_KEY);
+    window.sessionStorage.removeItem(DEBUG_REDIRECT_TO_KEY);
   } catch {}
   emitUpdate();
 }
 
 let inMemoryEntries: DebugEntry[] = [];
 let initialUrlSnapshot: DebugUrlSnapshot | null = null;
+let oauthDiagnostics: DebugOAuthDiagnostics | null = null;
+let lastRedirectTo = '';
 let fetchPatched = false;
 
 function loadPersisted(): void {
@@ -98,6 +127,14 @@ function loadPersisted(): void {
     const rawUrl = window.sessionStorage.getItem(DEBUG_URL_KEY);
     if (rawUrl) {
       initialUrlSnapshot = JSON.parse(rawUrl);
+    }
+    const rawOAuth = window.sessionStorage.getItem(DEBUG_OAUTH_KEY);
+    if (rawOAuth) {
+      oauthDiagnostics = JSON.parse(rawOAuth);
+    }
+    const rawRedirect = window.sessionStorage.getItem(DEBUG_REDIRECT_TO_KEY);
+    if (rawRedirect) {
+      lastRedirectTo = rawRedirect;
     }
   } catch {}
 }
@@ -122,8 +159,46 @@ export function getInitialDebugUrl(): DebugUrlSnapshot | null {
   return initialUrlSnapshot;
 }
 
+export function getDebugOAuthDiagnostics(): DebugOAuthDiagnostics | null {
+  return oauthDiagnostics;
+}
+
+export function recordDebugLastRedirectTo(redirectTo: string): void {
+  if (typeof window === 'undefined' || !isDebugModeEnabled()) return;
+  lastRedirectTo = redirectTo;
+  try {
+    window.sessionStorage.setItem(DEBUG_REDIRECT_TO_KEY, redirectTo);
+  } catch {}
+  emitUpdate();
+}
+
+export function getDebugLastRedirectTo(): string {
+  if (lastRedirectTo) return lastRedirectTo;
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.sessionStorage.getItem(DEBUG_REDIRECT_TO_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function recordDebugOAuthDiagnostics(diag: DebugOAuthDiagnostics): void {
+  if (typeof window === 'undefined' || !isDebugModeEnabled()) return;
+  oauthDiagnostics = diag;
+  try {
+    window.sessionStorage.setItem(DEBUG_OAUTH_KEY, JSON.stringify(diag));
+  } catch {}
+  emitUpdate();
+}
+
 export function clearDebugEntries(): void {
   inMemoryEntries = [];
+  oauthDiagnostics = null;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.removeItem(DEBUG_OAUTH_KEY);
+    } catch {}
+  }
   persistEntries();
   emitUpdate();
 }

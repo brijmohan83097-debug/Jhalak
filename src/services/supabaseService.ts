@@ -3,6 +3,7 @@ import {
   supabase,
   SUPABASE_URL,
   SUPABASE_STORAGE_BUCKET,
+  SUPABASE_PKCE_VERIFIER_KEY,
   isSupabaseConfigured,
   getSupabaseClient,
 } from '../lib/supabase';
@@ -10,7 +11,13 @@ import { Post, User, Comment, Conversation, Message } from '../types';
 import { ADMIN_EMAIL, isSuperAdmin } from '../constants/admin';
 import { normalizePlayableUrl } from '../utils/persistentMediaStore';
 import { moderationService } from './moderationService';
-import { recordDebugError } from '../utils/debugTracker';
+import {
+  recordDebugError,
+  recordDebugLastRedirectTo,
+  recordDebugOAuthDiagnostics,
+  getDebugLastRedirectTo,
+  type OAuthCallbackReason,
+} from '../utils/debugTracker';
 
 export { ADMIN_EMAIL, isSuperAdmin, isSupabaseConfigured, SUPABASE_URL, SUPABASE_STORAGE_BUCKET };
 
@@ -260,10 +267,46 @@ export function getAuthErrorMessage(err: any): string {
   if (lower.includes('access_denied')) {
     return 'Google sign-in cancel kiya gaya. Kripya dobara try karein.';
   }
-  if (lower.includes('code verifier') || lower.includes('invalid grant') || lower.includes('bad_oauth_state')) {
+  if (
+    lower.includes('code verifier') ||
+    lower.includes('invalid grant') ||
+    lower.includes('bad_oauth_state') ||
+    lower.includes('oauth_session_timeout') ||
+    lower.includes('session expire')
+  ) {
     return 'OAuth session expire ho gaya. Kripya dobara Google se sign in karein.';
   }
+  if (lower.includes('oauth_blocked_in_iframe')) {
+    return 'Google Sign-In embedded preview ke andar nahi chalta. New tab mein khol kar sign in karein, ya Guest ke roop mein continue karein.';
+  }
+  if (lower.includes('missing_verifier')) {
+    return 'OAuth session verify nahi ho paaya (code verifier missing). Kripya usi browser mein dobara Google se sign in karein.';
+  }
   return msg || 'Sign-in complete nahi ho paaya. Kripya dobara try karein.';
+}
+
+export function isEmbeddedPreview(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    // Accessing window.top throws SecurityError in cross-origin iframes
+    return true;
+  }
+}
+
+export function getOpenInNewTabUrl(): string {
+  if (typeof window === 'undefined') return 'https://jhalak-six.vercel.app';
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('code');
+    url.searchParams.delete('error');
+    url.searchParams.delete('error_description');
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return window.location.origin || 'https://jhalak-six.vercel.app';
+  }
 }
 
 export function getOAuthCallbackUrl(): string | undefined {
@@ -272,8 +315,18 @@ export function getOAuthCallbackUrl(): string | undefined {
 }
 
 export async function signInWithGoogle(): Promise<GoogleSignInResult> {
+  if (isEmbeddedPreview()) {
+    throw {
+      code: 'oauth_blocked_in_iframe',
+      message:
+        'Google Sign-In cannot run inside an embedded preview. Open Jhalak Reels in a new tab to sign in, or continue as Guest.',
+    };
+  }
   const client = getSupabaseClient();
   const redirectTo = getOAuthCallbackUrl();
+  if (redirectTo) {
+    recordDebugLastRedirectTo(redirectTo);
+  }
   const { error } = await client.auth.signInWithOAuth({
     provider: 'google',
     options: {
@@ -294,21 +347,99 @@ export async function signInWithGoogleRedirect(): Promise<void> {
   await signInWithGoogle();
 }
 
+const OAUTH_CALLBACK_TIMEOUT_MS = 8000;
+const OAUTH_SESSION_POLL_MS = 250;
+
+let lastOAuthCallbackKey: string | null = null;
 let inFlightOAuthCallback: Promise<RedirectAuthCheckResult> | null = null;
+
+export function hasPendingOAuthCallback(): boolean {
+  if (typeof window === 'undefined') return false;
+  const isCallbackPath = window.location.pathname === '/auth/callback';
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(hashRaw);
+
+  return Boolean(
+    isCallbackPath ||
+      searchParams.has('code') ||
+      searchParams.has('error') ||
+      searchParams.has('error_description') ||
+      hashParams.has('access_token') ||
+      hashParams.has('refresh_token') ||
+      hashParams.has('error') ||
+      hashParams.has('error_description')
+  );
+}
 
 function cleanOAuthCallbackUrl() {
   if (typeof window === 'undefined') return;
   try {
-    if (
-      window.location.pathname === '/auth/callback' ||
-      window.location.search.includes('code=') ||
-      window.location.search.includes('error=') ||
-      window.location.hash.includes('access_token=') ||
-      window.location.hash.includes('error=')
-    ) {
+    if (hasPendingOAuthCallback()) {
       window.history.replaceState({}, document.title, '/');
     }
   } catch {}
+}
+
+async function waitForSupabaseSession(timeoutMs: number): Promise<Session | null> {
+  if (!supabase) return null;
+
+  try {
+    const immediate = await supabase.auth.getSession();
+    if (immediate.data.session) {
+      return immediate.data.session;
+    }
+  } catch {}
+
+  if (timeoutMs <= 0) return null;
+
+  return new Promise<Session | null>((resolve) => {
+    let settled = false;
+    let pollId: number | null = null;
+    let timeoutId: number | null = null;
+
+    const cleanup = () => {
+      if (pollId !== null) {
+        window.clearInterval(pollId);
+        pollId = null;
+      }
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      authSub.subscription.unsubscribe();
+    };
+
+    const finish = (session: Session | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(session);
+    };
+
+    const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session) {
+        finish(session);
+      }
+    });
+
+    pollId = window.setInterval(() => {
+      supabase
+        ?.auth.getSession()
+        .then(({ data }) => {
+          if (data.session) {
+            finish(data.session);
+          }
+        })
+        .catch(() => {});
+    }, OAUTH_SESSION_POLL_MS);
+
+    timeoutId = window.setTimeout(() => {
+      finish(null);
+    }, timeoutMs);
+  });
 }
 
 export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
@@ -327,60 +458,235 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   const oauthErrorDesc =
     searchParams.get('error_description') || hashParams.get('error_description') || oauthError;
   const code = searchParams.get('code');
-  const hasImplicitToken = hashParams.has('access_token');
-  const hadPendingRedirect = Boolean(isCallbackPath || code || oauthError || hasImplicitToken);
+  const accessToken = hashParams.get('access_token');
+  const refreshToken = hashParams.get('refresh_token');
+  const hasImplicitToken = Boolean(accessToken);
+  const hadPendingRedirect = Boolean(
+    isCallbackPath || code || oauthError || hasImplicitToken || hashParams.has('refresh_token')
+  );
 
-  if (oauthError) {
-    const errPayload = { code: oauthError, message: oauthErrorDesc || oauthError };
-    recordDebugError('oauth', errPayload, `${window.location.origin}${window.location.pathname}`);
-    cleanOAuthCallbackUrl();
-    return {
-      user: null,
-      error: errPayload,
-      hadPendingRedirect: true,
-    };
-  }
+  // Deduplicate pending callback handling across React StrictMode remounts so a single-use
+  // PKCE code is never exchanged twice and never emits a false expired error on the 2nd mount.
+  const callbackKey = hadPendingRedirect
+    ? `${window.location.pathname}|${code || ''}|${accessToken ? 'hash' : ''}|${oauthError || ''}`
+    : null;
 
-  if (code) {
-    if (!inFlightOAuthCallback) {
-      inFlightOAuthCallback = (async () => {
-        try {
-          const { data, error } = await supabase.auth.exchangeCodeForSession(code);
-          cleanOAuthCallbackUrl();
-          if (error) {
-            recordDebugError('oauth', error, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
-            return { user: null, error, hadPendingRedirect: true };
-          }
-          cachedSession = data.session ?? null;
-          cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
-          return { user: cachedAuthUser, error: null, hadPendingRedirect: true };
-        } catch (err) {
-          recordDebugError('oauth', err, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
-          cleanOAuthCallbackUrl();
-          return { user: null, error: err, hadPendingRedirect: true };
-        } finally {
-          inFlightOAuthCallback = null;
-        }
-      })();
-    }
+  if (callbackKey && inFlightOAuthCallback && lastOAuthCallbackKey === callbackKey) {
     return inFlightOAuthCallback;
   }
 
+  const readVerifierPresence = (): { inLocal: boolean; inSession: boolean } => {
+    let inLocal = false;
+    let inSession = false;
+    try {
+      inLocal = Boolean(window.localStorage?.getItem(SUPABASE_PKCE_VERIFIER_KEY));
+    } catch {}
+    try {
+      inSession = Boolean(window.sessionStorage?.getItem(SUPABASE_PKCE_VERIFIER_KEY));
+    } catch {}
+    return { inLocal, inSession };
+  };
+
+  const verifierBeforeExchange = readVerifierPresence();
+  const expectedRedirectTo = getDebugLastRedirectTo() || getOAuthCallbackUrl() || '';
+  const currentOrigin = window.location.origin;
+  let originMatchesRedirect = false;
   try {
-    const { data, error } = await supabase.auth.getSession();
-    if (isCallbackPath || hasImplicitToken) {
+    originMatchesRedirect = expectedRedirectTo
+      ? new URL(expectedRedirectTo).origin === currentOrigin
+      : false;
+  } catch {}
+
+  const recordDiag = (
+    reason: OAuthCallbackReason,
+    hadSession: boolean,
+    detail?: string
+  ) => {
+    if (!hadPendingRedirect) return;
+    recordDebugOAuthDiagnostics({
+      reason,
+      detail,
+      currentOrigin,
+      redirectTo: expectedRedirectTo,
+      originMatchesRedirect,
+      verifierInLocalStorage: verifierBeforeExchange.inLocal,
+      verifierInSessionStorage: verifierBeforeExchange.inSession,
+      hadCode: Boolean(code),
+      hadHashToken: hasImplicitToken,
+      hadSession,
+      timestamp: new Date().toLocaleTimeString(),
+    });
+  };
+
+  const runExchange = async (): Promise<RedirectAuthCheckResult> => {
+    const applySession = (session: Session): RedirectAuthCheckResult => {
+      cachedSession = session;
+      cachedAuthUser = mapSupabaseUser(session.user, session);
+      recordDiag('ok', true);
       cleanOAuthCallbackUrl();
-    }
-    if (error) return { user: null, error, hadPendingRedirect };
-    cachedSession = data.session ?? null;
-    cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
-    return { user: cachedAuthUser, error: null, hadPendingRedirect };
-  } catch (err) {
-    if (isCallbackPath || hasImplicitToken) {
+      return { user: cachedAuthUser, error: null, hadPendingRedirect };
+    };
+
+    const expiredError = {
+      code: 'oauth_session_timeout',
+      message: 'OAuth session expire ho gaya. Kripya dobara Google se sign in karein.',
+    };
+
+    // 0. If a valid session/auth user is already present, clear URL and never emit an error
+    try {
+      const { data: existingData } = await supabase.auth.getSession();
+      if (existingData?.session?.user) {
+        return applySession(existingData.session);
+      }
+    } catch {}
+
+    // 1. Explicit OAuth error returned in query/hash
+    if (oauthError) {
+      const existing = await waitForSupabaseSession(1200);
+      if (existing) {
+        return applySession(existing);
+      }
+      const errSource: OAuthCallbackReason = hashParams.has('error')
+        ? 'hash_error'
+        : 'exchange_error';
+      const detailMsg = oauthErrorDesc || oauthError;
+      const errPayload = { code: oauthError, message: detailMsg };
+      recordDiag(errSource, false, `${oauthError}: ${detailMsg}`);
+      recordDebugError('oauth', errPayload, `${window.location.origin}${window.location.pathname}`);
       cleanOAuthCallbackUrl();
+      return {
+        user: null,
+        error: errPayload,
+        hadPendingRedirect: true,
+      };
     }
-    return { user: null, error: err, hadPendingRedirect };
+
+    // 2. PKCE authorization code exchange (?code=...)
+    if (code) {
+      const hasVerifier = verifierBeforeExchange.inLocal || verifierBeforeExchange.inSession;
+
+      // If verifier is missing (e.g. in-app vs external browser switch or cleared storage),
+      // still wait briefly for any valid session before reporting missing_verifier.
+      if (!hasVerifier) {
+        const recoveredSession = await waitForSupabaseSession(2500);
+        if (recoveredSession) {
+          return applySession(recoveredSession);
+        }
+        const missingErr = {
+          code: 'missing_verifier',
+          message:
+            'PKCE code_verifier missing from localStorage and sessionStorage (browser switch, cleared storage, or origin mismatch).',
+        };
+        recordDiag('missing_verifier', false, missingErr.message);
+        recordDebugError('oauth', missingErr, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
+        cleanOAuthCallbackUrl();
+        return { user: null, error: missingErr, hadPendingRedirect: true };
+      }
+
+      let exchangeError: any = null;
+      try {
+        const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+        if (data?.session) {
+          return applySession(data.session);
+        }
+        if (error) {
+          exchangeError = error;
+        }
+      } catch (err) {
+        exchangeError = err;
+      }
+
+      // Wait for Supabase session to settle (covers lock contention / already-completed exchange)
+      const recoveredSession = await waitForSupabaseSession(OAUTH_CALLBACK_TIMEOUT_MS);
+      if (recoveredSession) {
+        return applySession(recoveredSession);
+      }
+
+      const rawErrMsg = String(exchangeError?.message || exchangeError?.error_description || '').trim();
+      const lowerErrMsg = rawErrMsg.toLowerCase();
+      const reason: OAuthCallbackReason = lowerErrMsg.includes('code verifier')
+        ? 'missing_verifier'
+        : exchangeError
+        ? 'exchange_error'
+        : 'no_session_after_timeout';
+
+      const finalError = exchangeError || expiredError;
+      recordDiag(reason, false, rawErrMsg || 'No session returned after exchange and timeout');
+      recordDebugError('oauth', finalError, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
+      cleanOAuthCallbackUrl();
+      return { user: null, error: finalError, hadPendingRedirect: true };
+    }
+
+    // 3. Implicit token hash return (#access_token=...&refresh_token=...)
+    if (hasImplicitToken) {
+      let setSessionError: any = null;
+      if (accessToken && refreshToken) {
+        try {
+          const { data, error } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          });
+          if (data?.session) {
+            return applySession(data.session);
+          }
+          if (error) {
+            setSessionError = error;
+          }
+        } catch (err) {
+          setSessionError = err;
+        }
+      }
+
+      const recoveredSession = await waitForSupabaseSession(OAUTH_CALLBACK_TIMEOUT_MS);
+      if (recoveredSession) {
+        return applySession(recoveredSession);
+      }
+
+      const rawHashErr = String(setSessionError?.message || '').trim();
+      const reason: OAuthCallbackReason = setSessionError
+        ? 'hash_error'
+        : 'no_session_after_timeout';
+      const finalError = setSessionError || expiredError;
+      recordDiag(reason, false, rawHashErr || 'No session returned from hash token before timeout');
+      recordDebugError('oauth', finalError, `${SUPABASE_URL}/auth/v1/token#implicit`);
+      cleanOAuthCallbackUrl();
+      return { user: null, error: finalError, hadPendingRedirect: true };
+    }
+
+    // 4. Bare /auth/callback path (params may be settling or stripped)
+    if (isCallbackPath) {
+      const recoveredSession = await waitForSupabaseSession(OAUTH_CALLBACK_TIMEOUT_MS);
+      if (recoveredSession) {
+        return applySession(recoveredSession);
+      }
+      recordDiag(
+        'no_session_after_timeout',
+        false,
+        'Returned to /auth/callback without code/hash and no session resolved before timeout.'
+      );
+      cleanOAuthCallbackUrl();
+      return { user: null, error: expiredError, hadPendingRedirect: true };
+    }
+
+    // 5. Normal page load — read persisted session cleanly without showing any OAuth error banner
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error) return { user: null, error: null, hadPendingRedirect: false };
+      cachedSession = data.session ?? null;
+      cachedAuthUser = mapSupabaseUser(data.session?.user ?? null, data.session);
+      return { user: cachedAuthUser, error: null, hadPendingRedirect: false };
+    } catch {
+      return { user: null, error: null, hadPendingRedirect: false };
+    }
+  };
+
+  if (callbackKey) {
+    lastOAuthCallbackKey = callbackKey;
+    inFlightOAuthCallback = runExchange();
+    return inFlightOAuthCallback;
   }
+
+  return runExchange();
 }
 
 export async function checkRedirectAuthResult(): Promise<RedirectAuthCheckResult> {
@@ -1279,9 +1585,101 @@ export interface SupabaseUploadResult {
   errorMessage?: string;
 }
 
+export interface SupabaseAudioObject {
+  id: string;
+  title: string;
+  audioUrl: string;
+  path: string;
+  sizeBytes: number;
+  language?: string;
+  createdAt?: string;
+}
+
+export async function listSupabaseAudioTracks(): Promise<SupabaseAudioObject[]> {
+  if (!supabase) return [];
+  const audioExtRe = /\.(mp3|wav|m4a|ogg)$/i;
+  const collected: SupabaseAudioObject[] = [];
+
+  const inferLang = (name: string): string | undefined => {
+    const lower = name.toLowerCase();
+    if (lower.includes('bhojpuri') || lower.includes('bhoj')) return 'Bhojpuri';
+    if (lower.includes('hindi')) return 'Hindi';
+    if (lower.includes('punjabi')) return 'Punjabi';
+    if (lower.includes('folk') || lower.includes('dholak')) return 'Folk & Dholak';
+    return undefined;
+  };
+
+  const toTitle = (fileName: string): string =>
+    fileName
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[_-]+/g, ' ')
+      .replace(/\b(bhojpuri|hindi|licensed|original)\b/gi, (m) => m.charAt(0).toUpperCase() + m.slice(1).toLowerCase())
+      .trim() || 'Licensed Audio';
+
+  try {
+    const { data: rootEntries, error } = await supabase.storage
+      .from(SUPABASE_STORAGE_BUCKET)
+      .list('audio', { limit: 100, sortBy: { column: 'name', order: 'asc' } });
+
+    if (error || !Array.isArray(rootEntries)) {
+      return [];
+    }
+
+    for (const entry of rootEntries) {
+      if (!entry?.name) continue;
+      if (audioExtRe.test(entry.name)) {
+        const storagePath = `audio/${entry.name}`;
+        const { data: pubData } = supabase.storage
+          .from(SUPABASE_STORAGE_BUCKET)
+          .getPublicUrl(storagePath);
+        if (pubData?.publicUrl) {
+          collected.push({
+            id: `sb-audio-${entry.name.replace(/[^a-zA-Z0-9_-]/g, '-')}`,
+            title: toTitle(entry.name),
+            audioUrl: pubData.publicUrl,
+            path: storagePath,
+            sizeBytes: Number((entry.metadata as any)?.size || 0),
+            language: inferLang(entry.name),
+            createdAt: entry.created_at,
+          });
+        }
+      } else if (!entry.id || !entry.name.includes('.')) {
+        // Subfolder under audio/ (e.g. audio/hindi/, audio/bhojpuri/, audio/{uid}/)
+        const { data: subEntries } = await supabase.storage
+          .from(SUPABASE_STORAGE_BUCKET)
+          .list(`audio/${entry.name}`, { limit: 100, sortBy: { column: 'name', order: 'asc' } });
+        if (Array.isArray(subEntries)) {
+          for (const sub of subEntries) {
+            if (!sub?.name || !audioExtRe.test(sub.name)) continue;
+            const storagePath = `audio/${entry.name}/${sub.name}`;
+            const { data: pubData } = supabase.storage
+              .from(SUPABASE_STORAGE_BUCKET)
+              .getPublicUrl(storagePath);
+            if (pubData?.publicUrl) {
+              collected.push({
+                id: `sb-audio-${entry.name}-${sub.name}`.replace(/[^a-zA-Z0-9_-]/g, '-'),
+                title: toTitle(sub.name),
+                audioUrl: pubData.publicUrl,
+                path: storagePath,
+                sizeBytes: Number((sub.metadata as any)?.size || 0),
+                language: inferLang(entry.name) || inferLang(sub.name),
+                createdAt: sub.created_at,
+              });
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  return collected;
+}
+
 export async function uploadMediaToSupabaseStorage(
   fileOrBlob: File | Blob,
-  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' = 'reels',
+  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' | 'audio' = 'reels',
   onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
   mediaId?: string,
   signal?: AbortSignal
@@ -1300,8 +1698,18 @@ export async function uploadMediaToSupabaseStorage(
 
   const rawMime = String(fileOrBlob.type || '').toLowerCase();
   const baseMime = rawMime.split(';')[0].trim();
-  const isVideo = baseMime.startsWith('video/') || folder === 'reels';
-  const ext = isVideo
+  const fileName = fileOrBlob instanceof File ? fileOrBlob.name.toLowerCase() : '';
+  const isAudio = folder === 'audio' || baseMime.startsWith('audio/');
+  const isVideo = !isAudio && (baseMime.startsWith('video/') || folder === 'reels');
+  const ext = isAudio
+    ? baseMime.includes('wav') || fileName.endsWith('.wav')
+      ? 'wav'
+      : baseMime.includes('ogg') || fileName.endsWith('.ogg')
+      ? 'ogg'
+      : baseMime.includes('mp4') || baseMime.includes('m4a') || fileName.endsWith('.m4a')
+      ? 'm4a'
+      : 'mp3'
+    : isVideo
     ? baseMime.includes('webm')
       ? 'webm'
       : baseMime.includes('quicktime')
@@ -1315,6 +1723,14 @@ export async function uploadMediaToSupabaseStorage(
   const contentType =
     baseMime && /^[a-z]+\/[a-z0-9.+-]+$/i.test(baseMime)
       ? baseMime
+      : isAudio
+      ? ext === 'wav'
+        ? 'audio/wav'
+        : ext === 'ogg'
+        ? 'audio/ogg'
+        : ext === 'm4a'
+        ? 'audio/mp4'
+        : 'audio/mpeg'
       : isVideo
       ? ext === 'webm'
         ? 'video/webm'

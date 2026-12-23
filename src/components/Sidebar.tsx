@@ -14,6 +14,7 @@ import {
   Heart,
   ShieldAlert,
   Bell,
+  ImagePlus,
 } from 'lucide-react';
 import { NavTab, User } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -30,6 +31,7 @@ interface SidebarProps {
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onOpenCreateModal: () => void;
+  onOpenPhotoToReel?: () => void;
   onOpenNotifications?: () => void;
   onOpenGoogleLogin?: () => void;
   onOpenSettings?: () => void;
@@ -50,6 +52,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   darkMode,
   onToggleDarkMode,
   onOpenCreateModal,
+  onOpenPhotoToReel,
   onOpenNotifications,
   onOpenGoogleLogin,
   onOpenSettings,
@@ -200,6 +203,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <PlusSquare className="w-6 h-6 mx-auto xl:mx-0 stroke-[1.8] group-hover:scale-105 transition-transform" />
             <span className="hidden xl:inline text-sm font-medium">{t.create}</span>
           </button>
+
+          {/* Photo + Audio to Reel Creator */}
+          {onOpenPhotoToReel && (
+            <button
+              id="sidebar-photo-reel-btn"
+              onClick={onOpenPhotoToReel}
+              className="flex items-center gap-4 p-3 rounded-xl text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition group cursor-pointer"
+              title="Photo + Audio to Reel"
+            >
+              <ImagePlus className="w-6 h-6 mx-auto xl:mx-0 stroke-[1.8] text-rose-500 group-hover:scale-105 transition-transform" />
+              <span className="hidden xl:inline text-sm font-medium">Photo Reel</span>
+            </button>
+          )}
 
           {/* Profile link */}
           <button

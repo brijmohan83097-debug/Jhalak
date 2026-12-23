@@ -18,6 +18,7 @@ import {
   Film,
   User as UserIcon,
   Bell,
+  ImagePlus,
 } from 'lucide-react';
 import { NavTab, User } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -33,6 +34,7 @@ interface MobileNavProps {
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onOpenCreateModal: () => void;
+  onOpenPhotoToReel?: () => void;
   onShowNotifications?: () => void;
   onOpenGoogleLogin?: () => void;
   onOpenSettings?: () => void;
@@ -47,6 +49,7 @@ interface MobileNavProps {
 export const MobileHeader: React.FC<MobileNavProps> = ({
   onTabChange,
   onOpenSearch,
+  onOpenPhotoToReel,
   onShowNotifications,
   unreadAlertsCount = 0,
   searchableUsers = [],
@@ -177,7 +180,7 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
       </div>
 
       {/* 2. Top search bar: Search friends by name with live suggestions */}
-      <div ref={containerRef} className="relative flex-1 min-w-[140px] max-w-[260px] sm:max-w-xs">
+      <div ref={containerRef} className="relative flex-1 min-w-[100px] max-w-[260px] sm:max-w-xs">
         <div className="relative flex items-center w-full">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-rose-500 pointer-events-none" />
           <input
@@ -304,12 +307,26 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
         )}
       </div>
 
-      {/* 3. Top Notification Bell icon for new alerts */}
+      {/* 3. Photo + Audio to Reel quick creator button */}
+      {onOpenPhotoToReel && (
+        <button
+          id="top-header-photo-reel-btn"
+          type="button"
+          onClick={onOpenPhotoToReel}
+          className="relative flex-shrink-0 p-2 rounded-full text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition active:scale-95 cursor-pointer"
+          aria-label="Create Photo + Audio Reel"
+          title="Photo + Audio to Reel"
+        >
+          <ImagePlus className="w-5 h-5" />
+        </button>
+      )}
+
+      {/* 4. Top Notification Bell icon for new alerts */}
       <button
         id="top-header-notifications-btn"
         type="button"
         onClick={onShowNotifications}
-        className="relative flex-shrink-0 p-2 rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition active:scale-95 cursor-pointer ml-1"
+        className="relative flex-shrink-0 p-2 rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition active:scale-95 cursor-pointer"
         aria-label="View notifications & new alerts"
         title="Notifications & Alerts"
       >

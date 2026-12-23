@@ -11,6 +11,7 @@ import { AdMobNativeFeedAd } from './components/AdMobNativeFeedAd';
 import { adMobService, ADMOB_CONFIG } from './services/adMobService';
 import { StoryViewerModal } from './components/StoryViewerModal';
 import { CameraModal } from './components/CameraModal';
+import { PhotoToReelModal } from './components/PhotoToReelModal';
 import { ExploreView } from './components/ExploreView';
 import { ProfileView } from './components/ProfileView';
 import { DirectMessagesView } from './components/DirectMessagesView';
@@ -73,6 +74,8 @@ import {
   verifySupabaseConfig,
   signInWithGoogle,
   handleOAuthCallback,
+  hasPendingOAuthCallback,
+  isEmbeddedPreview,
   getAuthErrorMessage,
   subscribeToConversations as subscribeToFirestoreConversations,
   sendMessage as sendFirestoreMessage,
@@ -146,17 +149,12 @@ export default function App() {
 
   const [isGoogleAuthModalOpen, setIsGoogleAuthModalOpen] = useState(false);
   const [isGoogleAuthLoading, setIsGoogleAuthLoading] = useState(false);
-  const [isProcessingOAuthCallback, setIsProcessingOAuthCallback] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return (
-      window.location.pathname === '/auth/callback' ||
-      window.location.search.includes('code=') ||
-      window.location.search.includes('error=') ||
-      window.location.hash.includes('access_token=')
-    );
-  });
+  const [isProcessingOAuthCallback, setIsProcessingOAuthCallback] = useState<boolean>(() =>
+    hasPendingOAuthCallback()
+  );
   const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [isPhotoToReelOpen, setIsPhotoToReelOpen] = useState(false);
 
   // First app setup: Creator Niche Selection (shown once, saved permanently)
   const [showNicheSetup, setShowNicheSetup] = useState<boolean>(() => {
@@ -706,22 +704,37 @@ export default function App() {
       }
     });
 
-    // 2. Complete Supabase Google OAuth /auth/callback PKCE code/session exchange
+    let isMounted = true;
+    let authSessionResolved = false;
+
+    // 2. Complete Supabase Google OAuth /auth/callback PKCE code/hash/session exchange
     handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect }) => {
+      if (!isMounted) return;
+
       if (error) {
-        const msg = getAuthErrorMessage(error);
-        setGoogleAuthError(msg);
-        showToast(msg);
-        setIsGoogleAuthLoading(false);
-        setIsProcessingOAuthCallback(false);
+        // Never flash an expired error banner if a valid session already resolved
+        if (authSessionResolved || auth.currentUser) {
+          setGoogleAuthError(null);
+          setIsGoogleAuthModalOpen(false);
+          setIsGoogleAuthLoading(false);
+          setIsProcessingOAuthCallback(false);
+          return;
+        }
         if (hadPendingRedirect) {
+          const msg = getAuthErrorMessage(error);
+          setGoogleAuthError(msg);
+          showToast(msg);
           setIsGoogleAuthModalOpen(true);
         }
+        setIsGoogleAuthLoading(false);
+        setIsProcessingOAuthCallback(false);
         return;
       }
 
       if (authUser) {
+        authSessionResolved = true;
         setGoogleAuthError(null);
+        setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
         const realDisplayName = (authUser.displayName || '').trim();
         const email = (authUser.email || '').trim();
@@ -759,6 +772,7 @@ export default function App() {
           // safe background sync
         }
 
+        if (!isMounted) return;
         handleGoogleLoginSuccess(account);
       } else if (hadPendingRedirect) {
         setIsGoogleAuthLoading(false);
@@ -768,7 +782,13 @@ export default function App() {
 
     // 3. Subscribe to Supabase Auth state
     const unsubscribeAuth = subscribeToAuthState(async (fbUser) => {
+      if (!isMounted) return;
       if (fbUser) {
+        authSessionResolved = true;
+        setGoogleAuthError(null);
+        setIsGoogleAuthModalOpen(false);
+        setIsGoogleAuthLoading(false);
+        setIsProcessingOAuthCallback(false);
         try {
           const profile = await getUserProfile(fbUser.uid);
           const realDisplayName = (fbUser.displayName || '').trim();
@@ -942,6 +962,7 @@ export default function App() {
     window.addEventListener('jhalak:media_url_updated', handleMediaUrlUpdated);
 
     return () => {
+      isMounted = false;
       if (unsubscribeAuth) unsubscribeAuth();
       if (unsubscribePosts) unsubscribePosts();
       if (unsubscribeUsers) unsubscribeUsers();
@@ -3294,6 +3315,7 @@ export default function App() {
     setIsAuthenticated(true);
     setIsGuestMode(false);
     setSelectedProfileUser(null);
+    setGoogleAuthError(null);
     setIsGoogleAuthModalOpen(false);
 
     // Load this specific account's followed creators from Firestore
@@ -3351,6 +3373,12 @@ export default function App() {
 
   // Supabase Google OAuth trigger (redirects to ${window.location.origin}/auth/callback)
   const handleTriggerGoogleAuth = async () => {
+    if (isEmbeddedPreview()) {
+      setGoogleAuthError(null);
+      setIsGoogleAuthLoading(false);
+      setIsGoogleAuthModalOpen(true);
+      return;
+    }
     setIsGoogleAuthLoading(true);
     setGoogleAuthError(null);
     let redirectedToGoogle = false;
@@ -3414,6 +3442,8 @@ export default function App() {
     setCurrentUser(guestUser);
     setIsGuestMode(true);
     setIsAuthenticated(false);
+    setGoogleAuthError(null);
+    setIsGoogleAuthLoading(false);
     setIsGoogleAuthModalOpen(false);
     try {
       safeSetItem('jhalak_guest_mode', 'true');
@@ -3814,7 +3844,10 @@ export default function App() {
         />
         <GoogleAuthModal
           isOpen={isGoogleAuthModalOpen}
-          onClose={() => setIsGoogleAuthModalOpen(false)}
+          onClose={() => {
+            setGoogleAuthError(null);
+            setIsGoogleAuthModalOpen(false);
+          }}
           onLoginSuccess={handleGoogleLoginSuccess}
           onContinueAsGuest={handleExploreAsGuest}
           onShowToast={showToast}
@@ -3854,11 +3887,16 @@ export default function App() {
 
   if (isProcessingOAuthCallback) {
     return (
-      <div className="min-h-screen bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4">
+      <div
+        id="oauth-callback-loading"
+        role="status"
+        aria-live="polite"
+        className="min-h-screen bg-neutral-950 text-white flex flex-col items-center justify-center p-6 gap-4"
+      >
         <JhalakLogo size={56} showGlow />
         <div className="flex items-center gap-2.5 text-sm font-medium text-neutral-300">
           <div className="w-4 h-4 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
-          <span>Completing Google Sign-In...</span>
+          <span>Signing in...</span>
         </div>
       </div>
     );
@@ -3927,6 +3965,7 @@ export default function App() {
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode((d) => !d)}
           onOpenCreateModal={handleOpenCreateModal}
+          onOpenPhotoToReel={() => setIsPhotoToReelOpen(true)}
           onOpenNotifications={() => {
             setIsNotificationsModalOpen(true);
             setUnreadAlertsCount(0);
@@ -3961,6 +4000,7 @@ export default function App() {
               darkMode={darkMode}
               onToggleDarkMode={() => setDarkMode((d) => !d)}
               onOpenCreateModal={handleOpenCreateModal}
+              onOpenPhotoToReel={() => setIsPhotoToReelOpen(true)}
               onShowNotifications={() => {
                 setIsNotificationsModalOpen(true);
                 setUnreadAlertsCount(0);
@@ -4296,6 +4336,18 @@ export default function App() {
         />
       )}
 
+      {/* MODAL 2B: Photo + Audio to Reel Creator (no AI images) */}
+      <PhotoToReelModal
+        isOpen={isPhotoToReelOpen}
+        currentUser={currentUser}
+        onClose={() => setIsPhotoToReelOpen(false)}
+        onPostCreated={(newPost, newReel) => {
+          handlePostCreated(newPost, newReel);
+          setIsPhotoToReelOpen(false);
+        }}
+        onShowToast={showToast}
+      />
+
       {/* MODAL 3: Post Detail View */}
       {selectedPostDetail && (
         <PostDetailModal
@@ -4421,7 +4473,10 @@ export default function App() {
       {/* MODAL 7: Google Account & Login Modal */}
       <GoogleAuthModal
         isOpen={isGoogleAuthModalOpen}
-        onClose={() => setIsGoogleAuthModalOpen(false)}
+        onClose={() => {
+          setGoogleAuthError(null);
+          setIsGoogleAuthModalOpen(false);
+        }}
         onLoginSuccess={handleGoogleLoginSuccess}
         onContinueAsGuest={handleExploreAsGuest}
         onShowToast={showToast}

@@ -4,13 +4,21 @@ import {
   clearDebugEntries,
   disableDebugMode,
   getDebugEntries,
+  getDebugLastRedirectTo,
+  getDebugOAuthDiagnostics,
   getInitialDebugUrl,
   isDebugModeEnabled,
   redactQueryString,
   subscribeDebugUpdates,
   type DebugEntry,
+  type DebugOAuthDiagnostics,
 } from '../utils/debugTracker';
-import { isSupabaseConfigured, SUPABASE_URL, supabase } from '../lib/supabase';
+import {
+  isSupabaseConfigured,
+  SUPABASE_URL,
+  SUPABASE_PKCE_VERIFIER_KEY,
+  supabase,
+} from '../lib/supabase';
 
 interface ProbeResult {
   name: string;
@@ -24,6 +32,9 @@ export const DebugAuthPanel: React.FC = () => {
   const [enabled, setEnabled] = useState<boolean>(() => isDebugModeEnabled());
   const [minimized, setMinimized] = useState(false);
   const [entries, setEntries] = useState<DebugEntry[]>(() => getDebugEntries());
+  const [oauthDiag, setOauthDiag] = useState<DebugOAuthDiagnostics | null>(() =>
+    getDebugOAuthDiagnostics()
+  );
   const [authSummary, setAuthSummary] = useState<string>('checking...');
   const [copied, setCopied] = useState(false);
   const [isProbing, setIsProbing] = useState(false);
@@ -34,6 +45,7 @@ export const DebugAuthPanel: React.FC = () => {
     const unsub = subscribeDebugUpdates(() => {
       setEnabled(isDebugModeEnabled());
       setEntries(getDebugEntries());
+      setOauthDiag(getDebugOAuthDiagnostics());
     });
 
     if (supabase) {
@@ -58,6 +70,32 @@ export const DebugAuthPanel: React.FC = () => {
   }, [enabled]);
 
   if (!enabled) return null;
+
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const redirectToUrl =
+    oauthDiag?.redirectTo ||
+    getDebugLastRedirectTo() ||
+    (currentOrigin ? `${currentOrigin}/auth/callback` : '');
+  const originMatchesRedirect = (() => {
+    if (!currentOrigin || !redirectToUrl) return false;
+    try {
+      return new URL(redirectToUrl).origin === currentOrigin;
+    } catch {
+      return false;
+    }
+  })();
+  const liveVerifierState = (() => {
+    if (typeof window === 'undefined') return { local: false, session: false };
+    let local = false;
+    let session = false;
+    try {
+      local = Boolean(window.localStorage?.getItem(SUPABASE_PKCE_VERIFIER_KEY));
+    } catch {}
+    try {
+      session = Boolean(window.sessionStorage?.getItem(SUPABASE_PKCE_VERIFIER_KEY));
+    } catch {}
+    return { local, session };
+  })();
 
   const initialUrl = getInitialDebugUrl();
   const currentUrl =
@@ -116,10 +154,14 @@ export const DebugAuthPanel: React.FC = () => {
   const handleCopy = () => {
     const report = JSON.stringify(
       {
-        origin: typeof window !== 'undefined' ? window.location.origin : '',
+        origin: currentOrigin,
+        redirectTo: redirectToUrl,
+        originMatchesRedirect,
         supabaseUrl: SUPABASE_URL,
         supabaseConfigured: isSupabaseConfigured,
         authSummary,
+        oauthDiagnostics: oauthDiag,
+        liveVerifierState,
         initialUrl,
         currentUrl,
         probeResults,
@@ -216,6 +258,53 @@ export const DebugAuthPanel: React.FC = () => {
             <div className="text-neutral-400">
               Auth: <span className="text-neutral-100">{authSummary}</span>
             </div>
+          </div>
+
+          {/* OAuth Callback Diagnostics */}
+          <div className="rounded-lg bg-neutral-900/80 border border-neutral-800 p-2 space-y-1">
+            <div className="font-semibold text-amber-300">OAuth Callback Diagnostics</div>
+            <div className="text-neutral-400">
+              reason:{' '}
+              <span
+                className={
+                  !oauthDiag
+                    ? 'text-neutral-300'
+                    : oauthDiag.reason === 'ok'
+                    ? 'text-emerald-400 font-bold'
+                    : 'text-rose-400 font-bold'
+                }
+              >
+                {oauthDiag ? oauthDiag.reason : '(no callback captured)'}
+              </span>
+            </div>
+            <div className="text-neutral-400 break-all">
+              origin: <span className="text-neutral-200">{currentOrigin || '(none)'}</span>
+            </div>
+            <div className="text-neutral-400 break-all">
+              redirectTo:{' '}
+              <span className={originMatchesRedirect ? 'text-emerald-300' : 'text-rose-300'}>
+                {redirectToUrl || '(none)'}
+              </span>{' '}
+              <span className={originMatchesRedirect ? 'text-emerald-400' : 'text-rose-400'}>
+                [{originMatchesRedirect ? 'MATCH' : 'MISMATCH'}]
+              </span>
+            </div>
+            <div className="text-neutral-400">
+              PKCE verifier (callback):{' '}
+              <span className="text-neutral-200">
+                local={oauthDiag ? String(oauthDiag.verifierInLocalStorage) : 'n/a'}, session=
+                {oauthDiag ? String(oauthDiag.verifierInSessionStorage) : 'n/a'}
+              </span>
+            </div>
+            <div className="text-neutral-400">
+              PKCE verifier (now):{' '}
+              <span className="text-neutral-200">
+                local={String(liveVerifierState.local)}, session={String(liveVerifierState.session)}
+              </span>
+            </div>
+            {oauthDiag?.detail && (
+              <div className="text-rose-200/90 text-[10px] break-all">{oauthDiag.detail}</div>
+            )}
           </div>
 
           {/* Captured URL Query / Hash */}

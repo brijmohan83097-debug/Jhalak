@@ -1,14 +1,23 @@
 /**
- * Real Audio & Royalty-Free Music Service
- * Provides Hindi & Bhojpuri sample tracks, live search, royalty-free audio catalog,
- * and resilient playback streaming (HTMLAudio + Web Audio API fallback) for Jhalak Reels & Posts.
+ * Verified Audio Service for Jhalak Reels (Supabase project giknffyesvkxszcktwsh)
+ *
+ * Serves ONLY:
+ * 1. Verified / licensed audio tracks stored in Supabase Storage (`media/audio/*`)
+ * 2. Audio files uploaded by the user in the current session (with rights confirmation)
+ *
+ * No unverified third-party commercial catalog (Apple/iTunes, Pixabay, etc.) is queried.
  */
 
-import {
-  HINDI_BHOJPURI_SAMPLE_TRACKS,
-  SAMPLE_COVER_ASSETS,
-  TrackLanguage,
-} from '../data/sampleAudioTracks';
+import { SAMPLE_COVER_ASSETS, TrackLanguage } from '../data/sampleAudioTracks';
+import { listSupabaseAudioTracks } from './supabaseService';
+
+export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg'] as const;
+export const MAX_CUSTOM_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+export const MIN_CUSTOM_AUDIO_DURATION_SEC = 1;
+export const MAX_CUSTOM_AUDIO_DURATION_SEC = 180; // 3 minutes
+
+export const AUDIO_RIGHTS_CONFIRMATION_TEXT =
+  'I confirm I own or have rights/license to use this audio.';
 
 export interface RealAudioTrack {
   id: string;
@@ -18,339 +27,310 @@ export interface RealAudioTrack {
   category: string;
   duration: string;
   durationSeconds: number;
-  previewUrl: string; // direct playable MP3/AAC audio URL
+  previewUrl: string; // Supabase Storage public URL or current-session object URL
   coverUrl: string;
-  source: 'Pixabay Audio' | 'Royalty-Free Open' | 'Apple Music' | 'Trending';
+  source: 'Supabase Storage' | 'User Upload';
+  licenseLabel: 'Licensed / Original';
   isRoyaltyFree: boolean;
+  isCustomUpload?: boolean;
+  rightsConfirmed?: boolean;
+  file?: File;
   tags: string[];
   notes?: number[];
   tempo?: number;
 }
 
-const SAMPLE_REAL_TRACKS: RealAudioTrack[] = HINDI_BHOJPURI_SAMPLE_TRACKS.map((track) => ({
-  id: track.id,
-  title: track.title,
-  artist: track.artist,
-  language: track.language,
-  category: track.category,
-  duration: track.duration,
-  durationSeconds: 30,
-  previewUrl: track.audioUrl,
-  coverUrl: track.coverUrl,
-  source: 'Pixabay Audio',
-  isRoyaltyFree: true,
-  tags: track.tags,
-  notes: track.notes,
-  tempo: track.tempo,
-}));
+export interface AudioValidationResult {
+  valid: boolean;
+  error?: string;
+  durationSec: number;
+  ext: string;
+}
 
-// Built-in curated Hindi, Bhojpuri & royalty-free audio tracks
-export const CURATED_ROYALTY_FREE_TRACKS: RealAudioTrack[] = [
-  ...SAMPLE_REAL_TRACKS,
-  {
-    id: 'pix-lofi-1',
-    title: 'Morning Coffee Lofi Chill',
-    artist: 'Pixabay Free Audio Community',
-    language: 'Hindi',
-    category: 'Lofi Beats',
-    duration: '0:30',
-    durationSeconds: 30,
-    previewUrl:
-      'https://cdn.pixabay.com/download/audio/2022/05/27/audio_1808fbf07a.mp3?filename=lofi-study-112191.mp3',
-    coverUrl: SAMPLE_COVER_ASSETS.hindiRomantic,
-    source: 'Pixabay Audio',
+// Preserved empty export so existing consumers compile without showing unverified third-party tracks
+export const CURATED_ROYALTY_FREE_TRACKS: RealAudioTrack[] = [];
+
+// Current-session user-uploaded tracks (never contains unverified external tracks)
+let sessionUploadedTracks: RealAudioTrack[] = [];
+const sessionListeners = new Set<() => void>();
+
+function notifySessionListeners() {
+  sessionListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {}
+  });
+}
+
+export function getSessionAudioTracks(): RealAudioTrack[] {
+  return [...sessionUploadedTracks];
+}
+
+export function addSessionAudioTrack(track: RealAudioTrack): void {
+  const normalized: RealAudioTrack = {
+    ...track,
+    source: 'User Upload',
+    licenseLabel: 'Licensed / Original',
     isRoyaltyFree: true,
-    tags: ['lofi', 'chill', 'study', 'relax', 'reels', 'royalty-free'],
-    notes: [330, 392, 440, 493, 440, 392],
-    tempo: 90,
-  },
-  {
-    id: 'pix-beat-2',
-    title: 'Energetic Vlog Hip-Hop Beat',
-    artist: 'Pixabay Music Creator',
-    language: 'Hindi',
-    category: 'Vlog Pop',
-    duration: '0:30',
-    durationSeconds: 30,
-    previewUrl:
-      'https://cdn.pixabay.com/download/audio/2022/01/18/audio_d0a13f69d2.mp3?filename=electronic-future-beats-117997.mp3',
-    coverUrl: SAMPLE_COVER_ASSETS.hindiDance,
-    source: 'Pixabay Audio',
-    isRoyaltyFree: true,
-    tags: ['vlog', 'hiphop', 'energy', 'dance', 'urban', 'royalty-free'],
-    notes: [440, 523, 587, 659, 587, 523],
-    tempo: 126,
-  },
-  {
-    id: 'pix-cinematic-3',
-    title: 'Indian Flute & Classical Sitar Meditation',
-    artist: 'Desi Folk Studio (Royalty Free)',
-    language: 'Hindi',
-    category: 'Folk & Dholak',
-    duration: '0:30',
-    durationSeconds: 30,
-    previewUrl:
-      'https://cdn.pixabay.com/download/audio/2021/08/04/audio_12b0c7443c.mp3?filename=meditation-flute-relax-6047.mp3',
-    coverUrl: SAMPLE_COVER_ASSETS.bhojpuriFolk,
-    source: 'Pixabay Audio',
-    isRoyaltyFree: true,
-    tags: ['flute', 'sitar', 'classical', 'indian', 'peaceful', 'folk'],
-    notes: [330, 392, 440, 523, 659, 587, 523],
-    tempo: 96,
-  },
-  {
-    id: 'pix-dholak-4',
-    title: 'Desi Wedding Dholak & Shehnai Beat',
-    artist: 'Purvanchal Beats Studio',
-    language: 'Bhojpuri',
-    category: 'Folk & Dholak',
-    duration: '0:30',
-    durationSeconds: 30,
-    previewUrl:
-      'https://cdn.pixabay.com/download/audio/2022/03/15/audio_c8c8a73467.mp3?filename=indian-tabla-groove-21849.mp3',
-    coverUrl: SAMPLE_COVER_ASSETS.bhojpuriDj,
-    source: 'Royalty-Free Open',
-    isRoyaltyFree: true,
-    tags: ['dholak', 'tabla', 'bhojpuri', 'wedding', 'dance', 'folk'],
-    notes: [392, 440, 523, 587, 523, 440, 392],
-    tempo: 132,
-  },
-  {
-    id: 'pix-acoustic-5',
-    title: 'Feel Good Acoustic Sunshine',
-    artist: 'Pixabay Acoustic Lab',
-    language: 'Hindi',
-    category: 'Acoustic',
-    duration: '0:30',
-    durationSeconds: 30,
-    previewUrl:
-      'https://cdn.pixabay.com/download/audio/2022/03/10/audio_c35043a9d9.mp3?filename=happy-day-113985.mp3',
-    coverUrl: SAMPLE_COVER_ASSETS.hindiRomantic,
-    source: 'Pixabay Audio',
-    isRoyaltyFree: true,
-    tags: ['guitar', 'sunshine', 'happy', 'acoustic', 'travel'],
-    notes: [440, 523, 587, 659, 523, 440],
-    tempo: 110,
-  },
-  {
-    id: 'pix-cinematic-6',
-    title: 'Epic Cinematic Trailer Surge',
-    artist: 'Pixabay Cinema Scores',
-    language: 'Hindi',
-    category: 'Cinematic',
-    duration: '0:30',
-    durationSeconds: 30,
-    previewUrl:
-      'https://cdn.pixabay.com/download/audio/2022/08/02/audio_884fe92c21.mp3?filename=cinematic-time-lapse-115672.mp3',
-    coverUrl: SAMPLE_COVER_ASSETS.hindiDance,
-    source: 'Pixabay Audio',
-    isRoyaltyFree: true,
-    tags: ['epic', 'cinematic', 'surge', 'drama', 'timelapse'],
-    notes: [330, 392, 440, 493, 523, 659],
-    tempo: 112,
-  },
-];
+    isCustomUpload: true,
+  };
+  sessionUploadedTracks = [
+    normalized,
+    ...sessionUploadedTracks.filter((t) => t.id !== normalized.id),
+  ];
+  notifySessionListeners();
+}
+
+export function removeSessionAudioTrack(trackId: string): void {
+  const found = sessionUploadedTracks.find((t) => t.id === trackId);
+  if (found?.previewUrl?.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(found.previewUrl);
+    } catch {}
+  }
+  sessionUploadedTracks = sessionUploadedTracks.filter((t) => t.id !== trackId);
+  notifySessionListeners();
+}
+
+export function subscribeSessionAudioTracks(listener: () => void): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
+export function formatAudioDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+export function validateCustomAudioFile(file: File): Promise<AudioValidationResult> {
+  return new Promise((resolve) => {
+    if (!file || file.size <= 0) {
+      resolve({ valid: false, error: 'Selected audio file is empty.', durationSec: 0, ext: '' });
+      return;
+    }
+
+    const nameParts = file.name.toLowerCase().split('.');
+    const ext = nameParts.length > 1 ? nameParts.pop() || '' : '';
+    const mime = (file.type || '').toLowerCase();
+
+    const allowedExt = (ALLOWED_AUDIO_EXTENSIONS as readonly string[]).includes(ext);
+    const allowedMime =
+      mime === 'audio/mpeg' ||
+      mime === 'audio/mp3' ||
+      mime === 'audio/wav' ||
+      mime === 'audio/x-wav' ||
+      mime === 'audio/wave' ||
+      mime === 'audio/mp4' ||
+      mime === 'audio/x-m4a' ||
+      mime === 'audio/m4a' ||
+      mime === 'audio/ogg' ||
+      mime === 'application/ogg';
+
+    if (!allowedExt && !allowedMime) {
+      resolve({
+        valid: false,
+        error: 'Unsupported format. Please upload an MP3, WAV, M4A, or OGG file.',
+        durationSec: 0,
+        ext,
+      });
+      return;
+    }
+
+    if (file.size > MAX_CUSTOM_AUDIO_SIZE_BYTES) {
+      const mb = (file.size / (1024 * 1024)).toFixed(1);
+      resolve({
+        valid: false,
+        error: `Audio file is too large (${mb} MB). Maximum allowed size is 25 MB.`,
+        durationSec: 0,
+        ext: ext || 'mp3',
+      });
+      return;
+    }
+
+    const objUrl = URL.createObjectURL(file);
+    const audio = document.createElement('audio');
+    let settled = false;
+
+    const finish = (result: AudioValidationResult) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      try {
+        audio.onloadedmetadata = null;
+        audio.onerror = null;
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {}
+      try {
+        URL.revokeObjectURL(objUrl);
+      } catch {}
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => {
+      // Allow file if metadata read stalls on exotic mobile decoders
+      finish({ valid: true, durationSec: 0, ext: ext || 'mp3' });
+    }, 4000);
+
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => {
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      if (dur > 0 && dur < MIN_CUSTOM_AUDIO_DURATION_SEC) {
+        finish({
+          valid: false,
+          error: 'Audio clip is too short. Minimum duration is 1 second.',
+          durationSec: dur,
+          ext: ext || 'mp3',
+        });
+        return;
+      }
+      if (dur > MAX_CUSTOM_AUDIO_DURATION_SEC) {
+        finish({
+          valid: false,
+          error: `Audio is too long (${formatAudioDuration(dur)}). Maximum allowed duration is 3:00 (180s).`,
+          durationSec: dur,
+          ext: ext || 'mp3',
+        });
+        return;
+      }
+      finish({ valid: true, durationSec: dur, ext: ext || 'mp3' });
+    };
+
+    audio.onerror = () => {
+      finish({
+        valid: false,
+        error: 'Could not read audio file metadata. Please try a valid MP3, WAV, M4A, or OGG file.',
+        durationSec: 0,
+        ext: ext || 'mp3',
+      });
+    };
+
+    audio.src = objUrl;
+  });
+}
+
+function getCoverForLanguage(language?: string): string {
+  const lower = (language || '').toLowerCase();
+  if (lower.includes('bhojpuri')) return SAMPLE_COVER_ASSETS.bhojpuriFolk;
+  if (lower.includes('dholak') || lower.includes('folk')) return SAMPLE_COVER_ASSETS.bhojpuriDj;
+  if (lower.includes('dance') || lower.includes('beat')) return SAMPLE_COVER_ASSETS.hindiDance;
+  return SAMPLE_COVER_ASSETS.hindiRomantic;
+}
 
 function matchesTrackCategory(track: RealAudioTrack, category: string): boolean {
   if (!category || category === 'All') return true;
   const catLower = category.toLowerCase();
-  if (catLower === 'royalty-free') return track.isRoyaltyFree;
+  if (catLower === 'my audio') return Boolean(track.isCustomUpload);
+  if (catLower === 'licensed' || catLower === 'original' || catLower === 'royalty-free') {
+    return track.isRoyaltyFree;
+  }
   if (track.language && track.language.toLowerCase() === catLower) return true;
   if (track.category.toLowerCase().includes(catLower)) return true;
   return track.tags.some((tag) => tag.toLowerCase().includes(catLower));
 }
 
+let cachedSupabaseTracks: RealAudioTrack[] | null = null;
+let lastSupabaseFetchAt = 0;
+const SUPABASE_AUDIO_CACHE_TTL_MS = 30_000;
+
+export async function fetchVerifiedSupabaseAudioTracks(
+  forceRefresh = false
+): Promise<RealAudioTrack[]> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedSupabaseTracks !== null &&
+    now - lastSupabaseFetchAt < SUPABASE_AUDIO_CACHE_TTL_MS
+  ) {
+    return cachedSupabaseTracks;
+  }
+
+  const objects = await listSupabaseAudioTracks();
+  cachedSupabaseTracks = objects.map((obj) => ({
+    id: obj.id,
+    title: obj.title,
+    artist: 'Jhalak Licensed Audio',
+    language: obj.language || 'Original',
+    category: obj.language || 'Original',
+    duration: 'Licensed',
+    durationSeconds: 30,
+    previewUrl: obj.audioUrl,
+    coverUrl: getCoverForLanguage(obj.language),
+    source: 'Supabase Storage',
+    licenseLabel: 'Licensed / Original',
+    isRoyaltyFree: true,
+    tags: [
+      'licensed',
+      'original',
+      'supabase',
+      (obj.language || 'original').toLowerCase(),
+    ],
+  }));
+  lastSupabaseFetchAt = now;
+  return cachedSupabaseTracks;
+}
+
 /**
- * Search real audio tracks via local Hindi/Bhojpuri catalog + live Apple/iTunes Music Search API
+ * Search ONLY verified Supabase Storage audio tracks + current-session user uploads.
  */
 export async function searchRealAudioTracks(
   query: string,
   category: string = 'All'
 ): Promise<RealAudioTrack[]> {
-  const cleanQuery = query.trim();
+  const supabaseTracks = await fetchVerifiedSupabaseAudioTracks();
+  const combined = [...getSessionAudioTracks(), ...supabaseTracks];
 
-  // If query is empty, return curated Hindi, Bhojpuri & royalty-free tracks filtered by category
-  if (!cleanQuery) {
-    return CURATED_ROYALTY_FREE_TRACKS.filter((t) => matchesTrackCategory(t, category));
-  }
+  const q = query.trim().toLowerCase();
+  const filteredByQuery = !q
+    ? combined
+    : combined.filter(
+        (t) =>
+          t.title.toLowerCase().includes(q) ||
+          t.artist.toLowerCase().includes(q) ||
+          (t.language && t.language.toLowerCase().includes(q)) ||
+          t.category.toLowerCase().includes(q) ||
+          t.tags.some((tag) => tag.toLowerCase().includes(q))
+      );
 
-  const q = cleanQuery.toLowerCase();
-  const localMatches = CURATED_ROYALTY_FREE_TRACKS.filter(
-    (t) =>
-      t.title.toLowerCase().includes(q) ||
-      t.artist.toLowerCase().includes(q) ||
-      (t.language && t.language.toLowerCase().includes(q)) ||
-      t.category.toLowerCase().includes(q) ||
-      t.tags.some((tag) => tag.toLowerCase().includes(q))
-  );
-
-  try {
-    const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
-      cleanQuery
-    )}&media=music&entity=song&limit=24`;
-
-    const response = await fetch(itunesUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      const apiResults: RealAudioTrack[] = (data.results || [])
-        .filter((item: any) => item.previewUrl && item.trackName)
-        .map((item: any) => {
-          const durationSeconds = item.trackTimeMillis
-            ? Math.round(item.trackTimeMillis / 1000)
-            : 30;
-          const mins = Math.floor(durationSeconds / 60);
-          const secs = durationSeconds % 60;
-          const durationStr = `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-
-          return {
-            id: `itunes-${item.trackId}`,
-            title: item.trackName,
-            artist: item.artistName || 'Creator Track',
-            language: q.includes('bhojpuri') ? 'Bhojpuri' : q.includes('hindi') ? 'Hindi' : undefined,
-            category: item.primaryGenreName || 'Trending',
-            duration: durationStr,
-            durationSeconds,
-            previewUrl: item.previewUrl,
-            coverUrl:
-              item.artworkUrl100 ||
-              item.artworkUrl60 ||
-              SAMPLE_COVER_ASSETS.hindiDance,
-            source: 'Apple Music',
-            isRoyaltyFree: true,
-            tags: [
-              (item.primaryGenreName || '').toLowerCase(),
-              (item.artistName || '').toLowerCase(),
-              'music',
-              'reels',
-            ],
-          };
-        });
-
-      const combined = [...localMatches, ...apiResults];
-      return combined.filter((t) => matchesTrackCategory(t, category));
-    }
-  } catch {
-    // Fall back cleanly to local curated tracks
-  }
-
-  return localMatches.filter((t) => matchesTrackCategory(t, category));
+  return filteredByQuery.filter((t) => matchesTrackCategory(t, category));
 }
 
 /**
- * Singleton Audio Player for Real Audio Previews with automatic Web Audio fallback
+ * Singleton Audio Player for Real Audio Previews
  */
 class RealAudioPlayer {
   private currentAudio: HTMLAudioElement | null = null;
   private currentTrackId: string | null = null;
-  private isFallbackPlaying = false;
-  private synthCtx: AudioContext | null = null;
-  private synthIntervalId: number | null = null;
-  private synthStopTimerId: number | null = null;
   private onStateChange: ((isPlaying: boolean, trackId: string | null) => void) | null = null;
 
   public setListener(listener: (isPlaying: boolean, trackId: string | null) => void) {
     this.onStateChange = listener;
   }
 
-  private stopSynthFallback() {
-    if (this.synthIntervalId !== null) {
-      window.clearInterval(this.synthIntervalId);
-      this.synthIntervalId = null;
-    }
-    if (this.synthStopTimerId !== null) {
-      window.clearTimeout(this.synthStopTimerId);
-      this.synthStopTimerId = null;
-    }
-    if (this.synthCtx) {
-      try {
-        this.synthCtx.close().catch(() => {});
-      } catch {}
-      this.synthCtx = null;
-    }
-    this.isFallbackPlaying = false;
-  }
-
-  private startSynthFallback(track: { id: string; notes?: number[]; tempo?: number }) {
-    this.stopSynthFallback();
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) {
+  public playTrack(track: { id: string; previewUrl: string; notes?: number[]; tempo?: number }) {
+    if (this.currentTrackId === track.id && this.currentAudio) {
+      if (!this.currentAudio.paused) {
+        this.currentAudio.pause();
+        this.onStateChange?.(false, track.id);
+        return;
+      }
+      this.currentAudio.play().catch(() => {
         this.currentTrackId = null;
         this.onStateChange?.(false, null);
-        return;
-      }
-
-      const ctx = new AudioCtx();
-      this.synthCtx = ctx;
-      this.currentTrackId = track.id;
-      this.isFallbackPlaying = true;
-      const notes = track.notes && track.notes.length > 0 ? track.notes : [392, 440, 523, 587, 523, 440];
-      const bpm = track.tempo || 122;
-      const stepMs = Math.max(170, Math.round((60 / bpm) * 500));
-      let step = 0;
-
-      const playStep = () => {
-        if (!this.synthCtx || this.synthCtx.state === 'closed') return;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = step % 2 === 0 ? 'triangle' : 'sine';
-        osc.frequency.value = notes[step % notes.length];
-        gain.gain.setValueAtTime(0.08, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + stepMs / 1000);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + stepMs / 1000);
-        step += 1;
-      };
-
-      playStep();
-      this.synthIntervalId = window.setInterval(playStep, stepMs);
+      });
       this.onStateChange?.(true, track.id);
-
-      // Stop automatically after 30s preview window
-      this.synthStopTimerId = window.setTimeout(() => {
-        this.stop();
-      }, 30000);
-    } catch {
-      this.currentTrackId = null;
-      this.isFallbackPlaying = false;
-      this.onStateChange?.(false, null);
-    }
-  }
-
-  public playTrack(track: { id: string; previewUrl: string; notes?: number[]; tempo?: number }) {
-    // Toggle play/pause when tapping the currently active track
-    if (this.currentTrackId === track.id) {
-      if (this.isFallbackPlaying) {
-        this.stop();
-        return;
-      }
-      if (this.currentAudio) {
-        if (!this.currentAudio.paused) {
-          this.currentAudio.pause();
-          this.onStateChange?.(false, track.id);
-          return;
-        }
-        this.currentAudio.play().catch(() => {
-          this.startSynthFallback(track);
-        });
-        this.onStateChange?.(true, track.id);
-        return;
-      }
+      return;
     }
 
-    // Stop any previous playback
     this.stop();
 
     if (!track.previewUrl) {
-      this.startSynthFallback(track);
+      this.onStateChange?.(false, null);
       return;
     }
 
@@ -366,7 +346,7 @@ class RealAudioPlayer {
     };
 
     audio.onpause = () => {
-      if (this.currentTrackId === track.id && !this.isFallbackPlaying) {
+      if (this.currentTrackId === track.id) {
         this.onStateChange?.(false, track.id);
       }
     };
@@ -381,20 +361,21 @@ class RealAudioPlayer {
     audio.onerror = () => {
       if (this.currentTrackId === track.id) {
         this.currentAudio = null;
-        this.startSynthFallback(track);
+        this.currentTrackId = null;
+        this.onStateChange?.(false, null);
       }
     };
 
     audio.play().catch(() => {
       if (this.currentTrackId === track.id) {
         this.currentAudio = null;
-        this.startSynthFallback(track);
+        this.currentTrackId = null;
+        this.onStateChange?.(false, null);
       }
     });
   }
 
   public stop() {
-    this.stopSynthFallback();
     if (this.currentAudio) {
       try {
         this.currentAudio.onplay = null;
@@ -415,7 +396,7 @@ class RealAudioPlayer {
   }
 
   public isPlaying(): boolean {
-    return this.isFallbackPlaying || !!(this.currentAudio && !this.currentAudio.paused);
+    return !!(this.currentAudio && !this.currentAudio.paused);
   }
 }
 

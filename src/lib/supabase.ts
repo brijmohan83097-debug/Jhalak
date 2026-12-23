@@ -25,34 +25,67 @@ export const SUPABASE_STORAGE_BUCKET = 'media';
 
 export const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
+export const SUPABASE_AUTH_STORAGE_KEY = 'jhalak-reels-supabase-auth';
+export const SUPABASE_PKCE_VERIFIER_KEY = `${SUPABASE_AUTH_STORAGE_KEY}-code-verifier`;
+
 // Safe auth storage adapter so session persistence works cleanly across production,
 // preview deployments, private browsing, and embedded webviews without throwing.
+// Mirrors only the ephemeral PKCE code_verifier across localStorage + sessionStorage
+// to reduce missing_verifier failures during mobile redirects while removing both on cleanup.
 const memoryAuthStorage = new Map<string, string>();
+const isVerifierKey = (key: string): boolean => key.endsWith('-code-verifier');
+
 const safeAuthStorage = {
   getItem: (key: string): string | null => {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        return window.localStorage.getItem(key);
+        const val = window.localStorage.getItem(key);
+        if (val !== null) return val;
       }
     } catch {}
+    if (isVerifierKey(key)) {
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          const val = window.sessionStorage.getItem(key);
+          if (val !== null) return val;
+        }
+      } catch {}
+    }
     return memoryAuthStorage.get(key) ?? null;
   },
   setItem: (key: string, value: string): void => {
+    let wrote = false;
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(key, value);
-        return;
+        wrote = true;
       }
     } catch {}
-    memoryAuthStorage.set(key, value);
+    if (isVerifierKey(key)) {
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.setItem(key, value);
+          wrote = true;
+        }
+      } catch {}
+    }
+    if (!wrote) {
+      memoryAuthStorage.set(key, value);
+    }
   },
   removeItem: (key: string): void => {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem(key);
-        return;
       }
     } catch {}
+    if (isVerifierKey(key)) {
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.removeItem(key);
+        }
+      } catch {}
+    }
     memoryAuthStorage.delete(key);
   },
 };
@@ -62,9 +95,11 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
       auth: {
         persistSession: true,
         autoRefreshToken: true,
-        detectSessionInUrl: true,
+        // Single-flight URL exchange is handled explicitly by handleOAuthCallback()
+        // to avoid racing with supabase-js auto-detection and double-consuming PKCE codes.
+        detectSessionInUrl: false,
         flowType: 'pkce',
-        storageKey: 'jhalak-reels-supabase-auth',
+        storageKey: SUPABASE_AUTH_STORAGE_KEY,
         storage: typeof window !== 'undefined' ? safeAuthStorage : undefined,
       },
     })
