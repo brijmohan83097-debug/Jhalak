@@ -20,6 +20,7 @@ export interface DebugUrlSnapshot {
 
 export type OAuthCallbackReason =
   | 'ok'
+  | 'cancelled'
   | 'missing_verifier'
   | 'exchange_error'
   | 'hash_error'
@@ -31,6 +32,8 @@ export interface DebugOAuthDiagnostics {
   currentOrigin: string;
   redirectTo: string;
   originMatchesRedirect: boolean;
+  isVercelPreview?: boolean;
+  sessionStatus?: string;
   verifierInLocalStorage: boolean;
   verifierInSessionStorage: boolean;
   hadCode: boolean;
@@ -171,6 +174,9 @@ export function recordDebugLastRedirectTo(redirectTo: string): void {
   try {
     window.sessionStorage.setItem(DEBUG_REDIRECT_TO_KEY, redirectTo);
   } catch {}
+  try {
+    window.localStorage.setItem(DEBUG_REDIRECT_TO_KEY, redirectTo);
+  } catch {}
   emitUpdate();
 }
 
@@ -178,7 +184,11 @@ export function getDebugLastRedirectTo(): string {
   if (lastRedirectTo) return lastRedirectTo;
   if (typeof window === 'undefined') return '';
   try {
-    return window.sessionStorage.getItem(DEBUG_REDIRECT_TO_KEY) || '';
+    const sVal = window.sessionStorage.getItem(DEBUG_REDIRECT_TO_KEY);
+    if (sVal) return sVal;
+  } catch {}
+  try {
+    return window.localStorage.getItem(DEBUG_REDIRECT_TO_KEY) || '';
   } catch {
     return '';
   }
@@ -269,6 +279,7 @@ export function initDebugTracker(): void {
   // Capture the current URL whenever it has callback params or no snapshot exists yet
   const hasCallbackParams =
     window.location.pathname === '/auth/callback' ||
+    window.location.pathname === '/auth/callback/' ||
     window.location.search.includes('code=') ||
     window.location.search.includes('error=') ||
     window.location.hash.includes('access_token=') ||

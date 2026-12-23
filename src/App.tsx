@@ -153,6 +153,7 @@ export default function App() {
     hasPendingOAuthCallback()
   );
   const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
+  const shownOAuthCallbackNoticeRef = useRef<boolean>(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [isPhotoToReelOpen, setIsPhotoToReelOpen] = useState(false);
 
@@ -822,27 +823,35 @@ export default function App() {
     let isMounted = true;
     let authSessionResolved = false;
 
+    const handlePageShow = () => {
+      setIsGoogleAuthLoading(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+
     // 2. Complete Supabase Google OAuth /auth/callback PKCE code/hash/session exchange
-    handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect }) => {
+    handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect, cancelled }) => {
       if (!isMounted) return;
 
       if (error) {
-        // Never flash an expired error banner if a valid session already resolved
-        if (authSessionResolved || auth.currentUser) {
-          setGoogleAuthError(null);
-          setIsGoogleAuthModalOpen(false);
-          setIsGoogleAuthLoading(false);
-          setIsProcessingOAuthCallback(false);
-          return;
-        }
-        if (hadPendingRedirect) {
-          const msg = getAuthErrorMessage(error);
-          setGoogleAuthError(msg);
-          showToast(msg);
-          setIsGoogleAuthModalOpen(true);
-        }
+        // Always clear stale errors and close the auth modal cleanly back to the normal feed
+        setGoogleAuthError(null);
+        setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
         setIsProcessingOAuthCallback(false);
+
+        if (authSessionResolved || auth.currentUser) {
+          return;
+        }
+
+        setIsGuestMode(true);
+        if (hadPendingRedirect && !shownOAuthCallbackNoticeRef.current) {
+          shownOAuthCallbackNoticeRef.current = true;
+          showToast(
+            cancelled
+              ? 'Google sign-in cancelled.'
+              : getAuthErrorMessage(error)
+          );
+        }
         return;
       }
 
@@ -867,8 +876,9 @@ export default function App() {
           supabaseUid: authUser.uid,
         };
 
+        let syncedProfile: Partial<User> | null = null;
         try {
-          await syncUserProfile({
+          syncedProfile = await syncUserProfile({
             id: authUser.uid,
             name: rawName,
             username: cleanUsername,
@@ -884,11 +894,16 @@ export default function App() {
             lastUploadDate: new Date().toISOString().split('T')[0],
           });
         } catch {
-          // safe background sync
+          // safe background sync — never blocks sign-in or Follow/Like mutations
         }
 
         if (!isMounted) return;
-        handleGoogleLoginSuccess(account);
+        handleGoogleLoginSuccess({
+          ...account,
+          username: syncedProfile?.username || account.username,
+          name: syncedProfile?.name || account.name,
+          avatar: syncedProfile?.avatar || account.avatar,
+        });
       } else if (hadPendingRedirect) {
         setIsGoogleAuthLoading(false);
       }
@@ -905,7 +920,7 @@ export default function App() {
         setIsGoogleAuthLoading(false);
         setIsProcessingOAuthCallback(false);
         try {
-          const profile = await getUserProfile(fbUser.uid);
+          const profile = await getUserProfile(fbUser.uid, undefined, { strictById: true });
           const realDisplayName = (fbUser.displayName || '').trim();
           const email = (fbUser.email || '').trim();
           const emailPrefix = email ? email.split('@')[0] : '';
@@ -990,19 +1005,29 @@ export default function App() {
             })
             .catch(() => {});
 
-          // Always ensure the user profile is synced to Cloud Firestore /users/{uid} so they appear globally for all users
-          syncUserProfile({
-            id: fbUser.uid,
-            name: rawName,
-            username: cleanUsername,
-            avatar: avatar,
-            email: email,
-            followersCount: profile?.followersCount ?? 0,
-            followingCount: profile?.followingCount ?? 0,
-            postsCount: verifiedPostsCount,
-            watchHours: profile?.watchHours ?? 0,
-            isVerified: profile?.isVerified ?? false,
-          }).catch(() => {});
+          // Sync profile safely without overwriting an existing DB username or blocking Follow/Like UI
+          if (!profile) {
+            syncUserProfile({
+              id: fbUser.uid,
+              name: rawName,
+              username: cleanUsername,
+              avatar: avatar,
+              email: email,
+              followersCount: 0,
+              followingCount: 0,
+              postsCount: verifiedPostsCount,
+              watchHours: 0,
+              isVerified: false,
+            })
+              .then((synced) => {
+                if (synced?.username && isMounted) {
+                  setCurrentUser((prev) =>
+                    prev.id === fbUser.uid ? { ...prev, username: synced.username! } : prev
+                  );
+                }
+              })
+              .catch(() => {});
+          }
         } catch {
           // Handled
         }
@@ -1090,6 +1115,7 @@ export default function App() {
       if (unsubscribeAuth) unsubscribeAuth();
       if (unsubscribePosts) unsubscribePosts();
       if (unsubscribeUsers) unsubscribeUsers();
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('jhalak:media_url_updated', handleMediaUrlUpdated);
     };
   }, []);
@@ -3587,17 +3613,24 @@ export default function App() {
     setGoogleAuthError(null);
     setIsGoogleAuthModalOpen(false);
 
-    // Load this specific account's followed creators from Firestore
+    // Load this specific account's followed creators from Supabase without reverting active Follow overrides
     loadFollowedUsersFromFirestore(newUserId).then((followedList) => {
       if (Array.isArray(followedList)) {
         const map: Record<string, boolean> = {};
         followedList.forEach((u) => {
           if (u) {
             map[u] = true;
+            map[u.toLowerCase()] = true;
             map[`@${u}`] = true;
+            map[`@${u.toLowerCase()}`] = true;
           }
         });
-        setFollowedUsers(map);
+        const merged = applyFollowOverrides(map);
+        setFollowedUsers(merged);
+        try {
+          localStorage.setItem('ig_followed_users', JSON.stringify(merged));
+          localStorage.setItem(`ig_following_${newUserId}`, JSON.stringify(merged));
+        } catch {}
       }
     }).catch(() => {});
 
@@ -3612,7 +3645,7 @@ export default function App() {
       // quota handled
     }
 
-    // Sync profile to Cloud Firestore
+    // Sync profile safely (deduplicated; never overwrites existing DB username or blocks Follow/Like)
     syncUserProfile({
       id: newUserId,
       name: updatedUser.name,
@@ -3622,25 +3655,30 @@ export default function App() {
       email: updatedUser.email,
       followersCount: updatedUser.followersCount,
       watchHours: updatedUser.watchHours,
-    }).catch(() => {});
-
-    // Fetch existing real Firestore profile if already saved
-    getUserProfile(newUserId).then((remoteProfile) => {
-      if (remoteProfile) {
-        setCurrentUser((prev) => ({
-          ...prev,
-          followersCount: remoteProfile.followersCount ?? prev.followersCount,
-          watchHours: remoteProfile.watchHours ?? prev.watchHours,
-          dailyReelsCount: remoteProfile.dailyReelsCount ?? prev.dailyReelsCount,
-          dailyPhotosCount: remoteProfile.dailyPhotosCount ?? prev.dailyPhotosCount,
-        }));
-      }
-    }).catch(() => {});
+    })
+      .then((remoteProfile) => {
+        if (remoteProfile) {
+          setCurrentUser((prev) =>
+            prev.id === newUserId
+              ? {
+                  ...prev,
+                  username: remoteProfile.username || prev.username,
+                  followersCount: remoteProfile.followersCount ?? prev.followersCount,
+                  followingCount: remoteProfile.followingCount ?? prev.followingCount,
+                  watchHours: remoteProfile.watchHours ?? prev.watchHours,
+                  dailyReelsCount: remoteProfile.dailyReelsCount ?? prev.dailyReelsCount,
+                  dailyPhotosCount: remoteProfile.dailyPhotosCount ?? prev.dailyPhotosCount,
+                }
+              : prev
+          );
+        }
+      })
+      .catch(() => {});
 
     showToast(isGoogle ? `Welcome, ${updatedUser.name}! Signed in with Google 🎉` : `Welcome, ${updatedUser.name}! Profile created 🎉`);
   };
 
-  // Supabase Google OAuth trigger (redirects to ${window.location.origin}/auth/callback)
+  // Supabase Google OAuth trigger (redirects to clean ${origin}/auth/callback)
   const handleTriggerGoogleAuth = async () => {
     if (isEmbeddedPreview()) {
       setGoogleAuthError(null);
@@ -3657,9 +3695,10 @@ export default function App() {
       showToast('Google Sign-In redirect ho raha hai... / Redirecting to Google...');
     } catch (err: any) {
       const msg = getAuthErrorMessage(err);
-      setGoogleAuthError(msg);
+      setGoogleAuthError(null);
+      setIsGoogleAuthModalOpen(false);
+      setIsGuestMode(true);
       showToast(msg);
-      setIsGoogleAuthModalOpen(true);
     } finally {
       if (!redirectedToGoogle) {
         setIsGoogleAuthLoading(false);

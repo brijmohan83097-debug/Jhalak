@@ -55,9 +55,19 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
     }
   }, [isOpen, initialError]);
 
+  // Reset button spinner if user cancels Google OAuth with the browser Back button (bfcache restore)
+  useEffect(() => {
+    const handlePageShow = () => {
+      setIsLoading(false);
+      setIsRedirecting(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
   if (!isOpen) return null;
 
-  // Supabase Google OAuth (redirects to ${window.location.origin}/auth/callback)
+  // Supabase Google OAuth (redirects to clean ${origin}/auth/callback)
   const handleContinueWithGoogle = async () => {
     if (inEmbeddedPreview) {
       return;
@@ -72,10 +82,12 @@ export const GoogleAuthModal: React.FC<GoogleAuthModalProps> = ({
       await signInWithGoogle();
     } catch (err: any) {
       const msg = getAuthErrorMessage(err);
-      setAuthError(msg);
-      onShowToast?.(msg);
+      setAuthError(null);
+      onClearError?.();
       setIsRedirecting(false);
       setIsLoading(false);
+      onShowToast?.(msg);
+      onClose();
     }
   };
 

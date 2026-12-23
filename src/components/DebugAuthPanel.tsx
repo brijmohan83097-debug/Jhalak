@@ -48,6 +48,7 @@ export const DebugAuthPanel: React.FC = () => {
       setOauthDiag(getDebugOAuthDiagnostics());
     });
 
+    let authUnsub: (() => void) | undefined;
     if (supabase) {
       supabase.auth
         .getSession()
@@ -62,16 +63,48 @@ export const DebugAuthPanel: React.FC = () => {
           }
         })
         .catch((err) => setAuthSummary(`error: ${err?.message || 'unknown'}`));
+
+      const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+        if (session?.user) {
+          const u = session.user;
+          setAuthSummary(`signed in (${u.email || u.id.slice(0, 8)}) [${event}]`);
+        } else {
+          setAuthSummary(`guest (no session) [${event}]`);
+        }
+      });
+      authUnsub = () => authSub.subscription.unsubscribe();
     } else {
       setAuthSummary('supabase client not initialized');
     }
 
-    return unsub;
+    return () => {
+      unsub();
+      authUnsub?.();
+    };
   }, [enabled]);
 
   if (!enabled) return null;
 
-  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const currentOrigin = (() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return new URL(window.location.origin).origin;
+    } catch {
+      return window.location.origin || '';
+    }
+  })();
+  const isVercelPreview = (() => {
+    if (!currentOrigin) return false;
+    try {
+      const parsed = new URL(currentOrigin);
+      return (
+        parsed.hostname.endsWith('.vercel.app') &&
+        parsed.origin !== 'https://jhalak-six.vercel.app'
+      );
+    } catch {
+      return false;
+    }
+  })();
   const redirectToUrl =
     oauthDiag?.redirectTo ||
     getDebugLastRedirectTo() ||
@@ -161,8 +194,10 @@ export const DebugAuthPanel: React.FC = () => {
     const report = JSON.stringify(
       {
         origin: currentOrigin,
+        isVercelPreview,
         redirectTo: redirectToUrl,
         originMatchesRedirect,
+        sessionStatus: authSummary,
         supabaseUrl: SUPABASE_URL,
         supabaseConfigured: isSupabaseConfigured,
         authSummary,
@@ -277,6 +312,8 @@ export const DebugAuthPanel: React.FC = () => {
                     ? 'text-neutral-300'
                     : oauthDiag.reason === 'ok'
                     ? 'text-emerald-400 font-bold'
+                    : oauthDiag.reason === 'cancelled'
+                    ? 'text-amber-300 font-bold'
                     : 'text-rose-400 font-bold'
                 }
               >
@@ -284,7 +321,11 @@ export const DebugAuthPanel: React.FC = () => {
               </span>
             </div>
             <div className="text-neutral-400 break-all">
-              origin: <span className="text-neutral-200">{currentOrigin || '(none)'}</span>
+              origin:{' '}
+              <span className="text-neutral-200">{currentOrigin || '(none)'}</span>{' '}
+              <span className={isVercelPreview ? 'text-amber-400' : 'text-emerald-400'}>
+                [{isVercelPreview ? 'PREVIEW' : 'PRIMARY'}]
+              </span>
             </div>
             <div className="text-neutral-400 break-all">
               redirectTo:{' '}
@@ -294,6 +335,10 @@ export const DebugAuthPanel: React.FC = () => {
               <span className={originMatchesRedirect ? 'text-emerald-400' : 'text-rose-400'}>
                 [{originMatchesRedirect ? 'MATCH' : 'MISMATCH'}]
               </span>
+            </div>
+            <div className="text-neutral-400 break-all">
+              session status:{' '}
+              <span className="text-sky-300">{oauthDiag?.sessionStatus || authSummary}</span>
             </div>
             <div className="text-neutral-400">
               PKCE verifier (callback):{' '}

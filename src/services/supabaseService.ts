@@ -227,6 +227,8 @@ export interface RedirectAuthCheckResult {
   user: AppAuthUser | null;
   error: any | null;
   hadPendingRedirect: boolean;
+  cancelled?: boolean;
+  reason?: OAuthCallbackReason;
 }
 
 export function isMobileOrPwaEnvironment(): boolean {
@@ -295,23 +297,129 @@ export function isEmbeddedPreview(): boolean {
   }
 }
 
+export const CANONICAL_APP_ORIGIN = 'https://jhalak-six.vercel.app';
+const PENDING_OAUTH_META_KEY = 'jhalak_pending_oauth_meta';
+
+function normalizeCleanOrigin(rawOrigin?: string): string {
+  if (!rawOrigin) return CANONICAL_APP_ORIGIN;
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return CANONICAL_APP_ORIGIN;
+    }
+    return parsed.origin;
+  } catch {
+    return CANONICAL_APP_ORIGIN;
+  }
+}
+
+export function isVercelPreviewOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.hostname.endsWith('.vercel.app') &&
+      parsed.origin !== CANONICAL_APP_ORIGIN
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isCurrentOriginVercelPreview(): boolean {
+  if (typeof window === 'undefined') return false;
+  return isVercelPreviewOrigin(normalizeCleanOrigin(window.location.origin));
+}
+
+function isOAuthCallbackPath(pathname: string): boolean {
+  return pathname === '/auth/callback' || pathname === '/auth/callback/';
+}
+
+function isOAuthCancelError(codeOrErr?: any, desc?: string): boolean {
+  const combined = `${String(codeOrErr?.code || codeOrErr || '')} ${String(
+    desc || codeOrErr?.message || codeOrErr?.error_description || ''
+  )}`.toLowerCase();
+  return (
+    combined.includes('access_denied') ||
+    combined.includes('user_cancelled') ||
+    combined.includes('user_canceled') ||
+    combined.includes('cancel')
+  );
+}
+
+interface PendingOAuthMeta {
+  origin: string;
+  redirectTo: string;
+  startedAt: number;
+}
+
+function savePendingOAuthMeta(origin: string, redirectTo: string): void {
+  const payload = JSON.stringify({
+    origin,
+    redirectTo,
+    startedAt: Date.now(),
+  } satisfies PendingOAuthMeta);
+  try {
+    window.sessionStorage?.setItem(PENDING_OAUTH_META_KEY, payload);
+  } catch {}
+  try {
+    window.localStorage?.setItem(PENDING_OAUTH_META_KEY, payload);
+  } catch {}
+}
+
+function readPendingOAuthMeta(): PendingOAuthMeta | null {
+  if (typeof window === 'undefined') return null;
+  for (const store of [window.sessionStorage, window.localStorage]) {
+    try {
+      const raw = store?.getItem(PENDING_OAUTH_META_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as PendingOAuthMeta;
+        if (parsed && typeof parsed.redirectTo === 'string' && parsed.redirectTo) {
+          return parsed;
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function clearPendingOAuthMeta(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.removeItem(PENDING_OAUTH_META_KEY);
+  } catch {}
+  try {
+    window.localStorage?.removeItem(PENDING_OAUTH_META_KEY);
+  } catch {}
+}
+
+export function getCleanOAuthOrigin(): string {
+  if (typeof window === 'undefined') return CANONICAL_APP_ORIGIN;
+  return normalizeCleanOrigin(window.location.origin);
+}
+
 export function getOpenInNewTabUrl(): string {
-  if (typeof window === 'undefined') return 'https://jhalak-six.vercel.app';
+  if (typeof window === 'undefined') return CANONICAL_APP_ORIGIN;
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete('code');
+    url.searchParams.delete('state');
     url.searchParams.delete('error');
+    url.searchParams.delete('error_code');
     url.searchParams.delete('error_description');
     url.hash = '';
+    if (isOAuthCallbackPath(url.pathname)) {
+      url.pathname = '/';
+    }
     return url.toString();
   } catch {
-    return window.location.origin || 'https://jhalak-six.vercel.app';
+    return getCleanOAuthOrigin();
   }
 }
 
 export function getOAuthCallbackUrl(): string | undefined {
   if (typeof window === 'undefined') return undefined;
-  return `${window.location.origin}/auth/callback`;
+  const cleanOrigin = getCleanOAuthOrigin();
+  return new URL('/auth/callback', cleanOrigin).toString();
 }
 
 export async function signInWithGoogle(): Promise<GoogleSignInResult> {
@@ -323,10 +431,12 @@ export async function signInWithGoogle(): Promise<GoogleSignInResult> {
     };
   }
   const client = getSupabaseClient();
-  const redirectTo = getOAuthCallbackUrl();
-  if (redirectTo) {
-    recordDebugLastRedirectTo(redirectTo);
-  }
+  const cleanOrigin = getCleanOAuthOrigin();
+  const redirectTo = getOAuthCallbackUrl() || new URL('/auth/callback', cleanOrigin).toString();
+
+  savePendingOAuthMeta(cleanOrigin, redirectTo);
+  recordDebugLastRedirectTo(redirectTo);
+
   const { error } = await client.auth.signInWithOAuth({
     provider: 'google',
     options: {
@@ -337,6 +447,7 @@ export async function signInWithGoogle(): Promise<GoogleSignInResult> {
     },
   });
   if (error) {
+    clearPendingOAuthMeta();
     recordDebugError('auth', error, `${SUPABASE_URL}/auth/v1/authorize`);
     throw error;
   }
@@ -352,10 +463,11 @@ const OAUTH_SESSION_POLL_MS = 250;
 
 let lastOAuthCallbackKey: string | null = null;
 let inFlightOAuthCallback: Promise<RedirectAuthCheckResult> | null = null;
+const settledOAuthCallbackResults = new Map<string, RedirectAuthCheckResult>();
 
 export function hasPendingOAuthCallback(): boolean {
   if (typeof window === 'undefined') return false;
-  const isCallbackPath = window.location.pathname === '/auth/callback';
+  const isCallbackPath = isOAuthCallbackPath(window.location.pathname);
   const searchParams = new URLSearchParams(window.location.search);
   const hashRaw = window.location.hash.startsWith('#')
     ? window.location.hash.slice(1)
@@ -366,10 +478,12 @@ export function hasPendingOAuthCallback(): boolean {
     isCallbackPath ||
       searchParams.has('code') ||
       searchParams.has('error') ||
+      searchParams.has('error_code') ||
       searchParams.has('error_description') ||
       hashParams.has('access_token') ||
       hashParams.has('refresh_token') ||
       hashParams.has('error') ||
+      hashParams.has('error_code') ||
       hashParams.has('error_description')
   );
 }
@@ -378,7 +492,10 @@ function cleanOAuthCallbackUrl() {
   if (typeof window === 'undefined') return;
   try {
     if (hasPendingOAuthCallback()) {
-      window.history.replaceState({}, document.title, '/');
+      const currentParams = new URLSearchParams(window.location.search);
+      const keepDebug = currentParams.get('debug') === '1';
+      const nextUrl = keepDebug ? '/?debug=1' : '/';
+      window.history.replaceState({}, document.title, nextUrl);
     }
   } catch {}
 }
@@ -447,14 +564,18 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
     return { user: null, error: null, hadPendingRedirect: false };
   }
 
-  const isCallbackPath = window.location.pathname === '/auth/callback';
+  const isCallbackPath = isOAuthCallbackPath(window.location.pathname);
   const searchParams = new URLSearchParams(window.location.search);
   const hashRaw = window.location.hash.startsWith('#')
     ? window.location.hash.slice(1)
     : window.location.hash;
   const hashParams = new URLSearchParams(hashRaw);
 
-  const oauthError = searchParams.get('error') || hashParams.get('error');
+  const oauthError =
+    searchParams.get('error') ||
+    hashParams.get('error') ||
+    searchParams.get('error_code') ||
+    hashParams.get('error_code');
   const oauthErrorDesc =
     searchParams.get('error_description') || hashParams.get('error_description') || oauthError;
   const code = searchParams.get('code');
@@ -466,13 +587,17 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   );
 
   // Deduplicate pending callback handling across React StrictMode remounts so a single-use
-  // PKCE code is never exchanged twice and never emits a false expired error on the 2nd mount.
+  // PKCE code is never exchanged twice and never emits a duplicate expired error.
   const callbackKey = hadPendingRedirect
     ? `${window.location.pathname}|${code || ''}|${accessToken ? 'hash' : ''}|${oauthError || ''}`
     : null;
 
-  if (callbackKey && inFlightOAuthCallback && lastOAuthCallbackKey === callbackKey) {
-    return inFlightOAuthCallback;
+  if (callbackKey) {
+    const settled = settledOAuthCallbackResults.get(callbackKey);
+    if (settled) return settled;
+    if (inFlightOAuthCallback && lastOAuthCallbackKey === callbackKey) {
+      return inFlightOAuthCallback;
+    }
   }
 
   const readVerifierPresence = (): { inLocal: boolean; inSession: boolean } => {
@@ -488,8 +613,15 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   };
 
   const verifierBeforeExchange = readVerifierPresence();
-  const expectedRedirectTo = getDebugLastRedirectTo() || getOAuthCallbackUrl() || '';
-  const currentOrigin = window.location.origin;
+  const pendingMeta = readPendingOAuthMeta();
+  const currentOrigin = getCleanOAuthOrigin();
+  const isVercelPreview = isVercelPreviewOrigin(currentOrigin);
+  const expectedRedirectTo =
+    pendingMeta?.redirectTo ||
+    getDebugLastRedirectTo() ||
+    getOAuthCallbackUrl() ||
+    '';
+
   let originMatchesRedirect = false;
   try {
     originMatchesRedirect = expectedRedirectTo
@@ -500,6 +632,7 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   const recordDiag = (
     reason: OAuthCallbackReason,
     hadSession: boolean,
+    sessionStatus: string,
     detail?: string
   ) => {
     if (!hadPendingRedirect) return;
@@ -509,6 +642,8 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
       currentOrigin,
       redirectTo: expectedRedirectTo,
       originMatchesRedirect,
+      isVercelPreview,
+      sessionStatus,
       verifierInLocalStorage: verifierBeforeExchange.inLocal,
       verifierInSessionStorage: verifierBeforeExchange.inSession,
       hadCode: Boolean(code),
@@ -519,12 +654,31 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   };
 
   const runExchange = async (): Promise<RedirectAuthCheckResult> => {
+    const finalize = (result: RedirectAuthCheckResult): RedirectAuthCheckResult => {
+      if (hadPendingRedirect) {
+        clearPendingOAuthMeta();
+        cleanOAuthCallbackUrl();
+      }
+      if (callbackKey) {
+        settledOAuthCallbackResults.set(callbackKey, result);
+        if (lastOAuthCallbackKey === callbackKey) {
+          inFlightOAuthCallback = null;
+        }
+      }
+      return result;
+    };
+
     const applySession = (session: Session): RedirectAuthCheckResult => {
       cachedSession = session;
       cachedAuthUser = mapSupabaseUser(session.user, session);
-      recordDiag('ok', true);
-      cleanOAuthCallbackUrl();
-      return { user: cachedAuthUser, error: null, hadPendingRedirect };
+      const label = session.user?.email || session.user?.id?.slice(0, 8) || 'active';
+      recordDiag('ok', true, `signed_in (${label})`);
+      return finalize({
+        user: cachedAuthUser,
+        error: null,
+        hadPendingRedirect,
+        reason: 'ok',
+      });
     };
 
     const expiredError = {
@@ -540,47 +694,58 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
       }
     } catch {}
 
-    // 1. Explicit OAuth error returned in query/hash
+    // 1. Explicit OAuth error returned in query/hash (e.g. user cancelled consent)
     if (oauthError) {
-      const existing = await waitForSupabaseSession(1200);
+      const existing = await waitForSupabaseSession(1000);
       if (existing) {
         return applySession(existing);
       }
-      const errSource: OAuthCallbackReason = hashParams.has('error')
+      const cancelled = isOAuthCancelError(oauthError, oauthErrorDesc || undefined);
+      const errSource: OAuthCallbackReason = cancelled
+        ? 'cancelled'
+        : hashParams.has('error') || hashParams.has('error_code')
         ? 'hash_error'
         : 'exchange_error';
       const detailMsg = oauthErrorDesc || oauthError;
       const errPayload = { code: oauthError, message: detailMsg };
-      recordDiag(errSource, false, `${oauthError}: ${detailMsg}`);
-      recordDebugError('oauth', errPayload, `${window.location.origin}${window.location.pathname}`);
-      cleanOAuthCallbackUrl();
-      return {
+      recordDiag(errSource, false, 'guest (no session)', `${oauthError}: ${detailMsg}`);
+      if (!cancelled) {
+        recordDebugError('oauth', errPayload, `${currentOrigin}${window.location.pathname}`);
+      }
+      return finalize({
         user: null,
         error: errPayload,
         hadPendingRedirect: true,
-      };
+        cancelled,
+        reason: errSource,
+      });
     }
 
     // 2. PKCE authorization code exchange (?code=...)
     if (code) {
       const hasVerifier = verifierBeforeExchange.inLocal || verifierBeforeExchange.inSession;
 
-      // If verifier is missing (e.g. in-app vs external browser switch or cleared storage),
+      // If verifier is missing (e.g. Vercel preview -> production bounce or cleared storage),
       // still wait briefly for any valid session before reporting missing_verifier.
       if (!hasVerifier) {
-        const recoveredSession = await waitForSupabaseSession(2500);
+        const recoveredSession = await waitForSupabaseSession(2000);
         if (recoveredSession) {
           return applySession(recoveredSession);
         }
         const missingErr = {
           code: 'missing_verifier',
-          message:
-            'PKCE code_verifier missing from localStorage and sessionStorage (browser switch, cleared storage, or origin mismatch).',
+          message: !originMatchesRedirect
+            ? `OAuth redirected across domains (${currentOrigin} vs ${expectedRedirectTo}). PKCE code_verifier missing.`
+            : 'PKCE code_verifier missing from localStorage and sessionStorage.',
         };
-        recordDiag('missing_verifier', false, missingErr.message);
+        recordDiag('missing_verifier', false, 'guest (no session)', missingErr.message);
         recordDebugError('oauth', missingErr, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
-        cleanOAuthCallbackUrl();
-        return { user: null, error: missingErr, hadPendingRedirect: true };
+        return finalize({
+          user: null,
+          error: missingErr,
+          hadPendingRedirect: true,
+          reason: 'missing_verifier',
+        });
       }
 
       let exchangeError: any = null;
@@ -604,17 +769,31 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
 
       const rawErrMsg = String(exchangeError?.message || exchangeError?.error_description || '').trim();
       const lowerErrMsg = rawErrMsg.toLowerCase();
-      const reason: OAuthCallbackReason = lowerErrMsg.includes('code verifier')
+      const reason: OAuthCallbackReason = isOAuthCancelError(exchangeError, rawErrMsg)
+        ? 'cancelled'
+        : lowerErrMsg.includes('code verifier')
         ? 'missing_verifier'
         : exchangeError
         ? 'exchange_error'
         : 'no_session_after_timeout';
 
       const finalError = exchangeError || expiredError;
-      recordDiag(reason, false, rawErrMsg || 'No session returned after exchange and timeout');
-      recordDebugError('oauth', finalError, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
-      cleanOAuthCallbackUrl();
-      return { user: null, error: finalError, hadPendingRedirect: true };
+      recordDiag(
+        reason,
+        false,
+        'guest (no session)',
+        rawErrMsg || 'No session returned after exchange and timeout'
+      );
+      if (reason !== 'cancelled') {
+        recordDebugError('oauth', finalError, `${SUPABASE_URL}/auth/v1/token?grant_type=pkce`);
+      }
+      return finalize({
+        user: null,
+        error: finalError,
+        hadPendingRedirect: true,
+        cancelled: reason === 'cancelled',
+        reason,
+      });
     }
 
     // 3. Implicit token hash return (#access_token=...&refresh_token=...)
@@ -647,13 +826,22 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
         ? 'hash_error'
         : 'no_session_after_timeout';
       const finalError = setSessionError || expiredError;
-      recordDiag(reason, false, rawHashErr || 'No session returned from hash token before timeout');
+      recordDiag(
+        reason,
+        false,
+        'guest (no session)',
+        rawHashErr || 'No session returned from hash token before timeout'
+      );
       recordDebugError('oauth', finalError, `${SUPABASE_URL}/auth/v1/token#implicit`);
-      cleanOAuthCallbackUrl();
-      return { user: null, error: finalError, hadPendingRedirect: true };
+      return finalize({
+        user: null,
+        error: finalError,
+        hadPendingRedirect: true,
+        reason,
+      });
     }
 
-    // 4. Bare /auth/callback path (params may be settling or stripped)
+    // 4. Bare /auth/callback path (params may be settling or stripped across domain bounce)
     if (isCallbackPath) {
       const recoveredSession = await waitForSupabaseSession(OAUTH_CALLBACK_TIMEOUT_MS);
       if (recoveredSession) {
@@ -662,10 +850,15 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
       recordDiag(
         'no_session_after_timeout',
         false,
+        'guest (no session)',
         'Returned to /auth/callback without code/hash and no session resolved before timeout.'
       );
-      cleanOAuthCallbackUrl();
-      return { user: null, error: expiredError, hadPendingRedirect: true };
+      return finalize({
+        user: null,
+        error: expiredError,
+        hadPendingRedirect: true,
+        reason: 'no_session_after_timeout',
+      });
     }
 
     // 5. Normal page load — read persisted session cleanly without showing any OAuth error banner
@@ -936,51 +1129,240 @@ export async function getAuthenticatedUserId(): Promise<string> {
 // ==============================================================================
 // USERS & PROFILES (SUPABASE POSTGRES)
 // ==============================================================================
-export async function syncUserProfile(userData: Partial<User> & { id: string }): Promise<void> {
-  if (!supabase || !userData.id) return;
-  try {
-    const today = new Date().toISOString().split('T')[0];
-    const { data: existing } = await supabase
-      .from('users')
-      .select('*')
-      .eq('id', userData.id)
-      .maybeSingle();
+const inFlightUserSyncs = new Map<string, Promise<Partial<User> | null>>();
+const recentSyncedProfiles = new Map<string, { at: number; profile: Partial<User> | null }>();
+const SYNC_USER_COOLDOWN_MS = 10_000;
 
-    const fallbackName = userData.name || userData.username || existing?.name || 'Creator';
-    const fallbackUsername =
-      userData.username || userData.name || existing?.username || `user_${userData.id.slice(0, 6)}`;
-    const fallbackAvatar =
-      userData.avatar ||
-      existing?.avatar ||
-      `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(fallbackName)}`;
-    const resetDaily = !existing || existing.last_upload_date !== today;
+function normalizeUsernameBase(raw: string, userId: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 22);
+  if (cleaned.length >= 2) return cleaned;
+  const idClean = userId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 6) || 'user';
+  return `user_${idClean}`;
+}
 
-    const payload = {
-      id: userData.id,
-      email: String(userData.email || existing?.email || '').trim().toLowerCase(),
-      name: String(fallbackName).trim(),
-      username: String(fallbackUsername).trim(),
-      avatar: String(fallbackAvatar).trim(),
-      bio: String(userData.bio ?? existing?.bio ?? ''),
-      website: String(userData.website ?? existing?.website ?? ''),
-      followers_count: existing ? existing.followers_count : Number(userData.followersCount ?? 0),
-      following_count: existing ? existing.following_count : Number(userData.followingCount ?? 0),
-      posts_count: existing ? existing.posts_count : Number(userData.postsCount ?? 0),
-      watch_hours: existing ? existing.watch_hours : Number(userData.watchHours ?? 0),
-      is_verified: Boolean(userData.isVerified ?? existing?.is_verified ?? false),
-      creator_category: userData.creatorCategory ?? existing?.creator_category ?? null,
-      daily_reels_count: resetDaily ? 0 : existing.daily_reels_count,
-      daily_photos_count: resetDaily ? 0 : existing.daily_photos_count,
-      last_upload_date: today,
-      updated_at: new Date().toISOString(),
-    };
+function isUsernameUniqueViolation(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const blob = `${error.message || ''} ${error.details || ''} ${error.hint || ''}`.toLowerCase();
+  return code === '23505' && (blob.includes('users_username_key') || blob.includes('username'));
+}
 
-    const { error } = await supabase.from('users').upsert(payload, { onConflict: 'id' });
-    if (error) logDbFailure('users', 'upsert', error);
-    else emitDbChange('users', { id: userData.id });
-  } catch (err) {
-    logDbFailure('users', 'upsert', err);
+export async function syncUserProfile(
+  userData: Partial<User> & { id: string }
+): Promise<Partial<User> | null> {
+  if (!supabase || !userData.id) return null;
+
+  const userId = userData.id.trim();
+  if (!userId) return null;
+
+  // Deduplicate concurrent auth/login sync calls so parallel triggers never race on public.users
+  const existingInFlight = inFlightUserSyncs.get(userId);
+  if (existingInFlight) {
+    return existingInFlight;
   }
+
+  // Skip redundant back-to-back syncs for the exact same user within a short window
+  const recent = recentSyncedProfiles.get(userId);
+  if (recent && Date.now() - recent.at < SYNC_USER_COOLDOWN_MS) {
+    return recent.profile;
+  }
+
+  const runSync = async (): Promise<Partial<User> | null> => {
+    if (!supabase) return null;
+    try {
+      const today = new Date().toISOString().split('T')[0];
+
+      // 1. Always look up existing profile strictly by id first
+      const { data: existing, error: selectError } = await supabase
+        .from('users')
+        .select('*')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (selectError) {
+        logDbFailure('users', 'select:sync', selectError, undefined, 'id');
+      }
+
+      const incomingEmail = String(userData.email || '').trim().toLowerCase();
+      const incomingName = String(userData.name || '').trim();
+      const incomingAvatar = String(userData.avatar || '').trim();
+      const incomingBio = typeof userData.bio === 'string' ? userData.bio : '';
+      const incomingWebsite = typeof userData.website === 'string' ? userData.website : '';
+
+      // 2. Existing user row: NEVER overwrite existing.username (prevents HTTP 409 / 23505)
+      if (existing) {
+        const updatePatch: Record<string, any> = {};
+        const resetDaily = existing.last_upload_date !== today;
+
+        if (resetDaily) {
+          updatePatch.daily_reels_count = 0;
+          updatePatch.daily_photos_count = 0;
+          updatePatch.last_upload_date = today;
+        }
+        if (!String(existing.email || '').trim() && incomingEmail) {
+          updatePatch.email = incomingEmail;
+        }
+        if (!String(existing.name || '').trim() && incomingName) {
+          updatePatch.name = incomingName;
+        }
+        if (!String(existing.avatar || '').trim() && incomingAvatar) {
+          updatePatch.avatar = incomingAvatar;
+        }
+        if (!String(existing.bio || '').trim() && incomingBio) {
+          updatePatch.bio = incomingBio;
+        }
+        if (!String(existing.website || '').trim() && incomingWebsite) {
+          updatePatch.website = incomingWebsite;
+        }
+        if (existing.creator_category == null && userData.creatorCategory) {
+          updatePatch.creator_category = userData.creatorCategory;
+        }
+
+        // Only fill username if the existing row literally has none
+        const needsGeneratedUsername = !String(existing.username || '').trim();
+        if (needsGeneratedUsername) {
+          const idClean = userId.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const base = normalizeUsernameBase(
+            userData.username || incomingName || incomingEmail.split('@')[0] || '',
+            userId
+          );
+          updatePatch.username = `${base}_${idClean.slice(0, 6) || Math.floor(1000 + Math.random() * 9000)}`;
+        }
+
+        if (Object.keys(updatePatch).length === 0) {
+          const mapped = mapUserRow(existing);
+          recentSyncedProfiles.set(userId, { at: Date.now(), profile: mapped });
+          return mapped;
+        }
+
+        updatePatch.updated_at = new Date().toISOString();
+        const { data: updated, error: updateError } = await supabase
+          .from('users')
+          .update(updatePatch)
+          .eq('id', userId)
+          .select('*')
+          .maybeSingle();
+
+        if (updateError) {
+          // If a generated fallback username collided, retry once without touching username
+          if (needsGeneratedUsername && isUsernameUniqueViolation(updateError)) {
+            delete updatePatch.username;
+            if (Object.keys(updatePatch).length > 1) {
+              await supabase.from('users').update(updatePatch).eq('id', userId);
+            }
+          } else {
+            logDbFailure('users', 'update:sync', updateError, undefined, Object.keys(updatePatch).join(','));
+          }
+          const fallbackMapped = mapUserRow(existing);
+          recentSyncedProfiles.set(userId, { at: Date.now(), profile: fallbackMapped });
+          return fallbackMapped;
+        }
+
+        const mapped = updated ? mapUserRow(updated) : mapUserRow({ ...existing, ...updatePatch });
+        recentSyncedProfiles.set(userId, { at: Date.now(), profile: mapped });
+        emitDbChange('users', { id: userId });
+        return mapped;
+      }
+
+      // 3. Row does not exist yet: insert with generated/fallback username, retrying with unique suffix on 23505
+      const emailPrefix = incomingEmail ? incomingEmail.split('@')[0] : '';
+      const fallbackName = incomingName || userData.username || emailPrefix || 'Creator';
+      const baseUsername = normalizeUsernameBase(
+        userData.username || incomingName || emailPrefix || '',
+        userId
+      );
+      const fallbackAvatar =
+        incomingAvatar ||
+        `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(fallbackName)}`;
+
+      const idClean = userId.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const usernameCandidates = [
+        baseUsername,
+        `${baseUsername}_${idClean.slice(0, 4) || '1'}`,
+        `${baseUsername}_${idClean.slice(0, 6) || Math.floor(1000 + Math.random() * 9000)}`,
+        `${baseUsername}_${idClean.slice(0, 4)}_${Math.random().toString(36).slice(2, 6)}`,
+      ];
+
+      let lastError: any = null;
+      for (const candidateUsername of usernameCandidates) {
+        const insertPayload = {
+          id: userId,
+          email: incomingEmail,
+          name: fallbackName,
+          username: candidateUsername,
+          avatar: fallbackAvatar,
+          bio: incomingBio,
+          website: incomingWebsite,
+          followers_count: Number(userData.followersCount ?? 0),
+          following_count: Number(userData.followingCount ?? 0),
+          posts_count: Number(userData.postsCount ?? 0),
+          watch_hours: Number(userData.watchHours ?? 0),
+          is_verified: Boolean(userData.isVerified ?? false),
+          creator_category: userData.creatorCategory ?? null,
+          daily_reels_count: 0,
+          daily_photos_count: 0,
+          last_upload_date: today,
+          updated_at: new Date().toISOString(),
+        };
+
+        const { data: inserted, error: insertError } = await supabase
+          .from('users')
+          .insert(insertPayload)
+          .select('*')
+          .maybeSingle();
+
+        if (!insertError) {
+          const mapped = inserted ? mapUserRow(inserted) : mapUserRow(insertPayload);
+          recentSyncedProfiles.set(userId, { at: Date.now(), profile: mapped });
+          emitDbChange('users', { id: userId });
+          return mapped;
+        }
+
+        lastError = insertError;
+
+        // If another concurrent call inserted this user id first, treat as success cleanly
+        if (String(insertError.code || '') === '23505') {
+          const { data: racedRow } = await supabase
+            .from('users')
+            .select('*')
+            .eq('id', userId)
+            .maybeSingle();
+          if (racedRow) {
+            const mapped = mapUserRow(racedRow);
+            recentSyncedProfiles.set(userId, { at: Date.now(), profile: mapped });
+            return mapped;
+          }
+          if (isUsernameUniqueViolation(insertError)) {
+            continue;
+          }
+        }
+
+        // Non-retryable error — stop immediately so we don't spam Supabase
+        break;
+      }
+
+      if (lastError) {
+        logDbFailure('users', 'insert:sync', lastError, undefined, 'id,username,email');
+      }
+      return null;
+    } catch (err) {
+      logDbFailure('users', 'syncUserProfile', err);
+      return null;
+    } finally {
+      inFlightUserSyncs.delete(userId);
+    }
+  };
+
+  const promise = runSync();
+  inFlightUserSyncs.set(userId, promise);
+  return promise;
 }
 
 export async function updateUserProfile(
