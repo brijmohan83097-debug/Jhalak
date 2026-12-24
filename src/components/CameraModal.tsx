@@ -534,12 +534,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [selectedAudio, setSelectedAudio] = useState<BhojpuriTrack | null>(() =>
     resolveTrackFromInitialAudio(initialAudio)
   );
+  // Mix Camera activates only when a song/audio track is selected (e.g. via a track's "Mix" button)
+  const isMixCamera = Boolean(selectedAudio);
 
   useEffect(() => {
     if (initialAudio) {
       const resolved = resolveTrackFromInitialAudio(initialAudio);
       setSelectedAudio(resolved);
-      if (resolved?.audioUrl) {
+      if (resolved) {
         setIsMicMuted(true);
       }
     }
@@ -549,10 +551,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [maxRecordingSeconds, setMaxRecordingSeconds] = useState(30);
   const [isShutterPressed, setIsShutterPressed] = useState(false);
-  // Safe default: when a backing music track URL is pre-selected, keep Mic OFF (audio: false) to avoid echo
+  // Safe default: Mix camera starts with Mic OFF for clean lip-sync; normal camera keeps natural mic ON
   const [isMicMuted, setIsMicMuted] = useState<boolean>(() => {
     const resolved = resolveTrackFromInitialAudio(initialAudio);
-    return Boolean(resolved?.audioUrl);
+    return Boolean(resolved);
   });
   const [isBackingAudioBlocked, setIsBackingAudioBlocked] = useState(false);
   const [isBackingAudioPlaying, setIsBackingAudioPlaying] = useState(false);
@@ -949,6 +951,42 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         setIsBackingAudioBlocked(true);
       });
   }, []);
+
+  const handleExitMixMode = useCallback(() => {
+    if (isRecordingRef.current) return;
+    if (backingAudioRef.current) {
+      try {
+        backingAudioRef.current.pause();
+        backingAudioRef.current.currentTime = 0;
+      } catch {}
+    }
+    setIsBackingAudioPlaying(false);
+    setIsBackingAudioBlocked(false);
+    setBackingAudioError(null);
+    setSelectedAudio(null);
+    setIsMicMuted(false);
+    isMicMutedRef.current = false;
+    // Ensure normal camera still records microphone audio naturally after exiting Mix mode
+    if (
+      navigator.mediaDevices?.getUserMedia &&
+      !(streamRef.current?.getAudioTracks().some((t) => t.readyState === 'live')) &&
+      !(micStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live'))
+    ) {
+      navigator.mediaDevices
+        .getUserMedia({ video: false, audio: true })
+        .then((micStream) => {
+          if (selectedAudioRef.current) {
+            micStream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          micStreamRef.current = micStream;
+        })
+        .catch(() => {});
+    }
+    if (onShowToast) {
+      onShowToast('Mix mode off — normal camera ready');
+    }
+  }, [onShowToast]);
 
   // Bind MediaStream to <video> and trigger play() reliably on loadedmetadata / canplay
   const attachAndPlayLiveVideo = useCallback(
@@ -3139,20 +3177,38 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 <X className="w-6 h-6" />
               </button>
 
-              {/* Active Audio Selector Pill (shows pre-selected track from 'Use audio' or lets creator pick one) */}
-              {(mode === 'REEL' || selectedAudio) && (
-                <button
-                  type="button"
-                  id="camera-top-audio-pill"
-                  onClick={() => setIsAudioDrawerOpen(true)}
-                  className="max-w-[58vw] sm:max-w-[260px] min-h-[40px] px-3.5 py-1.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white text-xs font-semibold flex items-center gap-2 shadow-lg transition active:scale-95 cursor-pointer"
-                  title="Change or choose audio track"
-                >
-                  <Music className={`w-3.5 h-3.5 flex-shrink-0 ${isBackingAudioPlaying ? 'text-emerald-400 animate-pulse' : 'text-rose-400'}`} />
-                  <span className="truncate">
-                    {selectedAudio ? selectedAudio.title : 'Add Audio'}
-                  </span>
-                </button>
+              {/* Active Audio Pill: Clean "Add Audio" in normal camera, "Mix: <song>" with exit button in Mix Camera */}
+              {(mode === 'REEL' || isMixCamera) && (
+                <div className="flex items-center gap-1 max-w-[62vw] sm:max-w-[290px]">
+                  <button
+                    type="button"
+                    id="camera-top-audio-pill"
+                    onClick={() => setIsAudioDrawerOpen(true)}
+                    className={`min-w-0 min-h-[40px] px-3.5 py-1.5 rounded-full backdrop-blur-md border text-white text-xs font-semibold flex items-center gap-2 shadow-lg transition active:scale-95 cursor-pointer ${
+                      isMixCamera
+                        ? 'bg-rose-600/80 hover:bg-rose-600 border-rose-300/40'
+                        : 'bg-black/60 hover:bg-black/80 border-white/20'
+                    }`}
+                    title={isMixCamera ? 'Change Mix track' : 'Pick a song to Mix'}
+                  >
+                    <Music className={`w-3.5 h-3.5 flex-shrink-0 ${isBackingAudioPlaying ? 'text-emerald-300 animate-pulse' : 'text-rose-300'}`} />
+                    <span className="truncate">
+                      {selectedAudio ? `Mix: ${selectedAudio.title}` : 'Add Audio'}
+                    </span>
+                  </button>
+                  {isMixCamera && (
+                    <button
+                      type="button"
+                      id="camera-exit-mix-btn"
+                      onClick={handleExitMixMode}
+                      aria-label="Exit Mix mode"
+                      title="Remove Mix song & return to normal camera"
+                      className="w-8 h-8 rounded-full bg-black/65 hover:bg-black/85 border border-white/20 text-white flex items-center justify-center shrink-0 transition active:scale-90 cursor-pointer shadow-lg"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* Flashlight button */}
@@ -3173,8 +3229,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             </div>
           )}
 
-          {/* Contextual Audio Status Badges (Autoplay Tap-to-Play, Headphones Tip when Mic ON + Music, or Audio Error) */}
-          {!isEditing && (mode === 'REEL' || selectedAudio) && (
+          {/* Contextual Audio Status Badges (ONLY shown in Mix Camera mode) */}
+          {!isEditing && isMixCamera && (
             <div className="fixed top-[68px] inset-x-0 z-30 flex flex-col items-center gap-1.5 px-4 pointer-events-none">
               {selectedAudio?.audioUrl && isBackingAudioBlocked && (
                 <button
@@ -3187,7 +3243,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   <span>Tap to Play Music</span>
                 </button>
               )}
-              {selectedAudio && !isMicMuted && (
+              {!isMicMuted && (
                 <div
                   id="camera-headphones-tip"
                   className="px-3 py-1 rounded-full bg-amber-500/90 text-black text-[10px] font-bold flex items-center gap-1.5 shadow-lg border border-amber-200/60"
@@ -3225,8 +3281,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             </div>
           )}
 
-          {/* OVERLAY 2B: Right Side Mic ON / OFF Toggle (always accessible so user knows exact recording mode) */}
-          {mode !== 'POST' && (
+          {/* OVERLAY 2B: Mic ON / OFF Toggle — ONLY visible inside Mix Camera (hidden on clean original camera) */}
+          {isMixCamera && (
             <div className="fixed right-3 sm:right-5 top-20 z-30 flex flex-col items-center gap-1.5 pointer-events-auto">
               <button
                 type="button"
@@ -3240,12 +3296,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 }`}
                 title={
                   isMicMuted
-                    ? selectedAudio?.audioUrl
-                      ? 'Mic OFF: Sirf music track record hoga (tap to turn Mic ON)'
-                      : 'Mic OFF (tap to turn Mic ON)'
-                    : selectedAudio?.audioUrl
-                    ? 'Mic ON: Music + Mic dono mix honge'
-                    : 'Mic ON (tap to mute)'
+                    ? 'Mic OFF: Lip-sync mode (sirf music track record hoga)'
+                    : 'Mic ON: Music + Mic dono mix honge'
                 }
               >
                 {isMicMuted ? (
@@ -3257,9 +3309,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   {isMicMuted ? 'Mic OFF' : 'Mic ON'}
                 </span>
               </button>
-              {selectedAudio?.audioUrl && !isRecording && (
+              {!isRecording && (
                 <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full bg-black/60 text-white/80 border border-white/15 backdrop-blur-sm">
-                  {isMicMuted ? 'Music Only' : 'Music + Mic'}
+                  {isMicMuted ? 'Lip-sync' : 'Music + Mic'}
                 </span>
               )}
             </div>
@@ -4500,9 +4552,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           currentTrackTitle={selectedAudio ? selectedAudio.title : ''}
           onSelectTrack={(track) => {
             setSelectedAudio(track);
-            if (track?.audioUrl) {
-              setIsMicMuted(true);
-            }
+            stopMicStream();
+            setIsMicMuted(true);
+            isMicMutedRef.current = true;
             if (recordedVideoUrl) {
               resetPreviewVerification();
             }

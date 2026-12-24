@@ -536,7 +536,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                 <span>Selected</span>
               </>
             ) : (
-              <span>Use audio</span>
+              <span>Mix</span>
             )}
           </button>
         </div>
@@ -1068,7 +1068,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                   className="w-full py-2.5 px-3 rounded-xl bg-neutral-900 dark:bg-neutral-100 hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed text-white dark:text-neutral-900 font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
                   <Check className="w-4 h-4" />
-                  <span>Use in Reel</span>
+                  <span>Mix in Reel</span>
                 </button>
               </div>
 

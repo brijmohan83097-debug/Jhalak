@@ -800,7 +800,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                         }}
                         className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-500 hover:bg-rose-600 text-white shadow-xs transition cursor-pointer active:scale-95"
                       >
-                        Use Audio
+                        Mix
                       </button>
                     )}
                   </div>
@@ -883,7 +883,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                           }}
                           className="px-2 py-1 text-[10px] font-bold rounded-lg bg-rose-500 hover:bg-rose-600 text-white transition flex-shrink-0 cursor-pointer active:scale-95"
                         >
-                          Use Audio
+                          Mix
                         </button>
                       )}
                     </div>

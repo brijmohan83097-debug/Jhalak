@@ -3231,7 +3231,7 @@ export default function App() {
       coverUrl: audioCover,
     });
     setIsCreateModalOpen(true);
-    showToast(`Using sound: ${audioTitle} 🎵`);
+    showToast(`Mix mode: ${audioTitle} 🎵`);
   };
 
   const handleUgcConsentAgreed = () => {

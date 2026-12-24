@@ -657,7 +657,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
               className="w-full min-h-[48px] py-3 px-6 rounded-2xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-[0.99] font-bold text-sm sm:text-base text-white shadow-lg shadow-rose-950/40 flex items-center justify-center gap-2.5 transition cursor-pointer"
             >
               <Clapperboard className="w-5 h-5 text-white" />
-              <span>Use Audio / Record Reel</span>
+              <span>Mix</span>
             </button>
           </div>
 
@@ -777,7 +777,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
                   Hindi & Bhojpuri Tracks
                 </h2>
                 <p className="text-xs text-neutral-400">
-                  Tap song to play/pause • Tap Use audio for your Reel
+                  Tap song to play/pause • Tap Mix to record Reel
                 </p>
               </div>
 
@@ -868,7 +868,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
                       className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-95 text-xs font-bold text-white flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer transition"
                     >
                       <Clapperboard className="w-3.5 h-3.5" />
-                      <span>Use audio</span>
+                      <span>Mix</span>
                     </button>
                   </div>
                 );

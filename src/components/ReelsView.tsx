@@ -1183,7 +1183,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       if (onUseAudio) {
         onUseAudio(remixAudio, remixArtist, r.audioUrl, r.audioCover || r.thumbnailUrl || r.userAvatar);
       } else {
-        showToast(`Remix started with @${r.username}'s audio`);
+        showToast(`Mix mode started with @${r.username}'s audio`);
       }
     },
     [currentReel, onUseAudio]
@@ -2211,7 +2211,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                 <div className="w-10 h-10 rounded-full bg-black/45 backdrop-blur-md group-hover:bg-black/65 flex items-center justify-center transition">
                   <Repeat2 className="w-5 h-5 text-white stroke-[2]" />
                 </div>
-                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">Remix</span>
+                <span className="text-[11px] font-semibold mt-0.5 drop-shadow-md">Mix</span>
               </button>
 
               {/* 4. Share */}
@@ -2492,7 +2492,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       <Repeat2 className="w-5 h-5" />
                     </div>
                     <div>
-                      <p className="text-sm font-semibold text-white">Remix</p>
+                      <p className="text-sm font-semibold text-white">Mix</p>
                       <p className="text-xs text-neutral-400">
                         Record a new reel with @{currentReel.username}'s audio
                       </p>
