@@ -75,6 +75,7 @@ import {
   signInWithGoogle,
   handleOAuthCallback,
   hasPendingOAuthCallback,
+  replaceToAppRootAfterOAuth,
   isEmbeddedPreview,
   getAuthErrorMessage,
   subscribeToConversations as subscribeToFirestoreConversations,
@@ -91,6 +92,12 @@ import {
   normalizePlayableUrl,
 } from './utils/persistentMediaStore';
 import { useIsMobileLayout } from './hooks/useIsMobileLayout';
+import {
+  savePreservedViewState,
+  readPreservedViewState,
+  clearPreservedViewState,
+  PreservedViewState,
+} from './utils/viewStatePreserver';
 
 const getCanonicalMediaId = (id?: string): string =>
   String(id || '').replace(/^(?:reel|post)-/i, '').trim();
@@ -135,8 +142,35 @@ export default function App() {
     return saved !== null ? saved === 'dark' : true;
   });
 
-  // Active Tab state
-  const [currentTab, setCurrentTab] = useState<NavTab>('home');
+  // Active Tab state (restores preserved tab across OAuth callback/hydration)
+  const initialPreservedViewRef = useRef<PreservedViewState | null>(
+    readPreservedViewState()
+  );
+  const [currentTab, setCurrentTab] = useState<NavTab>(
+    () => initialPreservedViewRef.current?.tab || 'home'
+  );
+  const [targetReelIndex, setTargetReelIndex] = useState<number | null>(
+    () =>
+      initialPreservedViewRef.current?.tab === 'reels'
+        ? initialPreservedViewRef.current.reelIndex
+        : null
+  );
+  const latestScrollYRef = useRef<number>(
+    initialPreservedViewRef.current?.scrollY || 0
+  );
+  const latestTabRef = useRef<NavTab>(
+    initialPreservedViewRef.current?.tab || 'home'
+  );
+  const latestReelIdRef = useRef<string | null>(
+    initialPreservedViewRef.current?.reelId || null
+  );
+  const latestReelIndexRef = useRef<number>(
+    initialPreservedViewRef.current?.reelIndex || 0
+  );
+  const pendingRestoreViewRef = useRef<PreservedViewState | null>(
+    initialPreservedViewRef.current
+  );
+  latestTabRef.current = currentTab;
 
   // Google Authentication State
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
@@ -364,7 +398,12 @@ export default function App() {
     string | { title: string; artist?: string; audioUrl?: string; coverUrl?: string } | undefined
   >(undefined);
   const [selectedPostDetail, setSelectedPostDetail] = useState<Post | null>(null);
-  const [targetReelId, setTargetReelId] = useState<string | null>(null);
+  const [targetReelId, setTargetReelId] = useState<string | null>(
+    () =>
+      initialPreservedViewRef.current?.tab === 'reels'
+        ? initialPreservedViewRef.current.reelId
+        : null
+  );
   const [fullScreenViewerState, setFullScreenViewerState] = useState<{
     isOpen: boolean;
     initialPostId: string;
@@ -827,19 +866,31 @@ export default function App() {
     let authSessionResolved = false;
 
     const handlePageShow = () => {
+      // Never auto-trigger signOut() or reopen Google OAuth when tapping Back
       setIsGoogleAuthLoading(false);
       if (!hasPendingOAuthCallback()) {
+        setIsProcessingOAuthCallback(false);
+        setIsAuthHydrating(false);
+      }
+    };
+    const handlePopState = () => {
+      setIsGoogleAuthLoading(false);
+      if (!hasPendingOAuthCallback()) {
+        setIsProcessingOAuthCallback(false);
         setIsAuthHydrating(false);
       }
     };
     window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('popstate', handlePopState);
 
     // 2. Complete Supabase Google OAuth /auth/callback PKCE code/hash/session exchange
-    handleOAuthCallback().then(async ({ user: authUser, error }) => {
+    const arrivedWithOAuthCallback = hasPendingOAuthCallback();
+    handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect }) => {
       if (!isMounted) return;
+      const shouldReplaceToRoot = Boolean(arrivedWithOAuthCallback || hadPendingRedirect);
 
       if (error) {
-        // Always clear stale errors and close the auth modal cleanly back to the normal feed without floating banners
+        // Always clear stale errors and replace /auth/callback history entry cleanly back to the feed
         setGoogleAuthError(null);
         setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
@@ -847,10 +898,16 @@ export default function App() {
         setIsAuthHydrating(false);
 
         if (authSessionResolved || auth.currentUser) {
+          if (shouldReplaceToRoot) {
+            replaceToAppRootAfterOAuth();
+          }
           return;
         }
 
         setIsGuestMode(true);
+        if (shouldReplaceToRoot) {
+          replaceToAppRootAfterOAuth();
+        }
         return;
       }
 
@@ -904,10 +961,19 @@ export default function App() {
           name: syncedProfile?.name || account.name,
           avatar: syncedProfile?.avatar || account.avatar,
         });
+        if (shouldReplaceToRoot) {
+          // Replace /auth/callback history entry so Back returns to the feed, not the Google account chooser
+          replaceToAppRootAfterOAuth();
+          return;
+        }
         setIsAuthHydrating(false);
       } else {
         setIsGoogleAuthLoading(false);
         setIsAuthHydrating(false);
+        if (shouldReplaceToRoot) {
+          replaceToAppRootAfterOAuth();
+          return;
+        }
       }
       setIsProcessingOAuthCallback(false);
     });
@@ -924,6 +990,18 @@ export default function App() {
         setIsProcessingOAuthCallback(false);
         const isAccountSwitch = lastHydratedUid !== fbUser.uid;
         if (isAccountSwitch) {
+          // Snapshot current feed scroll / active reel before switching to loading screen during hydration
+          const liveSnapshot: PreservedViewState = {
+            tab: latestTabRef.current,
+            scrollY: Math.max(latestScrollYRef.current, window.scrollY || 0),
+            reelId: latestReelIdRef.current,
+            reelIndex: latestReelIndexRef.current,
+            savedAt: Date.now(),
+          };
+          if (liveSnapshot.scrollY > 0 || liveSnapshot.tab === 'reels') {
+            pendingRestoreViewRef.current = liveSnapshot;
+            savePreservedViewState(liveSnapshot);
+          }
           setIsAuthHydrating(true);
         }
         try {
@@ -1129,8 +1207,82 @@ export default function App() {
       if (unsubscribePosts) unsubscribePosts();
       if (unsubscribeUsers) unsubscribeUsers();
       window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('jhalak:media_url_updated', handleMediaUrlUpdated);
     };
+  }, []);
+
+  // Track live feed scroll position while feed is visible so OAuth/hydration can restore it
+  useEffect(() => {
+    const isFeedLoading = isProcessingOAuthCallback || isAuthHydrating || isGoogleAuthLoading;
+    if (isFeedLoading) return;
+    const handleScroll = () => {
+      if (currentTab === 'home' || currentTab === 'explore') {
+        latestScrollYRef.current = window.scrollY || 0;
+      }
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, [currentTab, isProcessingOAuthCallback, isAuthHydrating, isGoogleAuthLoading]);
+
+  // Restore preserved tab / scrollY / active reel position after OAuth callback or account hydration
+  useEffect(() => {
+    const isFeedLoading = isProcessingOAuthCallback || isAuthHydrating || isGoogleAuthLoading;
+    if (isFeedLoading || showSplash) return;
+    const saved = pendingRestoreViewRef.current;
+    if (!saved) return;
+
+    if (saved.tab === 'reels') {
+      if (saved.reelId) setTargetReelId(saved.reelId);
+      setTargetReelIndex(saved.reelIndex);
+      pendingRestoreViewRef.current = null;
+      clearPreservedViewState();
+      return;
+    }
+
+    if ((saved.tab === 'home' || saved.tab === 'explore') && saved.scrollY > 0) {
+      let attempts = 0;
+      let cancelled = false;
+      let timerId: number | null = null;
+
+      const tryRestore = () => {
+        if (cancelled) return;
+        attempts += 1;
+        const canReachTarget =
+          document.documentElement.scrollHeight >= saved.scrollY + window.innerHeight * 0.25;
+        if (canReachTarget || attempts >= 12) {
+          window.scrollTo({ top: saved.scrollY, behavior: 'auto' });
+          latestScrollYRef.current = saved.scrollY;
+          pendingRestoreViewRef.current = null;
+          clearPreservedViewState();
+          return;
+        }
+        timerId = window.setTimeout(() => {
+          window.requestAnimationFrame(tryRestore);
+        }, 120);
+      };
+
+      window.requestAnimationFrame(tryRestore);
+      return () => {
+        cancelled = true;
+        if (timerId !== null) window.clearTimeout(timerId);
+      };
+    }
+
+    pendingRestoreViewRef.current = null;
+    clearPreservedViewState();
+  }, [
+    isProcessingOAuthCallback,
+    isAuthHydrating,
+    isGoogleAuthLoading,
+    showSplash,
+    posts.length,
+    currentTab,
+  ]);
+
+  const handleActiveReelChange = useCallback((reelId: string | null, index: number) => {
+    latestReelIdRef.current = reelId;
+    latestReelIndexRef.current = index;
   }, []);
 
   const showToast = (message: string) => {
@@ -3691,6 +3843,13 @@ export default function App() {
       setIsGoogleAuthModalOpen(true);
       return;
     }
+    // Preserve current feed scroll / reel index before navigating away to Google OAuth
+    savePreservedViewState({
+      tab: currentTab,
+      scrollY: Math.max(latestScrollYRef.current, window.scrollY || 0),
+      reelId: latestReelIdRef.current,
+      reelIndex: latestReelIndexRef.current,
+    });
     setGoogleAuthError(null);
     setIsGoogleAuthModalOpen(false);
     setIsGoogleAuthLoading(true);
@@ -4541,6 +4700,8 @@ export default function App() {
                   reels={unblockedReels}
                   currentUser={currentUser}
                   initialReelId={targetReelId}
+                  initialReelIndex={targetReelIndex}
+                  onActiveReelChange={handleActiveReelChange}
                   onBack={() => setCurrentTab('home')}
                   isActive={
                     currentTab === 'reels' &&

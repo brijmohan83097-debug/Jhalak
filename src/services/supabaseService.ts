@@ -488,15 +488,37 @@ export function hasPendingOAuthCallback(): boolean {
   );
 }
 
+function getPostOAuthReturnUrl(): string {
+  try {
+    const currentParams = new URLSearchParams(window.location.search);
+    const keepDebug =
+      currentParams.get('debug') === '1' ||
+      window.sessionStorage?.getItem('jhalak_debug_panel_enabled') === '1';
+    return keepDebug ? '/?debug=1' : '/';
+  } catch {
+    return '/';
+  }
+}
+
 function cleanOAuthCallbackUrl() {
   if (typeof window === 'undefined') return;
   try {
     if (hasPendingOAuthCallback()) {
-      const currentParams = new URLSearchParams(window.location.search);
-      const keepDebug = currentParams.get('debug') === '1';
-      const nextUrl = keepDebug ? '/?debug=1' : '/';
+      const nextUrl = getPostOAuthReturnUrl();
       window.history.replaceState({}, document.title, nextUrl);
     }
+  } catch {}
+}
+
+/**
+ * Replaces the current browser history entry after finishing /auth/callback so pressing Back
+ * returns to the feed instead of re-entering /auth/callback or Google's account chooser.
+ */
+export function replaceToAppRootAfterOAuth(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const nextUrl = getPostOAuthReturnUrl();
+    window.location.replace(nextUrl);
   } catch {}
 }
 

@@ -137,11 +137,28 @@ body {
     display: flex !important;
   }
 
+  #mobile-top-header {
+    height: 56px;
+    min-height: 56px;
+    max-height: 56px;
+    flex: 0 0 56px;
+    box-sizing: border-box;
+  }
+
   #mobile-bottom-navbar {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
+    height: 56px;
+    min-height: 56px;
+    max-height: 56px;
+    box-sizing: border-box;
+  }
+
+  #mobile-header-avatar-slot,
+  #mobile-nav-profile {
+    flex-shrink: 0;
   }
 }
 
@@ -174,11 +191,28 @@ body {
     display: flex !important;
   }
 
+  #mobile-top-header {
+    height: 56px;
+    min-height: 56px;
+    max-height: 56px;
+    flex: 0 0 56px;
+    box-sizing: border-box;
+  }
+
   #mobile-bottom-navbar {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
+    height: 56px;
+    min-height: 56px;
+    max-height: 56px;
+    box-sizing: border-box;
+  }
+
+  #mobile-header-avatar-slot,
+  #mobile-nav-profile {
+    flex-shrink: 0;
   }
 }
 
@@ -208,6 +242,18 @@ html[data-layout-mode='mobile'] #mobile-bottom-navbar {
 html[data-layout-mode='mobile'] #mobile-top-header,
 html[data-layout-mode='mobile'] #mobile-bottom-navbar {
   display: flex !important;
+  height: 56px;
+  min-height: 56px;
+  max-height: 56px;
+}
+
+html[data-layout-mode='mobile'] #mobile-top-header {
+  flex: 0 0 56px;
+}
+
+html[data-layout-mode='mobile'] #mobile-header-avatar-slot,
+html[data-layout-mode='mobile'] #mobile-nav-profile {
+  flex-shrink: 0;
 }
 
 

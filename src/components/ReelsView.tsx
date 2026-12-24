@@ -77,6 +77,8 @@ interface ReelsViewProps {
   currentUser: User;
   isActive?: boolean;
   initialReelId?: string | null;
+  initialReelIndex?: number | null;
+  onActiveReelChange?: (reelId: string | null, index: number) => void;
   onBack?: () => void;
   onToggleLike: (reelId: string) => void;
   onToggleSave: (reelId: string) => void;
@@ -147,6 +149,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   currentUser,
   isActive = true,
   initialReelId,
+  initialReelIndex,
+  onActiveReelChange,
   onBack,
   onToggleLike,
   onToggleSave,
@@ -628,6 +632,33 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       return () => clearTimeout(timer);
     }
   }, [initialReelId, isActive, queue]);
+
+  // Restore fallback initialReelIndex when initialReelId is absent
+  const lastRestoredIndexRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!isActive || initialReelId) return;
+    if (typeof initialReelIndex !== 'number' || initialReelIndex <= 0) return;
+    if (lastRestoredIndexRef.current === initialReelIndex) return;
+    if (queue.length === 0) return;
+
+    const clamped = Math.min(initialReelIndex, queue.length - 1);
+    lastRestoredIndexRef.current = initialReelIndex;
+    setActiveIndex(clamped);
+    const timer = setTimeout(() => {
+      if (containerRef.current) {
+        containerRef.current.scrollTop = clamped * window.innerHeight;
+      }
+    }, 50);
+    return () => clearTimeout(timer);
+  }, [initialReelId, initialReelIndex, isActive, queue.length]);
+
+  // Report active reel ID and index to parent for scroll/video preservation across hydration
+  useEffect(() => {
+    if (!isActive || !onActiveReelChange) return;
+    const item = queueRef.current[activeIndex];
+    const reelId = item && !('adUnitId' in item) ? (item as Reel).id : null;
+    onActiveReelChange(reelId, activeIndex);
+  }, [activeIndex, isActive, onActiveReelChange, queue.length]);
 
   // Auto-increment views when active reel loads or switches
   useEffect(() => {

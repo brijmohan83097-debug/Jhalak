@@ -158,22 +158,24 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
   return (
     <header
       id="mobile-top-header"
-      className={`${isMobileLayout ? 'flex' : 'flex lg:hidden'} sticky top-0 z-40 w-full max-w-[100vw] h-14 bg-white/95 dark:bg-black/95 backdrop-blur-md border-b border-neutral-200/80 dark:border-neutral-800/80 px-2.5 sm:px-4 items-center justify-between gap-1.5 sm:gap-2 overflow-x-clip transition-colors select-none`}
+      className={`${isMobileLayout ? 'flex' : 'flex lg:hidden'} sticky top-0 z-40 w-full max-w-[100vw] h-14 min-h-[56px] max-h-[56px] shrink-0 box-border bg-white/95 dark:bg-black/95 backdrop-blur-md border-b border-neutral-200/80 dark:border-neutral-800/80 px-2.5 sm:px-4 items-center justify-between gap-1.5 sm:gap-2 overflow-x-clip transition-colors select-none`}
     >
       {/* 1. Left side: Square Tiranga 'J' badge logo and "Jhalak Reels: Made in India" branding */}
-      <div className="flex items-center flex-shrink-0">
+      <div className="flex items-center flex-shrink-0 w-[124px] sm:w-[140px] h-10 overflow-hidden">
         <button
           id="top-brand-header-title"
           onClick={() => onTabChange('home')}
-          className="group flex items-center gap-2 sm:gap-2.5 focus:outline-none cursor-pointer active:scale-98 transition-transform"
+          className="group flex items-center gap-2 sm:gap-2.5 h-10 w-full focus:outline-none cursor-pointer active:scale-98 transition-transform overflow-hidden"
           aria-label="Jhalak Reels: Made in India"
         >
-          <JhalakLogo size={32} showGlow={false} animate={false} />
-          <div className="flex flex-col text-left">
-            <span className="font-extrabold text-xs sm:text-sm tracking-tight text-neutral-900 dark:text-white leading-tight">
+          <div className="w-8 h-8 min-w-[32px] max-w-[32px] min-h-[32px] max-h-[32px] shrink-0 flex items-center justify-center">
+            <JhalakLogo size={32} showGlow={false} animate={false} />
+          </div>
+          <div className="flex flex-col text-left min-w-0 overflow-hidden">
+            <span className="font-extrabold text-xs sm:text-sm tracking-tight text-neutral-900 dark:text-white leading-tight truncate whitespace-nowrap">
               Jhalak Reels
             </span>
-            <span className="text-[9px] sm:text-[10px] font-bold text-amber-500 dark:text-amber-400 tracking-wider uppercase leading-none">
+            <span className="text-[9px] sm:text-[10px] font-bold text-amber-500 dark:text-amber-400 tracking-wider uppercase leading-none truncate whitespace-nowrap">
               Made in India
             </span>
           </div>
@@ -181,8 +183,8 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
       </div>
 
       {/* 2. Top search bar: Search friends by name with live suggestions */}
-      <div ref={containerRef} className="relative flex-1 min-w-[100px] max-w-[260px] sm:max-w-xs">
-        <div className="relative flex items-center w-full">
+      <div ref={containerRef} className="relative flex-1 min-w-0 max-w-[260px] sm:max-w-xs h-8 flex items-center">
+        <div className="relative flex items-center w-full h-8">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-rose-500 pointer-events-none" />
           <input
             ref={inputRef}
@@ -197,7 +199,7 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
             onKeyDown={handleKeyDown}
             placeholder="Search friends by name..."
             aria-label="Search friends by name"
-            className="w-full pl-8 pr-7 py-1.5 rounded-full bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-200/90 dark:border-neutral-700/80 text-[11px] sm:text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500 transition shadow-2xs"
+            className="w-full h-8 pl-8 pr-7 rounded-full bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-200/90 dark:border-neutral-700/80 text-[11px] sm:text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500 transition shadow-2xs box-border"
           />
           {searchQuery && (
             <button
@@ -308,22 +310,27 @@ export const MobileHeader: React.FC<MobileNavProps> = ({
         )}
       </div>
 
-      {/* 3. Top Notification Bell icon for new alerts */}
-      <button
-        id="top-header-notifications-btn"
-        type="button"
-        onClick={onShowNotifications}
-        className="relative flex-shrink-0 p-2 rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition active:scale-95 cursor-pointer"
-        aria-label="View notifications & new alerts"
-        title="Notifications & Alerts"
+      {/* 3. Top Notification Bell icon for new alerts (locked slot dimensions) */}
+      <div
+        id="mobile-header-avatar-slot"
+        className="w-9 h-9 min-w-[36px] max-w-[36px] min-h-[36px] max-h-[36px] flex-shrink-0 flex items-center justify-center"
       >
-        <Bell className="w-5 h-5 text-neutral-800 dark:text-neutral-100 hover:text-rose-500 transition-colors" />
-        {unreadAlertsCount && unreadAlertsCount > 0 ? (
-          <span className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 bg-gradient-to-r from-rose-500 to-pink-500 text-white text-[10px] font-extrabold rounded-full flex items-center justify-center border-2 border-white dark:border-black shadow-xs animate-pulse">
-            {unreadAlertsCount > 9 ? '9+' : unreadAlertsCount}
-          </span>
-        ) : null}
-      </button>
+        <button
+          id="top-header-notifications-btn"
+          type="button"
+          onClick={onShowNotifications}
+          className="relative w-9 h-9 min-w-[36px] max-w-[36px] min-h-[36px] max-h-[36px] flex items-center justify-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition active:scale-95 cursor-pointer"
+          aria-label="View notifications & new alerts"
+          title="Notifications & Alerts"
+        >
+          <Bell className="w-5 h-5 shrink-0 text-neutral-800 dark:text-neutral-100 hover:text-rose-500 transition-colors" />
+          {unreadAlertsCount && unreadAlertsCount > 0 ? (
+            <span className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 bg-gradient-to-r from-rose-500 to-pink-500 text-white text-[10px] font-extrabold rounded-full flex items-center justify-center border-2 border-white dark:border-black shadow-xs animate-pulse">
+              {unreadAlertsCount > 9 ? '9+' : unreadAlertsCount}
+            </span>
+          ) : null}
+        </button>
+      </div>
 
     </header>
   );
@@ -343,19 +350,19 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
   return (
     <nav
       id="mobile-bottom-navbar"
-      className={`${isMobileLayout ? 'flex' : 'flex lg:hidden'} fixed bottom-0 left-0 right-0 z-40 w-full max-w-[100vw] h-14 box-border bg-white dark:bg-black border-t border-neutral-200 dark:border-neutral-800 px-4 items-center justify-around transition-colors select-none`}
+      className={`${isMobileLayout ? 'flex' : 'flex lg:hidden'} fixed bottom-0 left-0 right-0 z-40 w-full max-w-[100vw] h-14 min-h-[56px] max-h-[56px] shrink-0 box-border bg-white dark:bg-black border-t border-neutral-200 dark:border-neutral-800 px-3 items-center justify-around overflow-hidden transition-colors select-none`}
     >
       <button
         id="mobile-nav-home"
         onClick={() => onTabChange('home')}
         aria-label={t.home}
-        className={`p-1.5 transition ${
+        className={`w-10 h-10 shrink-0 flex items-center justify-center transition ${
           currentTab === 'home'
             ? 'text-neutral-900 dark:text-white'
             : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
-        <Home className={`w-6 h-6 ${currentTab === 'home' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+        <Home className={`w-6 h-6 shrink-0 ${currentTab === 'home' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
       </button>
 
       {/* Dedicated Reels Tab (2nd position next to Home) */}
@@ -363,17 +370,17 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
         id="mobile-nav-reels"
         onClick={() => onTabChange('reels')}
         aria-label={t.reels}
-        className={`p-1.5 transition relative ${
+        className={`w-10 h-10 shrink-0 flex items-center justify-center transition relative ${
           currentTab === 'reels'
             ? 'text-rose-500 dark:text-rose-400'
             : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
         <Clapperboard
-          className={`w-6 h-6 ${currentTab === 'reels' ? 'stroke-[2.5] scale-105' : 'stroke-[1.8]'}`}
+          className={`w-6 h-6 shrink-0 ${currentTab === 'reels' ? 'stroke-[2.5] scale-105' : 'stroke-[1.8]'}`}
         />
         {currentTab === 'reels' && (
-          <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-1 h-1 bg-rose-500 rounded-full" />
+          <span className="absolute bottom-1 left-1/2 -translate-x-1/2 w-1 h-1 bg-rose-500 rounded-full" />
         )}
       </button>
 
@@ -381,13 +388,13 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
         id="mobile-nav-explore"
         onClick={() => onTabChange('explore')}
         aria-label={t.explore}
-        className={`p-1.5 transition ${
+        className={`w-10 h-10 shrink-0 flex items-center justify-center transition ${
           currentTab === 'explore'
             ? 'text-neutral-900 dark:text-white'
             : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
-        <Compass className={`w-6 h-6 ${currentTab === 'explore' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+        <Compass className={`w-6 h-6 shrink-0 ${currentTab === 'explore' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
       </button>
 
       {/* Create Button */}
@@ -395,24 +402,24 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
         id="mobile-nav-create"
         onClick={onOpenCreateModal}
         aria-label={t.create}
-        className="p-1.5 text-neutral-900 dark:text-white transition active:scale-90"
+        className="w-10 h-10 shrink-0 flex items-center justify-center text-neutral-900 dark:text-white transition active:scale-90"
       >
-        <PlusSquare className="w-6 h-6 stroke-[1.8]" />
+        <PlusSquare className="w-6 h-6 shrink-0 stroke-[1.8]" />
       </button>
 
       <button
         id="mobile-nav-messages"
         onClick={() => onTabChange('messages')}
         aria-label={t.messages}
-        className={`relative p-1.5 transition ${
+        className={`relative w-10 h-10 shrink-0 flex items-center justify-center transition ${
           currentTab === 'messages'
             ? 'text-neutral-900 dark:text-white'
             : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
-        <Send className={`w-6 h-6 ${currentTab === 'messages' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+        <Send className={`w-6 h-6 shrink-0 ${currentTab === 'messages' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
         {unreadMessagesCount > 0 && (
-          <span className="absolute top-0 right-0 bg-rose-500 text-white text-[9px] font-bold w-3.5 h-3.5 rounded-full flex items-center justify-center">
+          <span className="absolute top-1 right-1 bg-rose-500 text-white text-[9px] font-bold w-3.5 h-3.5 rounded-full flex items-center justify-center">
             {unreadMessagesCount}
           </span>
         )}
@@ -422,19 +429,30 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
         id="mobile-nav-profile"
         onClick={() => onTabChange('profile')}
         aria-label={t.profile}
-        className="p-1 transition"
+        className="w-10 h-10 min-w-[40px] max-w-[40px] shrink-0 flex items-center justify-center p-0 transition"
       >
         <div
-          className={`p-[1.5px] rounded-full ${
+          className={`w-7 h-7 min-w-[28px] max-w-[28px] min-h-[28px] max-h-[28px] shrink-0 rounded-full box-border flex items-center justify-center overflow-hidden bg-neutral-200 dark:bg-neutral-800 ${
             currentTab === 'profile'
               ? 'border-2 border-neutral-900 dark:border-white'
               : 'border border-transparent'
           }`}
         >
           <img
-            src={currentUser.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400&auto=format&fit=crop&q=80'}
-            alt={currentUser.username}
-            className="w-6 h-6 rounded-full object-cover"
+            src={
+              currentUser.avatar ||
+              'https://api.dicebear.com/7.x/initials/svg?seed=Guest'
+            }
+            alt=""
+            className="w-6 h-6 min-w-[24px] max-w-[24px] min-h-[24px] max-h-[24px] rounded-full object-cover block"
+            onError={(e) => {
+              const fallback = `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(
+                currentUser.name || currentUser.username || 'Guest'
+              )}`;
+              if (e.currentTarget.src !== fallback) {
+                e.currentTarget.src = fallback;
+              }
+            }}
           />
         </div>
       </button>
