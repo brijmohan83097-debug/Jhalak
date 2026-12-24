@@ -24,7 +24,25 @@ if (!fs.existsSync(UPLOADS_DIR)) {
 
 // Enable CORS, Cross-Origin-Resource-Policy, and JSON parsing
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const isAudioAuthRoute = req.path.startsWith('/api/supabase/audio');
+  if (isAudioAuthRoute) {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+    const host = forwardedHost || req.get('host') || '';
+    if (reqOrigin && host) {
+      try {
+        const originHost = new URL(reqOrigin).host;
+        if (originHost === host) {
+          res.header('Access-Control-Allow-Origin', reqOrigin);
+          res.header('Vary', 'Origin');
+        }
+      } catch {}
+    }
+  } else {
+    res.header('Access-Control-Allow-Origin', '*');
+  }
   res.header('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS, PUT, DELETE');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization, X-Post-Id, X-Filename, X-Owner-Id');
   res.header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, Content-Type');
@@ -40,6 +58,282 @@ app.use(express.json({ limit: '120mb' }));
 app.use(express.urlencoded({ extended: true, limit: '120mb' }));
 
 // Supabase status & server-side authenticated upload routes
+const ADMIN_AUDIO_EMAIL = 'brijmohan83097@gmail.com';
+const MAX_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+const MIN_AUDIO_DURATION_SEC = 1;
+const USER_MAX_AUDIO_DURATION_SEC = 120; // 2 minutes
+const ADMIN_MAX_AUDIO_DURATION_SEC = 240; // 4 minutes
+
+type AudioExt = 'mp3' | 'wav' | 'm4a' | 'ogg' | 'webm';
+
+const ALLOWED_AUDIO_MIME_TO_EXT: Record<string, AudioExt> = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'm4a',
+  'audio/ogg': 'ogg',
+  'audio/webm': 'webm',
+};
+
+const EXT_TO_CANONICAL_MIME: Record<AudioExt, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  webm: 'audio/webm',
+};
+
+function isValidMpegFrameHeader(buf: Buffer, offset: number): {
+  valid: boolean;
+  frameLength: number;
+  samplesPerFrame: number;
+  sampleRate: number;
+  mpegVersion: number;
+  layer: number;
+  channelMode: number;
+} {
+  const empty = { valid: false, frameLength: 0, samplesPerFrame: 0, sampleRate: 0, mpegVersion: 0, layer: 0, channelMode: 0 };
+  if (offset + 4 > buf.length) return empty;
+  const b0 = buf[offset];
+  const b1 = buf[offset + 1];
+  const b2 = buf[offset + 2];
+  const b3 = buf[offset + 3];
+  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return empty;
+
+  const versionBits = (b1 >> 3) & 0x03; // 00=2.5, 01=reserved, 10=2, 11=1
+  const layerBits = (b1 >> 1) & 0x03;   // 00=reserved, 01=III, 10=II, 11=I
+  const bitrateIdx = (b2 >> 4) & 0x0f;
+  const sampleRateIdx = (b2 >> 2) & 0x03;
+  const padding = (b2 >> 1) & 0x01;
+  const channelMode = (b3 >> 6) & 0x03;
+
+  if (versionBits === 1 || layerBits === 0 || bitrateIdx === 0 || bitrateIdx === 15 || sampleRateIdx === 3) {
+    return empty;
+  }
+
+  const mpegVersion = versionBits === 3 ? 1 : versionBits === 2 ? 2 : 25;
+  const layer = layerBits === 3 ? 1 : layerBits === 2 ? 2 : 3;
+
+  const sampleRates: Record<number, number[]> = {
+    1: [44100, 48000, 32000],
+    2: [22050, 24000, 16000],
+    25: [11025, 12000, 8000],
+  };
+  const sampleRate = sampleRates[mpegVersion]?.[sampleRateIdx] || 0;
+  if (!sampleRate) return empty;
+
+  const bitratesV1L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
+  const bitratesV1L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+  const bitratesV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+  const bitratesV2L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+  const bitratesV2L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+  let bitrateKbps = 0;
+  if (mpegVersion === 1) {
+    bitrateKbps = layer === 1 ? bitratesV1L1[bitrateIdx] : layer === 2 ? bitratesV1L2[bitrateIdx] : bitratesV1L3[bitrateIdx];
+  } else {
+    bitrateKbps = layer === 1 ? bitratesV2L1[bitrateIdx] : bitratesV2L23[bitrateIdx];
+  }
+  if (!bitrateKbps) return empty;
+
+  let samplesPerFrame = 1152;
+  let frameLength = 0;
+  if (layer === 1) {
+    samplesPerFrame = 384;
+    frameLength = Math.floor((12 * bitrateKbps * 1000) / sampleRate + padding) * 4;
+  } else if (layer === 2) {
+    samplesPerFrame = 1152;
+    frameLength = Math.floor((144 * bitrateKbps * 1000) / sampleRate + padding);
+  } else {
+    samplesPerFrame = mpegVersion === 1 ? 1152 : 576;
+    const coeff = mpegVersion === 1 ? 144 : 72;
+    frameLength = Math.floor((coeff * bitrateKbps * 1000) / sampleRate + padding);
+  }
+
+  if (frameLength < 24 || frameLength > 4096) return empty;
+  return { valid: true, frameLength, samplesPerFrame, sampleRate, mpegVersion, layer, channelMode };
+}
+
+function getId3v2Size(buf: Buffer): number {
+  if (buf.length < 10) return 0;
+  if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return 0; // "ID3"
+  const flags = buf[5];
+  const size =
+    ((buf[6] & 0x7f) << 21) |
+    ((buf[7] & 0x7f) << 14) |
+    ((buf[8] & 0x7f) << 7) |
+    (buf[9] & 0x7f);
+  const footerSize = (flags & 0x10) !== 0 ? 10 : 0;
+  return Math.min(buf.length, 10 + size + footerSize);
+}
+
+function detectAudioFormatFromBuffer(buf: Buffer): AudioExt | null {
+  if (!buf || buf.length < 64) return null;
+  // WAV: RIFF....WAVE
+  if (
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WAVE'
+  ) {
+    return 'wav';
+  }
+  // OGG: OggS
+  if (buf.toString('ascii', 0, 4) === 'OggS') {
+    return 'ogg';
+  }
+  // MP4 / M4A: ....ftyp
+  if (buf.toString('ascii', 4, 8) === 'ftyp') {
+    return 'm4a';
+  }
+  // WebM: EBML magic 0x1A 0x45 0xDF 0xA3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return 'webm';
+  }
+  // MP3: ID3v2 header or consecutive valid MPEG audio frames
+  const start = getId3v2Size(buf);
+  const scanLimit = Math.min(buf.length - 4, start + 65536);
+  for (let i = start; i < scanLimit; i++) {
+    if (buf[i] === 0xff && (buf[i + 1] & 0xe0) === 0xe0) {
+      const first = isValidMpegFrameHeader(buf, i);
+      if (first.valid) {
+        const nextPos = i + first.frameLength;
+        if (nextPos + 4 >= buf.length || isValidMpegFrameHeader(buf, nextPos).valid) {
+          return 'mp3';
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseMp3DurationSeconds(buf: Buffer): number {
+  const start = getId3v2Size(buf);
+  const end =
+    buf.length >= 128 && buf.toString('ascii', buf.length - 128, buf.length - 125) === 'TAG'
+      ? buf.length - 128
+      : buf.length;
+
+  let firstOffset = -1;
+  const scanLimit = Math.min(end - 4, start + 131072);
+  for (let i = start; i < scanLimit; i++) {
+    if (buf[i] === 0xff && (buf[i + 1] & 0xe0) === 0xe0) {
+      const hdr = isValidMpegFrameHeader(buf, i);
+      if (hdr.valid) {
+        const nextPos = i + hdr.frameLength;
+        if (nextPos + 4 >= end || isValidMpegFrameHeader(buf, nextPos).valid) {
+          firstOffset = i;
+          break;
+        }
+      }
+    }
+  }
+  if (firstOffset < 0) return 0;
+
+  const firstHdr = isValidMpegFrameHeader(buf, firstOffset);
+  if (!firstHdr.valid) return 0;
+
+  // Check Xing / Info VBR header inside first frame
+  const sideInfoSize =
+    firstHdr.mpegVersion === 1
+      ? firstHdr.channelMode === 3
+        ? 17
+        : 32
+      : firstHdr.channelMode === 3
+      ? 9
+      : 17;
+  const xingOffset = firstOffset + 4 + sideInfoSize;
+  if (xingOffset + 12 <= end) {
+    const tag = buf.toString('ascii', xingOffset, xingOffset + 4);
+    if (tag === 'Xing' || tag === 'Info') {
+      const flags = buf.readUInt32BE(xingOffset + 4);
+      if ((flags & 0x01) !== 0) {
+        const totalFrames = buf.readUInt32BE(xingOffset + 8);
+        if (totalFrames > 0) {
+          return (totalFrames * firstHdr.samplesPerFrame) / firstHdr.sampleRate;
+        }
+      }
+    }
+  }
+
+  // Check VBRI header (fixed offset 36 bytes after frame start)
+  const vbriOffset = firstOffset + 36;
+  if (vbriOffset + 18 <= end && buf.toString('ascii', vbriOffset, vbriOffset + 4) === 'VBRI') {
+    const totalFrames = buf.readUInt32BE(vbriOffset + 14);
+    if (totalFrames > 0) {
+      return (totalFrames * firstHdr.samplesPerFrame) / firstHdr.sampleRate;
+    }
+  }
+
+  // Walk all valid MPEG frames to measure CBR/VBR duration accurately
+  let pos = firstOffset;
+  let duration = 0;
+  let frames = 0;
+  while (pos + 4 <= end) {
+    const hdr = isValidMpegFrameHeader(buf, pos);
+    if (!hdr.valid) {
+      pos += 1;
+      continue;
+    }
+    duration += hdr.samplesPerFrame / hdr.sampleRate;
+    frames += 1;
+    pos += hdr.frameLength;
+  }
+  return frames > 0 ? duration : 0;
+}
+
+function parseWavDurationSeconds(buf: Buffer): number {
+  if (buf.length < 44) return 0;
+  let offset = 12;
+  let byteRate = 0;
+  let dataSize = 0;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    if (chunkId === 'fmt ' && offset + 20 <= buf.length) {
+      byteRate = buf.readUInt32LE(offset + 16);
+    } else if (chunkId === 'data') {
+      dataSize = chunkSize;
+      break;
+    }
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+  if (byteRate > 0 && dataSize > 0) {
+    return dataSize / byteRate;
+  }
+  return 0;
+}
+
+function parseM4aDurationSeconds(buf: Buffer): number {
+  const idx = buf.indexOf(Buffer.from('mvhd', 'ascii'));
+  if (idx < 0 || idx + 24 > buf.length) return 0;
+  const version = buf[idx + 4];
+  if (version === 0 && idx + 24 <= buf.length) {
+    const timescale = buf.readUInt32BE(idx + 16);
+    const duration = buf.readUInt32BE(idx + 20);
+    if (timescale > 0 && duration > 0) return duration / timescale;
+  } else if (version === 1 && idx + 36 <= buf.length) {
+    const timescale = buf.readUInt32BE(idx + 24);
+    const high = buf.readUInt32BE(idx + 28);
+    const low = buf.readUInt32BE(idx + 32);
+    const duration = high * 4294967296 + low;
+    if (timescale > 0 && duration > 0) return duration / timescale;
+  }
+  return 0;
+}
+
+function parseAudioDurationSeconds(buf: Buffer, ext: AudioExt): number {
+  try {
+    if (ext === 'mp3') return parseMp3DurationSeconds(buf);
+    if (ext === 'wav') return parseWavDurationSeconds(buf);
+    if (ext === 'm4a') return parseM4aDurationSeconds(buf);
+  } catch {}
+  return 0;
+}
+
 app.get('/api/supabase/health', (_req, res) => {
   res.json({
     ok: true,
@@ -47,6 +341,211 @@ app.get('/api/supabase/health', (_req, res) => {
     url: SUPABASE_ADMIN_URL,
     anonConfigured: Boolean(process.env['NEXT_PUBLIC_SUPABASE_ANON_KEY']),
     serviceRoleConfigured: isSupabaseAdminConfigured,
+  });
+});
+
+const audioMemoryUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_AUDIO_SIZE_BYTES,
+  },
+});
+
+app.post('/api/supabase/audio/upload', (req, res) => {
+  audioMemoryUpload.single('audio')(req, res, async (multerErr: any) => {
+    try {
+      if (multerErr) {
+        if (multerErr.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({
+            error: 'Audio file is too large. Maximum allowed size is 25 MB.',
+          });
+          return;
+        }
+        res.status(400).json({ error: multerErr.message || 'Invalid audio upload request.' });
+        return;
+      }
+
+      if (!supabaseAdmin) {
+        res.status(503).json({
+          error: 'Server upload storage is not configured (SUPABASE_SERVICE_ROLE_KEY missing).',
+        });
+        return;
+      }
+
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        res.status(401).json({ error: 'Please sign in to upload audio tracks.' });
+        return;
+      }
+
+      const token = authHeader.slice('Bearer '.length).trim();
+      const { data: userData, error: authError } = await supabaseAdmin.auth.getUser(token);
+      if (authError || !userData?.user) {
+        res.status(401).json({ error: 'Your sign-in session is invalid or expired.' });
+        return;
+      }
+
+      const uploaderEmail = String(userData.user.email || '').trim().toLowerCase();
+      const isAdmin = uploaderEmail === ADMIN_AUDIO_EMAIL;
+      const maxDurationSec = isAdmin ? ADMIN_MAX_AUDIO_DURATION_SEC : USER_MAX_AUDIO_DURATION_SEC;
+
+      const rightsConfirmed = String(req.body?.rightsConfirmed || '').toLowerCase() === 'true';
+      const previewTested = String(req.body?.previewTested || '').toLowerCase() === 'true';
+      if (!previewTested) {
+        res.status(400).json({
+          error: 'Please listen to and test your audio preview before publishing.',
+        });
+        return;
+      }
+      if (!rightsConfirmed) {
+        res.status(400).json({
+          error: 'Please confirm you own or have rights/license to publish this audio.',
+        });
+        return;
+      }
+
+      if (!req.file || req.file.size <= 0) {
+        res.status(400).json({ error: 'Please choose a valid non-empty audio file.' });
+        return;
+      }
+      if (req.file.size > MAX_AUDIO_SIZE_BYTES) {
+        res.status(413).json({ error: 'Audio file exceeds the 25 MB limit.' });
+        return;
+      }
+
+      const rawExt = path.extname(req.file.originalname || '').replace('.', '').toLowerCase();
+      const baseMime = String(req.file.mimetype || '').split(';')[0].trim().toLowerCase();
+      const mimeExt = ALLOWED_AUDIO_MIME_TO_EXT[baseMime];
+      const detectedExt = detectAudioFormatFromBuffer(req.file.buffer);
+
+      if (!detectedExt) {
+        res.status(400).json({
+          error: 'Invalid or corrupted audio file. Please upload a real MP3, WAV, M4A, OGG, or WebM audio file.',
+        });
+        return;
+      }
+      if (!mimeExt && !['mp3', 'wav', 'm4a', 'ogg', 'webm'].includes(rawExt)) {
+        res.status(400).json({
+          error: 'Unsupported audio format. Allowed formats: MP3, WAV, M4A, OGG, or WebM.',
+        });
+        return;
+      }
+      if (mimeExt && mimeExt !== detectedExt) {
+        res.status(400).json({
+          error: `Audio file content does not match the declared format (${baseMime}).`,
+        });
+        return;
+      }
+
+      const serverDuration = parseAudioDurationSeconds(req.file.buffer, detectedExt);
+      const clientDurationRaw = Number(req.body?.durationSeconds || 0);
+      const clientDuration = Number.isFinite(clientDurationRaw) && clientDurationRaw > 0 ? clientDurationRaw : 0;
+
+      // For MP3/WAV/M4A when server parsing succeeds, trust serverDuration and guard against client under-reporting
+      const effectiveDuration =
+        serverDuration > 0
+          ? detectedExt === 'mp3'
+            ? serverDuration
+            : Math.max(serverDuration, clientDuration)
+          : clientDuration;
+
+      if (!Number.isFinite(effectiveDuration) || effectiveDuration < MIN_AUDIO_DURATION_SEC) {
+        res.status(400).json({
+          error: 'Could not verify audio duration. Please upload a valid audio file of at least 1 second.',
+        });
+        return;
+      }
+      if (effectiveDuration > maxDurationSec + 0.75) {
+        const rounded = `${Math.floor(effectiveDuration / 60)}:${String(Math.round(effectiveDuration % 60)).padStart(2, '0')}`;
+        res.status(isAdmin ? 400 : 403).json({
+          error: isAdmin
+            ? `Audio is too long (${rounded}). Admin uploads can be up to 4:00 (240s).`
+            : `Audio is too long (${rounded}). Users can upload up to 2:00 (120s) only. 3–4 minute MP3 tracks are admin-only.`,
+        });
+        return;
+      }
+
+      const clampedDuration = Math.min(maxDurationSec, Number(effectiveDuration.toFixed(2)));
+      const cleanTitle = String(req.body?.title || path.basename(req.file.originalname || 'Original Audio', path.extname(req.file.originalname || '')))
+        .trim()
+        .slice(0, 140) || 'Original Audio';
+      const allowedLanguages = new Set(['Original', 'Hindi', 'Bhojpuri', 'Punjabi', 'Folk & Dholak', 'Acoustic', 'Lofi Beats', 'Cinematic']);
+      const requestedLanguage = String(req.body?.language || 'Original').trim();
+      const language = allowedLanguages.has(requestedLanguage) ? requestedLanguage : 'Original';
+      const artist = isAdmin
+        ? 'Jhalak Official Audio'
+        : String(userData.user.user_metadata?.full_name || userData.user.user_metadata?.name || 'Creator Audio').trim().slice(0, 80) || 'Creator Audio';
+
+      const trackId = `aud_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const storagePath = `audio/${userData.user.id}/${trackId}.${detectedExt}`;
+      const canonicalMime = EXT_TO_CANONICAL_MIME[detectedExt];
+      const status = isAdmin ? 'approved' : 'pending_review';
+
+      const { error: uploadErr } = await supabaseAdmin.storage
+        .from('media')
+        .upload(storagePath, req.file.buffer, {
+          contentType: canonicalMime,
+          upsert: false,
+        });
+
+      if (uploadErr) {
+        res.status(500).json({ error: uploadErr.message || 'Failed to save audio file to storage.' });
+        return;
+      }
+
+      const { data: urlData } = supabaseAdmin.storage.from('media').getPublicUrl(storagePath);
+      const audioUrl = urlData.publicUrl;
+
+      const { data: insertedRow, error: dbErr } = await supabaseAdmin
+        .from('audio_tracks')
+        .insert({
+          id: trackId,
+          title: cleanTitle,
+          artist,
+          language,
+          storage_path: storagePath,
+          audio_url: audioUrl,
+          mime_type: canonicalMime,
+          ext: detectedExt,
+          size_bytes: req.file.size,
+          duration_seconds: clampedDuration,
+          rights_confirmed: true,
+          preview_tested: true,
+          is_admin_upload: isAdmin,
+          status,
+          uploaded_by: userData.user.id,
+          uploader_email: uploaderEmail,
+        })
+        .select('id, title, artist, language, storage_path, audio_url, mime_type, ext, size_bytes, duration_seconds, rights_confirmed, preview_tested, is_admin_upload, status, created_at')
+        .single();
+
+      if (dbErr) {
+        // Roll back storage upload so unrecorded audio never stays live
+        try {
+          await supabaseAdmin.storage.from('media').remove([storagePath]);
+        } catch {}
+        const msg = dbErr.message || 'Failed to record audio track.';
+        const isMissingTable =
+          dbErr.code === '42P01' ||
+          msg.toLowerCase().includes('audio_tracks') && msg.toLowerCase().includes('does not exist');
+        res.status(isMissingTable ? 503 : 400).json({
+          error: isMissingTable
+            ? 'Database table public.audio_tracks is not set up yet. Please run the updated supabase/schema.sql in Supabase SQL Editor.'
+            : msg,
+        });
+        return;
+      }
+
+      res.status(201).json({
+        success: true,
+        status,
+        durationVerifiedBy: serverDuration > 0 ? 'server' : 'client',
+        track: insertedRow,
+      });
+    } catch (err: any) {
+      console.error('[Server] Audio upload error:', err);
+      res.status(500).json({ error: err?.message || 'Failed to upload audio track.' });
+    }
   });
 });
 
@@ -90,6 +589,13 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       .replace(/[^a-z0-9_-]/g, '');
     const folder = allowedFolders.has(rawFolder) ? rawFolder : 'reels';
 
+    if (folder === 'audio') {
+      res.status(400).json({
+        error: 'Direct audio uploads must use /api/supabase/audio/upload for verification.',
+      });
+      return;
+    }
+
     const allowedImageMimes: Record<string, string> = {
       'image/jpeg': '.jpg',
       'image/jpg': '.jpg',
@@ -104,31 +610,13 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       'video/x-m4v': '.mp4',
       'video/3gpp': '.3gp',
     };
-    const allowedAudioMimes: Record<string, string> = {
-      'audio/mpeg': '.mp3',
-      'audio/mp3': '.mp3',
-      'audio/wav': '.wav',
-      'audio/x-wav': '.wav',
-      'audio/wave': '.wav',
-      'audio/mp4': '.m4a',
-      'audio/x-m4a': '.m4a',
-      'audio/m4a': '.m4a',
-      'audio/aac': '.m4a',
-      'audio/ogg': '.ogg',
-      'audio/webm': '.webm',
-    };
 
     const baseMime = String(req.file.mimetype || '').split(';')[0].trim().toLowerCase();
     const isImage = baseMime in allowedImageMimes;
     const isVideo = baseMime in allowedVideoMimes;
-    const isAudio = baseMime in allowedAudioMimes;
 
-    if (!isImage && !isVideo && !isAudio) {
+    if (!isImage && !isVideo) {
       res.status(400).json({ error: 'Unsupported media file type.' });
-      return;
-    }
-    if (folder === 'audio' && !isAudio) {
-      res.status(400).json({ error: 'Audio folder accepts only supported audio formats.' });
       return;
     }
     if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars') && !isImage) {
@@ -140,9 +628,7 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       return;
     }
 
-    const maxBytes = isAudio
-      ? 25 * 1024 * 1024
-      : isVideo
+    const maxBytes = isVideo
       ? 105 * 1024 * 1024
       : folder === 'avatars' || folder === 'thumbnails'
       ? 10 * 1024 * 1024
@@ -154,11 +640,7 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       return;
     }
 
-    const safeExt = isAudio
-      ? allowedAudioMimes[baseMime]
-      : isVideo
-      ? allowedVideoMimes[baseMime]
-      : allowedImageMimes[baseMime];
+    const safeExt = isVideo ? allowedVideoMimes[baseMime] : allowedImageMimes[baseMime];
     const rawName = String(req.body?.filename || req.file.originalname || `media_${Date.now()}`);
     const baseWithoutExt = path.basename(rawName).replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeName = `${baseWithoutExt || `media_${Date.now()}`}${safeExt}`;

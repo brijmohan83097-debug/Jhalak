@@ -9,12 +9,17 @@
  */
 
 import { SAMPLE_COVER_ASSETS, TrackLanguage } from '../data/sampleAudioTracks';
+import { isSuperAdmin } from '../constants/admin';
+import { supabase } from '../lib/supabase';
 import { listSupabaseAudioTracks } from './supabaseService';
 
-export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg'] as const;
+export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'webm'] as const;
 export const MAX_CUSTOM_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MIN_CUSTOM_AUDIO_DURATION_SEC = 1;
-export const MAX_CUSTOM_AUDIO_DURATION_SEC = 180; // 3 minutes
+export const USER_MAX_AUDIO_DURATION_SEC = 120; // 2 minutes (regular users)
+export const ADMIN_MAX_AUDIO_DURATION_SEC = 240; // 4 minutes (admin direct 3-4 min MP3)
+export const MAX_CUSTOM_AUDIO_DURATION_SEC = USER_MAX_AUDIO_DURATION_SEC;
+export const REQUIRED_PREVIEW_TEST_SECONDS = 3; // Listen at least 3s (or full clip if shorter)
 
 export const AUDIO_DEFAULT_FILTER = 'Verified / My Uploads';
 
@@ -23,6 +28,8 @@ export const AUDIO_RIGHTS_CONFIRMATION_TEXT =
 
 export const AUDIO_UPLOAD_POLICY_NOTE =
   'Reminder: Do not upload commercial film, music label, or copyrighted DJ tracks. Upload only audio you own or have a valid license to use.';
+
+export type AudioTrackStatus = 'draft' | 'pending_review' | 'approved' | 'rejected';
 
 export interface RealAudioTrack {
   id: string;
@@ -39,10 +46,17 @@ export interface RealAudioTrack {
   isRoyaltyFree: boolean;
   isCustomUpload?: boolean;
   rightsConfirmed?: boolean;
+  previewTested?: boolean;
+  status?: AudioTrackStatus;
+  isAdminUpload?: boolean;
   file?: File;
   tags: string[];
   notes?: number[];
   tempo?: number;
+}
+
+export interface AudioValidationOptions {
+  isAdmin?: boolean;
 }
 
 export interface AudioValidationResult {
@@ -50,6 +64,20 @@ export interface AudioValidationResult {
   error?: string;
   durationSec: number;
   ext: string;
+}
+
+export interface VerifiedAudioUploadResult {
+  success: boolean;
+  status?: AudioTrackStatus;
+  durationVerifiedBy?: 'server' | 'client';
+  track?: RealAudioTrack;
+  error?: string;
+}
+
+export function getMaxAudioDurationForUser(
+  userOrEmail?: { email?: string } | string | null
+): number {
+  return isSuperAdmin(userOrEmail) ? ADMIN_MAX_AUDIO_DURATION_SEC : USER_MAX_AUDIO_DURATION_SEC;
 }
 
 // Preserved empty export so existing consumers compile without showing unverified third-party tracks
@@ -112,7 +140,13 @@ export function formatAudioDuration(seconds: number): string {
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
 
-export function validateCustomAudioFile(file: File): Promise<AudioValidationResult> {
+export function validateCustomAudioFile(
+  file: File,
+  options?: AudioValidationOptions
+): Promise<AudioValidationResult> {
+  const isAdmin = Boolean(options?.isAdmin);
+  const maxDurationSec = isAdmin ? ADMIN_MAX_AUDIO_DURATION_SEC : USER_MAX_AUDIO_DURATION_SEC;
+
   return new Promise((resolve) => {
     if (!file || file.size <= 0) {
       resolve({ valid: false, error: 'Selected audio file is empty.', durationSec: 0, ext: '' });
@@ -121,7 +155,7 @@ export function validateCustomAudioFile(file: File): Promise<AudioValidationResu
 
     const nameParts = file.name.toLowerCase().split('.');
     const ext = nameParts.length > 1 ? nameParts.pop() || '' : '';
-    const mime = (file.type || '').toLowerCase();
+    const mime = (file.type || '').split(';')[0].trim().toLowerCase();
 
     const allowedExt = (ALLOWED_AUDIO_EXTENSIONS as readonly string[]).includes(ext);
     const allowedMime =
@@ -133,13 +167,15 @@ export function validateCustomAudioFile(file: File): Promise<AudioValidationResu
       mime === 'audio/mp4' ||
       mime === 'audio/x-m4a' ||
       mime === 'audio/m4a' ||
+      mime === 'audio/aac' ||
       mime === 'audio/ogg' ||
-      mime === 'application/ogg';
+      mime === 'application/ogg' ||
+      mime === 'audio/webm';
 
     if (!allowedExt && !allowedMime) {
       resolve({
         valid: false,
-        error: 'Unsupported format. Please upload an MP3, WAV, M4A, or OGG file.',
+        error: 'Unsupported format. Please upload an MP3, WAV, M4A, OGG, or WebM audio file.',
         durationSec: 0,
         ext,
       });
@@ -178,26 +214,35 @@ export function validateCustomAudioFile(file: File): Promise<AudioValidationResu
     };
 
     const timer = window.setTimeout(() => {
-      // Allow file if metadata read stalls on exotic mobile decoders
-      finish({ valid: true, durationSec: 0, ext: ext || 'mp3' });
-    }, 4000);
+      finish({
+        valid: false,
+        error: 'Could not read audio duration. Please check the file is valid and try again.',
+        durationSec: 0,
+        ext: ext || 'mp3',
+      });
+    }, 6000);
 
     audio.preload = 'metadata';
     audio.onloadedmetadata = () => {
       const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
-      if (dur > 0 && dur < MIN_CUSTOM_AUDIO_DURATION_SEC) {
+      if (dur < MIN_CUSTOM_AUDIO_DURATION_SEC) {
         finish({
           valid: false,
-          error: 'Audio clip is too short. Minimum duration is 1 second.',
+          error:
+            dur > 0
+              ? 'Audio clip is too short. Minimum duration is 1 second.'
+              : 'Could not verify audio duration. This file may be damaged.',
           durationSec: dur,
           ext: ext || 'mp3',
         });
         return;
       }
-      if (dur > MAX_CUSTOM_AUDIO_DURATION_SEC) {
+      if (dur > maxDurationSec + 0.5) {
         finish({
           valid: false,
-          error: `Audio is too long (${formatAudioDuration(dur)}). Maximum allowed duration is 3:00 (180s).`,
+          error: isAdmin
+            ? `Audio is too long (${formatAudioDuration(dur)}). Admin MP3 uploads can be up to 4:00 (240s).`
+            : `Audio is too long (${formatAudioDuration(dur)}). Users can upload up to 2:00 (120s) only. 3–4 minute MP3 tracks are admin-only.`,
           durationSec: dur,
           ext: ext || 'mp3',
         });
@@ -209,7 +254,7 @@ export function validateCustomAudioFile(file: File): Promise<AudioValidationResu
     audio.onerror = () => {
       finish({
         valid: false,
-        error: 'Could not read audio file metadata. Please try a valid MP3, WAV, M4A, or OGG file.',
+        error: 'Could not play or read this audio file. Please try a valid MP3, WAV, M4A, OGG, or WebM file.',
         durationSec: 0,
         ext: ext || 'mp3',
       });
@@ -227,12 +272,45 @@ function getCoverForLanguage(language?: string): string {
   return SAMPLE_COVER_ASSETS.hindiRomantic;
 }
 
+function mapDbAudioRowToTrack(row: any): RealAudioTrack {
+  const durationSec = Number(row.duration_seconds || 30);
+  const lang = String(row.language || 'Original');
+  const status = (row.status || 'approved') as AudioTrackStatus;
+  return {
+    id: String(row.id),
+    title: String(row.title || 'Licensed Audio'),
+    artist: String(row.artist || (row.is_admin_upload ? 'Jhalak Official Audio' : 'Creator Audio')),
+    language: lang,
+    category: lang,
+    duration: formatAudioDuration(durationSec),
+    durationSeconds: durationSec,
+    previewUrl: String(row.audio_url || ''),
+    coverUrl: getCoverForLanguage(lang),
+    source: status === 'approved' ? 'Supabase Storage' : 'User Upload',
+    licenseLabel: 'Licensed / Original',
+    isRoyaltyFree: true,
+    isCustomUpload: status !== 'approved',
+    rightsConfirmed: Boolean(row.rights_confirmed),
+    previewTested: Boolean(row.preview_tested),
+    status,
+    isAdminUpload: Boolean(row.is_admin_upload),
+    tags: [
+      'licensed',
+      'original',
+      'supabase',
+      lang.toLowerCase(),
+      row.is_admin_upload ? 'official' : 'creator',
+      status,
+    ],
+  };
+}
+
 function matchesTrackCategory(track: RealAudioTrack, category: string): boolean {
   if (!category || category === 'All' || category === AUDIO_DEFAULT_FILTER) return true;
   const catLower = category.toLowerCase();
   if (catLower === 'my audio') return Boolean(track.isCustomUpload);
   if (catLower === 'verified safe') {
-    return !track.isCustomUpload && track.source === 'Supabase Storage';
+    return !track.isCustomUpload && track.source === 'Supabase Storage' && track.status !== 'pending_review';
   }
   if (catLower === 'licensed' || catLower === 'original' || catLower === 'royalty-free') {
     return track.isRoyaltyFree;
@@ -246,6 +324,11 @@ let cachedSupabaseTracks: RealAudioTrack[] | null = null;
 let lastSupabaseFetchAt = 0;
 const SUPABASE_AUDIO_CACHE_TTL_MS = 30_000;
 
+export function invalidateSupabaseAudioCache(): void {
+  cachedSupabaseTracks = null;
+  lastSupabaseFetchAt = 0;
+}
+
 export async function fetchVerifiedSupabaseAudioTracks(
   forceRefresh = false
 ): Promise<RealAudioTrack[]> {
@@ -258,29 +341,145 @@ export async function fetchVerifiedSupabaseAudioTracks(
     return cachedSupabaseTracks;
   }
 
+  const merged: RealAudioTrack[] = [];
+  const seenUrls = new Set<string>();
+
+  // 1. Primary source: public.audio_tracks (RLS returns approved for all, own pending_review for owner, all for admin)
+  if (supabase) {
+    try {
+      const { data: rows, error } = await supabase
+        .from('audio_tracks')
+        .select('id, title, artist, language, storage_path, audio_url, mime_type, ext, size_bytes, duration_seconds, rights_confirmed, preview_tested, is_admin_upload, status, created_at')
+        .in('status', ['approved', 'pending_review'])
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (!error && Array.isArray(rows)) {
+        for (const row of rows) {
+          const track = mapDbAudioRowToTrack(row);
+          if (track.previewUrl && !seenUrls.has(track.previewUrl)) {
+            seenUrls.add(track.previewUrl);
+            merged.push(track);
+          }
+        }
+      }
+    } catch {
+      // Table may not exist yet; continue to storage fallback
+    }
+  }
+
+  // 2. Fallback source: legacy objects stored directly inside media/audio/*
   const objects = await listSupabaseAudioTracks();
-  cachedSupabaseTracks = objects.map((obj) => ({
-    id: obj.id,
-    title: obj.title,
-    artist: 'Jhalak Licensed Audio',
-    language: obj.language || 'Original',
-    category: obj.language || 'Original',
-    duration: 'Licensed',
-    durationSeconds: 30,
-    previewUrl: obj.audioUrl,
-    coverUrl: getCoverForLanguage(obj.language),
-    source: 'Supabase Storage',
-    licenseLabel: 'Licensed / Original',
-    isRoyaltyFree: true,
-    tags: [
-      'licensed',
-      'original',
-      'supabase',
-      (obj.language || 'original').toLowerCase(),
-    ],
-  }));
+  for (const obj of objects) {
+    if (!obj.audioUrl || seenUrls.has(obj.audioUrl)) continue;
+    seenUrls.add(obj.audioUrl);
+    merged.push({
+      id: obj.id,
+      title: obj.title,
+      artist: 'Jhalak Licensed Audio',
+      language: obj.language || 'Original',
+      category: obj.language || 'Original',
+      duration: 'Licensed',
+      durationSeconds: 30,
+      previewUrl: obj.audioUrl,
+      coverUrl: getCoverForLanguage(obj.language),
+      source: 'Supabase Storage',
+      licenseLabel: 'Licensed / Original',
+      isRoyaltyFree: true,
+      status: 'approved',
+      tags: [
+        'licensed',
+        'original',
+        'supabase',
+        (obj.language || 'original').toLowerCase(),
+      ],
+    });
+  }
+
+  cachedSupabaseTracks = merged;
   lastSupabaseFetchAt = now;
   return cachedSupabaseTracks;
+}
+
+/**
+ * Upload a verified, preview-tested, rights-confirmed audio file through the server route.
+ * Server validates auth, format magic bytes, size (<= 25 MB), and admin (<= 240s) vs user (<= 120s) duration.
+ */
+export async function uploadVerifiedAudioTrack(params: {
+  file: File;
+  title: string;
+  language: string;
+  durationSeconds: number;
+  rightsConfirmed: boolean;
+  previewTested: boolean;
+}): Promise<VerifiedAudioUploadResult> {
+  if (!params.previewTested) {
+    return {
+      success: false,
+      error: 'Pehle audio sun kar test karein, tabhi publish hoga.',
+    };
+  }
+  if (!params.rightsConfirmed) {
+    return {
+      success: false,
+      error: 'Publish karne se pehle rights/copyright confirmation tick karein.',
+    };
+  }
+  if (!supabase) {
+    return {
+      success: false,
+      error: 'Supabase client is not configured.',
+    };
+  }
+
+  const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+  const accessToken = sessionData?.session?.access_token;
+  if (sessionErr || !accessToken) {
+    return {
+      success: false,
+      error: 'Audio library mein upload karne ke liye pehle Google se sign in karein.',
+    };
+  }
+
+  const formData = new FormData();
+  formData.append('audio', params.file);
+  formData.append('title', params.title.trim() || 'Original Audio');
+  formData.append('language', params.language || 'Original');
+  formData.append('durationSeconds', String(params.durationSeconds || 0));
+  formData.append('rightsConfirmed', params.rightsConfirmed ? 'true' : 'false');
+  formData.append('previewTested', params.previewTested ? 'true' : 'false');
+
+  try {
+    const res = await fetch('/api/supabase/audio/upload', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: formData,
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Upload failed (${res.status}).`,
+      };
+    }
+
+    invalidateSupabaseAudioCache();
+    const mappedTrack = data.track ? mapDbAudioRowToTrack(data.track) : undefined;
+    return {
+      success: true,
+      status: data.status as AudioTrackStatus,
+      durationVerifiedBy: data.durationVerifiedBy,
+      track: mappedTrack,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Network error while uploading audio.',
+    };
+  }
 }
 
 /**

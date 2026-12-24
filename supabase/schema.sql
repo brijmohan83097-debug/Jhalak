@@ -130,6 +130,126 @@ create table if not exists public.account_deletion_requests (
   created_at timestamptz not null default now()
 );
 
+-- 7. AUDIO TRACKS (Direct MP3/Audio Uploads with Server & DB Enforcement)
+create table if not exists public.audio_tracks (
+  id text primary key,
+  title text not null check (char_length(btrim(title)) between 1 and 140),
+  artist text not null default 'Creator Audio' check (char_length(btrim(artist)) between 1 and 100),
+  language text not null default 'Original' check (char_length(btrim(language)) between 1 and 40),
+  storage_path text not null unique,
+  audio_url text not null check (audio_url ~ '^https?://'),
+  mime_type text not null check (
+    lower(mime_type) in (
+      'audio/mpeg',
+      'audio/mp3',
+      'audio/wav',
+      'audio/x-wav',
+      'audio/wave',
+      'audio/mp4',
+      'audio/x-m4a',
+      'audio/m4a',
+      'audio/aac',
+      'audio/ogg',
+      'audio/webm'
+    )
+  ),
+  ext text not null check (lower(ext) in ('mp3', 'wav', 'm4a', 'ogg', 'webm')),
+  size_bytes bigint not null check (size_bytes > 0 and size_bytes <= 26214400),
+  duration_seconds double precision not null check (duration_seconds >= 1 and duration_seconds <= 240),
+  rights_confirmed boolean not null default false check (rights_confirmed = true),
+  preview_tested boolean not null default false check (preview_tested = true),
+  is_admin_upload boolean not null default false,
+  status text not null default 'pending_review' check (status in ('draft', 'pending_review', 'approved', 'rejected')),
+  uploaded_by text not null,
+  uploader_email text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint audio_tracks_role_duration_check check (
+    (is_admin_upload = true and duration_seconds <= 240)
+    or (is_admin_upload = false and duration_seconds <= 120)
+  )
+);
+
+create index if not exists audio_tracks_status_created_idx
+  on public.audio_tracks (status, created_at desc);
+
+create index if not exists audio_tracks_uploaded_by_idx
+  on public.audio_tracks (uploaded_by, created_at desc);
+
+-- Database-level guard: enforce admin-only 3–4 min (240s) MP3 uploads & regular user 2 min (120s) limit
+create or replace function public.enforce_audio_track_limits()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  jwt_email text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  is_service boolean := (
+    coalesce(current_setting('role', true), '') = 'service_role'
+    or coalesce(current_setting('request.jwt.claim.role', true), '') = 'service_role'
+  );
+  is_admin boolean := (jwt_email = 'brijmohan83097@gmail.com');
+begin
+  if new.rights_confirmed is distinct from true then
+    raise exception 'Rights/copyright confirmation is required before publishing audio.';
+  end if;
+
+  if new.preview_tested is distinct from true then
+    raise exception 'Audio must be listened to and tested before publishing.';
+  end if;
+
+  if new.size_bytes <= 0 or new.size_bytes > 26214400 then
+    raise exception 'Audio file size must be between 1 byte and 25 MB.';
+  end if;
+
+  if not is_service then
+    if auth.uid() is null then
+      raise exception 'Authentication required to upload audio tracks.';
+    end if;
+
+    new.uploaded_by := auth.uid()::text;
+    new.uploader_email := jwt_email;
+    new.is_admin_upload := is_admin;
+
+    if not is_admin then
+      if new.duration_seconds > 120 then
+        raise exception 'Regular users can upload audio up to 2 minutes (120s) only. 3-4 minute tracks are admin-only.';
+      end if;
+      if new.status not in ('draft', 'pending_review') then
+        raise exception 'Regular user audio uploads require admin review before going live.';
+      end if;
+    else
+      if new.duration_seconds > 240 then
+        raise exception 'Admin audio uploads cannot exceed 4 minutes (240s).';
+      end if;
+    end if;
+  else
+    -- Even via service_role, enforce role-based duration limits strictly
+    if new.is_admin_upload then
+      if new.duration_seconds > 240 then
+        raise exception 'Admin audio uploads cannot exceed 4 minutes (240s).';
+      end if;
+    else
+      if new.duration_seconds > 120 then
+        raise exception 'Regular users can upload audio up to 2 minutes (120s) only.';
+      end if;
+      if new.status = 'approved' and tg_op = 'INSERT' then
+        raise exception 'Non-admin audio uploads must start in pending_review status.';
+      end if;
+    end if;
+  end if;
+
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_enforce_audio_track_limits on public.audio_tracks;
+create trigger trg_enforce_audio_track_limits
+  before insert or update on public.audio_tracks
+  for each row execute function public.enforce_audio_track_limits();
+
 -- ==============================================================================
 -- ROW LEVEL SECURITY (RLS)
 -- ==============================================================================
@@ -140,6 +260,7 @@ alter table public.conversations enable row level security;
 alter table public.notifications enable row level security;
 alter table public.account_deletion_audit enable row level security;
 alter table public.account_deletion_requests enable row level security;
+alter table public.audio_tracks enable row level security;
 
 -- Users policies
 drop policy if exists "users_select_all" on public.users;
@@ -209,8 +330,70 @@ create policy "deletion_audit_insert_own" on public.account_deletion_audit for i
 drop policy if exists "deletion_requests_insert_any" on public.account_deletion_requests;
 create policy "deletion_requests_insert_any" on public.account_deletion_requests for insert with check (true);
 
+-- Audio tracks policies
+drop policy if exists "audio_tracks_select_approved_or_owner_or_admin" on public.audio_tracks;
+create policy "audio_tracks_select_approved_or_owner_or_admin" on public.audio_tracks
+  for select using (
+    status = 'approved'
+    or auth.uid()::text = uploaded_by
+    or lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
+  );
+
+drop policy if exists "audio_tracks_insert_checked" on public.audio_tracks;
+create policy "audio_tracks_insert_checked" on public.audio_tracks
+  for insert with check (
+    auth.role() = 'authenticated'
+    and auth.uid()::text = uploaded_by
+    and rights_confirmed = true
+    and preview_tested = true
+    and size_bytes > 0
+    and size_bytes <= 26214400
+    and (
+      (
+        lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
+        and is_admin_upload = true
+        and duration_seconds >= 1
+        and duration_seconds <= 240
+      )
+      or (
+        lower(coalesce(auth.jwt() ->> 'email', '')) <> 'brijmohan83097@gmail.com'
+        and is_admin_upload = false
+        and duration_seconds >= 1
+        and duration_seconds <= 120
+        and status in ('draft', 'pending_review')
+      )
+    )
+  );
+
+drop policy if exists "audio_tracks_update_owner_or_admin" on public.audio_tracks;
+create policy "audio_tracks_update_owner_or_admin" on public.audio_tracks
+  for update
+  using (
+    lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
+    or (auth.uid()::text = uploaded_by and status in ('draft', 'pending_review'))
+  )
+  with check (
+    lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
+    or (
+      auth.uid()::text = uploaded_by
+      and is_admin_upload = false
+      and duration_seconds <= 120
+      and status in ('draft', 'pending_review')
+      and rights_confirmed = true
+      and preview_tested = true
+      and size_bytes <= 26214400
+    )
+  );
+
+drop policy if exists "audio_tracks_delete_owner_or_admin" on public.audio_tracks;
+create policy "audio_tracks_delete_owner_or_admin" on public.audio_tracks
+  for delete using (
+    auth.uid()::text = uploaded_by
+    or lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
+  );
+
 -- ==============================================================================
--- SUPABASE STORAGE BUCKET ("media") FOR REELS, VIDEOS, PHOTOS & STORIES
+-- SUPABASE STORAGE BUCKET ("media") FOR REELS, VIDEOS, PHOTOS, STORIES & AUDIO
 -- ==============================================================================
 insert into storage.buckets (id, name, public)
 values ('media', 'media', true)
@@ -222,19 +405,42 @@ create policy "media_public_read" on storage.objects
 
 drop policy if exists "media_auth_upload" on storage.objects;
 create policy "media_auth_upload" on storage.objects
-  for insert with check (bucket_id = 'media' and auth.role() = 'authenticated');
+  for insert with check (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (
+      (storage.foldername(name))[1] <> 'audio'
+      or (
+        auth.uid()::text = (storage.foldername(name))[2]
+        and ((metadata ->> 'size') is null or ((metadata ->> 'size')::bigint > 0 and (metadata ->> 'size')::bigint <= 26214400))
+        and (
+          (metadata ->> 'mimetype') is null
+          or lower(metadata ->> 'mimetype') in (
+            'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/wave',
+            'audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/aac', 'audio/ogg', 'audio/webm'
+          )
+        )
+      )
+    )
+  );
 
 drop policy if exists "media_owner_delete" on storage.objects;
 create policy "media_owner_delete" on storage.objects
-  for delete using (bucket_id = 'media' and auth.uid()::text = (storage.foldername(name))[2]);
+  for delete using (
+    bucket_id = 'media'
+    and (
+      auth.uid()::text = (storage.foldername(name))[2]
+      or lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
+    )
+  );
 
 -- ==============================================================================
 -- EXPLICIT GRANTS (REQUIRED FOR SUPABASE ANON / AUTHENTICATED / SERVICE_ROLE)
 -- ==============================================================================
 grant usage on schema public to anon, authenticated, service_role;
 
-grant select on public.users, public.follows, public.posts to anon;
-grant select, insert, update, delete on public.users, public.posts to authenticated;
+grant select on public.users, public.follows, public.posts, public.audio_tracks to anon;
+grant select, insert, update, delete on public.users, public.posts, public.audio_tracks to authenticated;
 grant select, insert, delete on public.follows to authenticated;
 grant select, insert, update on public.conversations, public.notifications to authenticated;
 grant insert on public.account_deletion_audit to authenticated;
@@ -250,7 +456,7 @@ do $$
 declare
   tbl text;
 begin
-  foreach tbl in array array['users', 'follows', 'posts', 'conversations', 'notifications']
+  foreach tbl in array array['users', 'follows', 'posts', 'conversations', 'notifications', 'audio_tracks']
   loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', tbl);

@@ -12,20 +12,29 @@ import {
   Upload,
   AlertCircle,
   Trash2,
+  Headphones,
+  CloudUpload,
 } from 'lucide-react';
 import {
   RealAudioTrack,
   searchRealAudioTracks,
+  fetchVerifiedSupabaseAudioTracks,
   realAudioPlayer,
   validateCustomAudioFile,
+  uploadVerifiedAudioTrack,
   addSessionAudioTrack,
   removeSessionAudioTrack,
   subscribeSessionAudioTracks,
   formatAudioDuration,
+  ADMIN_MAX_AUDIO_DURATION_SEC,
+  USER_MAX_AUDIO_DURATION_SEC,
+  REQUIRED_PREVIEW_TEST_SECONDS,
   AUDIO_DEFAULT_FILTER,
   AUDIO_RIGHTS_CONFIRMATION_TEXT,
   AUDIO_UPLOAD_POLICY_NOTE,
 } from '../services/audioApiService';
+import { isSuperAdmin } from '../constants/admin';
+import { supabase } from '../lib/supabase';
 import { BhojpuriTrack } from '../data/bhojpuriMusic';
 import { SAMPLE_COVER_ASSETS } from '../data/sampleAudioTracks';
 import { formatBytes } from '../utils/videoCompressor';
@@ -42,6 +51,7 @@ export interface ReelsAudioSelectorProps {
   title?: string;
   subtitle?: string;
   initialTab?: 'library' | 'upload';
+  currentUserEmail?: string | null;
 }
 
 const AUDIO_CATEGORIES = [
@@ -68,6 +78,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
   title = 'Verified Audio Library',
   subtitle = 'Licensed / Original tracks from Supabase Storage & your uploads',
   initialTab = 'library',
+  currentUserEmail,
 }) => {
   const [activeTab, setActiveTab] = useState<'library' | 'upload'>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
@@ -76,6 +87,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [previewingTrackId, setPreviewingTrackId] = useState<string | null>(null);
   const [sessionVersion, setSessionVersion] = useState(0);
+  const [authUserEmail, setAuthUserEmail] = useState<string | null>(currentUserEmail ?? null);
 
   // Custom upload state ("My Audio / Upload File" tab)
   const [uploadFile, setUploadFile] = useState<File | null>(null);
@@ -84,14 +96,54 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
   const [uploadLanguage, setUploadLanguage] = useState<string>('Original');
   const [uploadDurationSec, setUploadDurationSec] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [isValidatingUpload, setIsValidatingUpload] = useState(false);
+  const [isPublishingUpload, setIsPublishingUpload] = useState(false);
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
+
+  // Mandatory listen-and-test preview state (prevents publishing untested/bad audio)
+  const [hasTestedAudio, setHasTestedAudio] = useState(false);
+  const [listenedSeconds, setListenedSeconds] = useState(0);
+  const [previewPlayError, setPreviewPlayError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const previewAudioRef = useRef<HTMLAudioElement>(null);
+  const lastPreviewTimeRef = useRef<number>(0);
+  const hasStartedPreviewRef = useRef<boolean>(false);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const uploadObjectUrlRef = useRef<string>('');
   uploadObjectUrlRef.current = uploadObjectUrl;
+
+  const effectiveEmail = currentUserEmail ?? authUserEmail;
+  const isAdminUser = isSuperAdmin(effectiveEmail);
+  const isSignedIn = Boolean(effectiveEmail);
+  const maxDurationSec = isAdminUser ? ADMIN_MAX_AUDIO_DURATION_SEC : USER_MAX_AUDIO_DURATION_SEC;
+  const maxDurationLabel = isAdminUser ? '4:00 (240s)' : '2:00 (120s)';
+  const requiredListenSeconds =
+    uploadDurationSec > 0
+      ? Math.min(REQUIRED_PREVIEW_TEST_SECONDS, Math.max(1, Number((uploadDurationSec * 0.8).toFixed(1))))
+      : REQUIRED_PREVIEW_TEST_SECONDS;
+
+  // Detect live Supabase session email so admin 3–4 min MP3 permission is accurate across every modal caller
+  useEffect(() => {
+    if (currentUserEmail !== undefined) {
+      setAuthUserEmail(currentUserEmail);
+      return;
+    }
+    let mounted = true;
+    supabase?.auth
+      .getUser()
+      .then(({ data }) => {
+        if (mounted) setAuthUserEmail(data?.user?.email || null);
+      })
+      .catch(() => {
+        if (mounted) setAuthUserEmail(null);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [currentUserEmail]);
 
   // Synchronize audio player state listener
   useEffect(() => {
@@ -184,8 +236,14 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
     }
   };
 
-  const clearPendingUpload = () => {
+  const clearPendingUpload = (keepSuccess = false) => {
     realAudioPlayer.stop();
+    if (previewAudioRef.current) {
+      try {
+        previewAudioRef.current.pause();
+        previewAudioRef.current.currentTime = 0;
+      } catch {}
+    }
     if (uploadObjectUrlRef.current) {
       try {
         URL.revokeObjectURL(uploadObjectUrlRef.current);
@@ -196,7 +254,13 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
     setUploadTitle('');
     setUploadDurationSec(0);
     setUploadError(null);
+    if (!keepSuccess) setUploadSuccess(null);
     setRightsConfirmed(false);
+    setHasTestedAudio(false);
+    setListenedSeconds(0);
+    setPreviewPlayError(null);
+    lastPreviewTimeRef.current = 0;
+    hasStartedPreviewRef.current = false;
   };
 
   const handleUploadFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -208,7 +272,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
     setIsValidatingUpload(true);
     setUploadError(null);
 
-    const validation = await validateCustomAudioFile(file);
+    const validation = await validateCustomAudioFile(file, { isAdmin: isAdminUser });
     setIsValidatingUpload(false);
 
     if (!validation.valid) {
@@ -224,18 +288,56 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
     setUploadTitle(cleanTitle);
     setUploadDurationSec(validation.durationSec);
     setRightsConfirmed(false);
+    setHasTestedAudio(false);
+    setListenedSeconds(0);
+    setPreviewPlayError(null);
   };
 
-  const handleTogglePreviewUpload = () => {
-    if (!uploadObjectUrl) return;
-    realAudioPlayer.playTrack({
-      id: 'pending-upload-preview',
-      previewUrl: uploadObjectUrl,
-    });
+  const handlePreviewPlayStart = () => {
+    realAudioPlayer.stop();
+    hasStartedPreviewRef.current = true;
+    setPreviewPlayError(null);
+    lastPreviewTimeRef.current = previewAudioRef.current?.currentTime || 0;
   };
+
+  const handlePreviewTimeUpdate = (e: React.SyntheticEvent<HTMLAudioElement>) => {
+    const el = e.currentTarget;
+    if (el.paused || !hasStartedPreviewRef.current) return;
+    const now = el.currentTime;
+    const delta = now - lastPreviewTimeRef.current;
+    lastPreviewTimeRef.current = now;
+    // Ignore large jumps (scrubbing forward does not bypass listen-test)
+    if (delta > 0 && delta <= 1.5) {
+      setListenedSeconds((prev) => {
+        const next = Number((prev + delta).toFixed(2));
+        if (next >= requiredListenSeconds) {
+          setHasTestedAudio(true);
+        }
+        return next;
+      });
+    }
+  };
+
+  const handlePreviewEnded = () => {
+    if (hasStartedPreviewRef.current) {
+      setHasTestedAudio(true);
+      setListenedSeconds((prev) => Math.max(prev, requiredListenSeconds));
+    }
+  };
+
+  const handlePreviewError = () => {
+    setHasTestedAudio(false);
+    setPreviewPlayError(
+      'Ye audio file browser mein play nahi ho rahi. Kripya sahi MP3/WAV/M4A file select karein.'
+    );
+  };
+
+  const canFinalizeUpload = Boolean(
+    uploadFile && uploadObjectUrl && hasTestedAudio && rightsConfirmed && !previewPlayError
+  );
 
   const handleAttachUploadedAudio = () => {
-    if (!uploadFile || !uploadObjectUrl || !rightsConfirmed) return;
+    if (!canFinalizeUpload || !uploadFile) return;
     realAudioPlayer.stop();
 
     const stableUrl = URL.createObjectURL(uploadFile);
@@ -258,6 +360,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
       isRoyaltyFree: true,
       isCustomUpload: true,
       rightsConfirmed: true,
+      previewTested: true,
       file: uploadFile,
       tags: ['my audio', 'original', 'licensed', uploadLanguage.toLowerCase()],
     };
@@ -265,6 +368,49 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
     addSessionAudioTrack(newTrack);
     handleSelect(newTrack);
     clearPendingUpload();
+  };
+
+  const handlePublishToLibrary = async () => {
+    if (!canFinalizeUpload || !uploadFile || isPublishingUpload) return;
+    if (!isSignedIn) {
+      setUploadError('Audio library mein publish karne ke liye pehle Google se sign in karein.');
+      return;
+    }
+
+    realAudioPlayer.stop();
+    setIsPublishingUpload(true);
+    setUploadError(null);
+    setUploadSuccess(null);
+
+    const result = await uploadVerifiedAudioTrack({
+      file: uploadFile,
+      title: uploadTitle.trim() || 'Original Audio',
+      language: uploadLanguage,
+      durationSeconds: uploadDurationSec,
+      rightsConfirmed,
+      previewTested: hasTestedAudio,
+    });
+
+    setIsPublishingUpload(false);
+
+    if (!result.success) {
+      setUploadError(result.error || 'Audio publish failed.');
+      return;
+    }
+
+    // Refresh library so admin's approved MP3 or user's pending_review entry appears cleanly
+    try {
+      await fetchVerifiedSupabaseAudioTracks(true);
+    } catch {}
+    setSessionVersion((v) => v + 1);
+
+    const statusMsg =
+      result.status === 'approved'
+        ? `"${result.track?.title || uploadTitle}" Verified Audio Library mein live ho gaya hai!`
+        : `"${result.track?.title || uploadTitle}" review ke liye submit ho gaya hai. Admin approval ke baad library mein live hoga.`;
+
+    clearPendingUpload(true);
+    setUploadSuccess(statusMsg);
   };
 
   const handleRemoveSessionTrack = (trackId: string, e: React.MouseEvent) => {
@@ -277,11 +423,15 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
 
   if (!isOpen && !isInline) return null;
 
-  const isPreviewingUpload = previewingTrackId === 'pending-upload-preview';
   const verifiedSafeTracks = tracks.filter(
-    (track) => !track.isCustomUpload && track.source === 'Supabase Storage'
+    (track) =>
+      !track.isCustomUpload &&
+      track.source === 'Supabase Storage' &&
+      track.status !== 'pending_review'
   );
-  const myAudioTracks = tracks.filter((track) => Boolean(track.isCustomUpload));
+  const myAudioTracks = tracks.filter(
+    (track) => Boolean(track.isCustomUpload) || track.status === 'pending_review'
+  );
 
   const renderTrackRow = (track: RealAudioTrack) => {
     const isPlaying = previewingTrackId === track.id;
@@ -332,10 +482,16 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
               <h4 className="text-xs sm:text-sm font-bold text-neutral-900 dark:text-white truncate max-w-[160px] sm:max-w-[200px]">
                 {track.title}
               </h4>
-              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[9px] font-bold whitespace-nowrap flex-shrink-0">
-                <ShieldCheck className="w-2.5 h-2.5" />
-                Licensed / Original
-              </span>
+              {track.status === 'pending_review' ? (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[9px] font-bold whitespace-nowrap flex-shrink-0">
+                  Pending Review
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[9px] font-bold whitespace-nowrap flex-shrink-0">
+                  <ShieldCheck className="w-2.5 h-2.5" />
+                  Licensed / Original
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
               <span className="truncate">{track.artist}</span>
@@ -350,7 +506,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
         </div>
 
         <div className="flex items-center gap-1 flex-shrink-0">
-          {track.isCustomUpload && (
+          {track.isCustomUpload && track.previewUrl?.startsWith('blob:') && (
             <button
               type="button"
               onClick={(e) => handleRemoveSessionTrack(track.id, e)}
@@ -403,7 +559,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".mp3,.wav,.m4a,.ogg,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg"
+        accept=".mp3,.wav,.m4a,.ogg,.webm,audio/mpeg,audio/mp3,audio/wav,audio/mp4,audio/x-m4a,audio/ogg,audio/webm"
         className="hidden"
         onChange={handleUploadFileChange}
       />
@@ -669,12 +825,31 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
         </>
       ) : (
         /* MY AUDIO / UPLOAD FILE TAB */
-        <div className="space-y-3 overflow-y-auto max-h-[420px] pr-0.5">
+        <div className="space-y-3 overflow-y-auto max-h-[460px] pr-0.5">
+          {/* Role-aware upload duration limit badge */}
+          <div
+            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-[11px] font-semibold ${
+              isAdminUser
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+                : 'bg-sky-500/10 border-sky-500/30 text-sky-800 dark:text-sky-200'
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 flex-shrink-0" />
+              {isAdminUser
+                ? 'Admin Direct MP3: 3–4 min (max 4:00)'
+                : 'Creator Audio: 1–2 min (max 2:00)'}
+            </span>
+            <span className="text-[10px] opacity-85 tabular-nums flex-shrink-0">
+              Max 25 MB
+            </span>
+          </div>
+
           <button
             id="audio-upload-choose-file-btn"
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={isValidatingUpload}
+            disabled={isValidatingUpload || isPublishingUpload}
             className="w-full p-4 rounded-2xl border-2 border-dashed border-neutral-300 dark:border-neutral-700 hover:border-amber-500 bg-white dark:bg-neutral-800/50 transition flex flex-col items-center justify-center gap-2 text-center cursor-pointer disabled:opacity-60"
           >
             <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center">
@@ -686,10 +861,13 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
             </div>
             <div>
               <p className="text-xs font-bold text-neutral-900 dark:text-white">
-                {isValidatingUpload ? 'Checking audio file...' : 'Choose Audio File'}
+                {isValidatingUpload ? 'Checking audio file...' : 'Choose MP3 / Audio File'}
               </p>
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
-                MP3, WAV, M4A, or OGG • Max 25 MB • Max 3:00 (180s)
+                MP3, WAV, M4A, OGG, or WebM • Max 25 MB • Max {maxDurationLabel}
+              </p>
+              <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1 font-medium">
+                File seedha live nahi hogi — pehle sun kar test karna zaroori hai.
               </p>
             </div>
           </button>
@@ -701,6 +879,16 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
             <AlertCircle className="w-3.5 h-3.5 text-amber-500 flex-shrink-0 mt-0.5" />
             <span>{AUDIO_UPLOAD_POLICY_NOTE}</span>
           </p>
+
+          {uploadSuccess && (
+            <div
+              role="status"
+              className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700/60 text-emerald-800 dark:text-emerald-200 text-xs flex items-start gap-2"
+            >
+              <Check className="w-4 h-4 flex-shrink-0 mt-0.5 text-emerald-500" />
+              <span>{uploadSuccess}</span>
+            </div>
+          )}
 
           {uploadError && (
             <div
@@ -715,42 +903,82 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
           {uploadFile && (
             <div className="space-y-3 p-3 rounded-2xl bg-white dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <button
-                    type="button"
-                    onClick={handleTogglePreviewUpload}
-                    className="w-9 h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-neutral-950 flex items-center justify-center flex-shrink-0 cursor-pointer"
-                    aria-label={isPreviewingUpload ? 'Pause preview' : 'Play preview'}
-                  >
-                    {isPreviewingUpload ? (
-                      <Pause className="w-4 h-4 fill-neutral-950" />
-                    ) : (
-                      <Play className="w-4 h-4 fill-neutral-950 ml-0.5" />
-                    )}
-                  </button>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-bold text-neutral-900 dark:text-white truncate">
-                        {uploadFile.name}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[9px] font-bold flex-shrink-0">
-                        Licensed / Original
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                      {formatBytes(uploadFile.size)}
-                      {uploadDurationSec > 0 ? ` • ${formatAudioDuration(uploadDurationSec)}` : ''}
-                    </p>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs font-bold text-neutral-900 dark:text-white truncate max-w-[200px]">
+                      {uploadFile.name}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-200 text-[9px] font-bold flex-shrink-0">
+                      Draft Preview
+                    </span>
                   </div>
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400 tabular-nums mt-0.5">
+                    {formatBytes(uploadFile.size)}
+                    {uploadDurationSec > 0 ? ` • ${formatAudioDuration(uploadDurationSec)}` : ''}
+                    {` • Limit ${formatAudioDuration(maxDurationSec)}`}
+                  </p>
                 </div>
                 <button
                   type="button"
-                  onClick={clearPendingUpload}
-                  className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-500 hover:bg-neutral-100 dark:hover:bg-neutral-700 cursor-pointer"
+                  onClick={() => clearPendingUpload()}
+                  disabled={isPublishingUpload}
+                  className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-500 hover:bg-neutral-100 dark:hover:bg-neutral-700 cursor-pointer disabled:opacity-50"
                   aria-label="Clear uploaded audio"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
+              </div>
+
+              {/* Mandatory Listen & Test Preview Player */}
+              <div
+                className={`p-2.5 rounded-xl border space-y-2 ${
+                  hasTestedAudio
+                    ? 'bg-emerald-500/10 border-emerald-500/35'
+                    : 'bg-amber-500/10 border-amber-500/35'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+                  <span className="flex items-center gap-1.5 text-neutral-800 dark:text-neutral-100">
+                    <Headphones className={`w-3.5 h-3.5 ${hasTestedAudio ? 'text-emerald-500' : 'text-amber-500'}`} />
+                    {hasTestedAudio
+                      ? 'Audio sun kar test ho gaya ✓'
+                      : `Step 1: Audio sun kar test karein (${Math.min(listenedSeconds, requiredListenSeconds).toFixed(0)}/${Math.ceil(requiredListenSeconds)}s)`}
+                  </span>
+                  {hasTestedAudio && (
+                    <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                      Verified
+                    </span>
+                  )}
+                </div>
+
+                <audio
+                  ref={previewAudioRef}
+                  src={uploadObjectUrl}
+                  controls
+                  preload="auto"
+                  onPlay={handlePreviewPlayStart}
+                  onTimeUpdate={handlePreviewTimeUpdate}
+                  onEnded={handlePreviewEnded}
+                  onError={handlePreviewError}
+                  className="w-full h-9"
+                />
+
+                {!hasTestedAudio && !previewPlayError && (
+                  <div className="h-1.5 rounded-full bg-neutral-200 dark:bg-neutral-700 overflow-hidden">
+                    <div
+                      className="h-full bg-amber-500 transition-all duration-200"
+                      style={{
+                        width: `${Math.min(100, (listenedSeconds / requiredListenSeconds) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                )}
+
+                {previewPlayError && (
+                  <p className="text-[11px] font-medium text-rose-600 dark:text-rose-300">
+                    {previewPlayError}
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -763,6 +991,7 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                     value={uploadTitle}
                     onChange={(e) => setUploadTitle(e.target.value)}
                     placeholder="My Original Audio"
+                    maxLength={140}
                     className="w-full rounded-lg bg-neutral-100 dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 px-2.5 py-1.5 text-xs text-neutral-900 dark:text-white focus:outline-none focus:border-amber-500"
                   />
                 </div>
@@ -794,20 +1023,60 @@ export const ReelsAudioSelector: React.FC<ReelsAudioSelectorProps> = ({
                   className="mt-0.5 w-4 h-4 accent-emerald-600 rounded flex-shrink-0 cursor-pointer"
                 />
                 <span className="leading-snug font-medium">
-                  {AUDIO_RIGHTS_CONFIRMATION_TEXT}
+                  Step 2: {AUDIO_RIGHTS_CONFIRMATION_TEXT}
                 </span>
               </label>
 
-              <button
-                id="audio-upload-attach-btn"
-                type="button"
-                disabled={!rightsConfirmed}
-                onClick={handleAttachUploadedAudio}
-                className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
-              >
-                <Check className="w-4 h-4" />
-                <span>Use this audio</span>
-              </button>
+              {/* Action buttons locked until preview test AND rights confirmation */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  id="audio-upload-publish-btn"
+                  type="button"
+                  disabled={!canFinalizeUpload || isPublishingUpload || !isSignedIn}
+                  onClick={handlePublishToLibrary}
+                  title={
+                    !isSignedIn
+                      ? 'Sign in with Google to publish audio to library'
+                      : !hasTestedAudio
+                      ? 'Listen and test your audio preview first'
+                      : !rightsConfirmed
+                      ? 'Tick the rights/copyright confirmation checkbox first'
+                      : undefined
+                  }
+                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                >
+                  {isPublishingUpload ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Publishing...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudUpload className="w-4 h-4" />
+                      <span>
+                        {isAdminUser ? 'Publish Live (MP3)' : 'Submit for Review'}
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  id="audio-upload-attach-btn"
+                  type="button"
+                  disabled={!canFinalizeUpload || isPublishingUpload}
+                  onClick={handleAttachUploadedAudio}
+                  className="w-full py-2.5 px-3 rounded-xl bg-neutral-900 dark:bg-neutral-100 hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed text-white dark:text-neutral-900 font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>Use in Reel</span>
+                </button>
+              </div>
+
+              {!isSignedIn && (
+                <p className="text-[10px] text-neutral-500 dark:text-neutral-400 text-center">
+                  Library mein direct publish karne ke liye Google se sign in karein.
+                </p>
+              )}
             </div>
           )}
         </div>
