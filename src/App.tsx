@@ -78,6 +78,8 @@ import {
   replaceToAppRootAfterOAuth,
   cleanRemainingOAuthParamsFromUrl,
   consumeOAuthReturnedFlag,
+  hasOAuthPendingFlag,
+  clearOAuthPendingFlag,
   isEmbeddedPreview,
   getAuthErrorMessage,
   subscribeToConversations as subscribeToFirestoreConversations,
@@ -892,34 +894,59 @@ export default function App() {
     };
 
     const arrivedWithOAuthCallback = hasPendingOAuthCallback();
+    const arrivedWithAuthDone = (() => {
+      try {
+        return new URLSearchParams(window.location.search).get('auth_done') === '1';
+      } catch {
+        return false;
+      }
+    })();
 
-    // If we just landed on '/' via window.location.replace() from /auth/callback,
-    // immediately strip any lingering OAuth params and arm the one-time Back guard
+    // If we just landed on '/?auth_done=1' via window.location.replace() from /auth/callback,
+    // immediately strip ?auth_done=1 with window.history.replaceState(null, '', '/') and arm the Back guard
     if (!arrivedWithOAuthCallback) {
+      if (arrivedWithAuthDone) {
+        clearOAuthPendingFlag();
+      }
       const cleanedOnLoad = cleanRemainingOAuthParamsFromUrl();
-      if (consumeOAuthReturnedFlag() || cleanedOnLoad) {
+      if (arrivedWithAuthDone || consumeOAuthReturnedFlag() || cleanedOnLoad) {
         armRootBackGuard();
       }
     }
 
     const handlePageShow = () => {
-      // Never auto-trigger signOut() or reopen Google OAuth when tapping Back
+      // Never auto-open sign-in modal, trigger signOut(), or reopen Google OAuth on bfcache restore
       setGoogleAuthError(null);
       setIsGoogleAuthModalOpen(false);
       setIsGoogleAuthLoading(false);
       if (!hasPendingOAuthCallback()) {
+        clearOAuthPendingFlag();
         setIsProcessingOAuthCallback(false);
         setIsAuthHydrating(false);
         cleanRemainingOAuthParamsFromUrl();
       }
     };
+    const handleVisibilityChange = () => {
+      // Never auto-open sign-in modal when returning to tab
+      if (document.visibilityState === 'visible' && !hasPendingOAuthCallback()) {
+        setGoogleAuthError(null);
+        setIsGoogleAuthModalOpen(false);
+        if (!hasOAuthPendingFlag()) {
+          setIsGoogleAuthLoading(false);
+          setIsAuthHydrating(false);
+        }
+      }
+    };
     const handlePopState = () => {
-      // Safe popstate guard: never reopen Google OAuth modal/chooser or call signOut() on Back
-      setGoogleAuthError(null);
-      setIsGoogleAuthModalOpen(false);
-      setIsGoogleAuthLoading(false);
+      // Safe popstate guard: if no new OAuth flow is active, stay on '/' and never re-open sign-in modal
+      const hasNewOAuthFlow = hasOAuthPendingFlag() && hasPendingOAuthCallback();
+      if (!hasNewOAuthFlow) {
+        setGoogleAuthError(null);
+        setIsGoogleAuthModalOpen(false);
+        setIsGoogleAuthLoading(false);
+      }
 
-      if (hasPendingOAuthCallback()) {
+      if (hasPendingOAuthCallback() && !hasOAuthPendingFlag()) {
         cleanRemainingOAuthParamsFromUrl();
         setIsProcessingOAuthCallback(false);
         setIsAuthHydrating(false);
@@ -931,7 +958,7 @@ export default function App() {
       setIsAuthHydrating(false);
 
       // First Back tap after OAuth return stays cleanly on '/'; subsequent Back tap exits browser cleanly
-      if (oauthBackGuardArmed && window.location.pathname === '/') {
+      if (oauthBackGuardArmed && window.location.pathname === '/' && !hasOAuthPendingFlag()) {
         oauthBackGuardArmed = false;
         setCurrentTab('home');
         try {
@@ -941,6 +968,7 @@ export default function App() {
     };
     window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('popstate', handlePopState);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     // 2. Complete Supabase Google OAuth /auth/callback PKCE code/hash/session exchange
     handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect }) => {
@@ -957,14 +985,14 @@ export default function App() {
 
         if (authSessionResolved || auth.currentUser) {
           if (shouldReplaceToRoot) {
-            replaceToAppRootAfterOAuth();
+            replaceToAppRootAfterOAuth(true);
           }
           return;
         }
 
         setIsGuestMode(true);
         if (shouldReplaceToRoot) {
-          replaceToAppRootAfterOAuth();
+          replaceToAppRootAfterOAuth(false);
         }
         return;
       }
@@ -1020,8 +1048,8 @@ export default function App() {
           avatar: syncedProfile?.avatar || account.avatar,
         });
         if (shouldReplaceToRoot) {
-          // Replace /auth/callback history entry so Back returns to the feed, not the Google account chooser
-          replaceToAppRootAfterOAuth();
+          // Replace /auth/callback with '/?auth_done=1' so Back returns to the feed, not Google OAuth
+          replaceToAppRootAfterOAuth(true);
           return;
         }
         setIsAuthHydrating(false);
@@ -1029,7 +1057,7 @@ export default function App() {
         setIsGoogleAuthLoading(false);
         setIsAuthHydrating(false);
         if (shouldReplaceToRoot) {
-          replaceToAppRootAfterOAuth();
+          replaceToAppRootAfterOAuth(false);
           return;
         }
       }
@@ -1270,6 +1298,7 @@ export default function App() {
       if (unsubscribeUsers) unsubscribeUsers();
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('popstate', handlePopState);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('jhalak:media_url_updated', handleMediaUrlUpdated);
     };
   }, []);

@@ -422,6 +422,31 @@ export function getOAuthCallbackUrl(): string | undefined {
   return new URL('/auth/callback', cleanOrigin).toString();
 }
 
+export const OAUTH_PENDING_KEY = 'jhalak_oauth_pending';
+
+export function setOAuthPendingFlag(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.setItem(OAUTH_PENDING_KEY, '1');
+  } catch {}
+}
+
+export function hasOAuthPendingFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.sessionStorage?.getItem(OAUTH_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function clearOAuthPendingFlag(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.removeItem(OAUTH_PENDING_KEY);
+  } catch {}
+}
+
 export async function signInWithGoogle(): Promise<GoogleSignInResult> {
   if (isEmbeddedPreview()) {
     throw {
@@ -435,6 +460,7 @@ export async function signInWithGoogle(): Promise<GoogleSignInResult> {
   const redirectTo = getOAuthCallbackUrl() || new URL('/auth/callback', cleanOrigin).toString();
 
   savePendingOAuthMeta(cleanOrigin, redirectTo);
+  setOAuthPendingFlag();
   recordDebugLastRedirectTo(redirectTo);
 
   const { error } = await client.auth.signInWithOAuth({
@@ -447,6 +473,7 @@ export async function signInWithGoogle(): Promise<GoogleSignInResult> {
     },
   });
   if (error) {
+    clearOAuthPendingFlag();
     clearPendingOAuthMeta();
     recordDebugError('auth', error, `${SUPABASE_URL}/auth/v1/authorize`);
     throw error;
@@ -490,7 +517,14 @@ export function hasPendingOAuthCallback(): boolean {
 
 const OAUTH_RETURNED_FLAG_KEY = 'jhalak_oauth_returned_to_root';
 
-const OAUTH_QUERY_KEYS = ['code', 'state', 'error', 'error_code', 'error_description'];
+const OAUTH_QUERY_KEYS = [
+  'auth_done',
+  'code',
+  'state',
+  'error',
+  'error_code',
+  'error_description',
+];
 const OAUTH_HASH_KEYS = [
   'access_token',
   'refresh_token',
@@ -504,15 +538,23 @@ const OAUTH_HASH_KEYS = [
   'error_description',
 ];
 
-function getPostOAuthReturnUrl(): string {
+function getPostOAuthReturnUrl(options?: { authDone?: boolean }): string {
   try {
     const currentParams = new URLSearchParams(window.location.search);
     const keepDebug =
       currentParams.get('debug') === '1' ||
       window.sessionStorage?.getItem('jhalak_debug_panel_enabled') === '1';
-    return keepDebug ? '/?debug=1' : '/';
+    const nextParams = new URLSearchParams();
+    if (options?.authDone) {
+      nextParams.set('auth_done', '1');
+    }
+    if (keepDebug) {
+      nextParams.set('debug', '1');
+    }
+    const qs = nextParams.toString();
+    return qs ? `/?${qs}` : '/';
   } catch {
-    return '/';
+    return options?.authDone ? '/?auth_done=1' : '/';
   }
 }
 
@@ -533,7 +575,7 @@ export function cleanRemainingOAuthParamsFromUrl(): boolean {
       return false;
     }
 
-    const nextUrl = getPostOAuthReturnUrl();
+    const nextUrl = getPostOAuthReturnUrl({ authDone: false });
     window.history.replaceState(null, '', nextUrl);
     return true;
   } catch {
@@ -559,21 +601,19 @@ function cleanOAuthCallbackUrl() {
 }
 
 /**
- * Replaces the current browser history entry after finishing /auth/callback using
- * history.replaceState(null, '', '/') + window.location.replace('/') so neither
- * /auth/callback nor Google's account chooser stays as the active previous route.
+ * Replaces /auth/callback with window.location.replace('/?auth_done=1') on successful login
+ * (or '/' on cancel/error) so neither /auth/callback nor Google's account chooser stays as
+ * the active previous route in the browser history stack.
  */
-export function replaceToAppRootAfterOAuth(): void {
+export function replaceToAppRootAfterOAuth(authSucceeded = false): void {
   if (typeof window === 'undefined') return;
+  clearOAuthPendingFlag();
   try {
-    const nextUrl = getPostOAuthReturnUrl();
+    const targetUrl = getPostOAuthReturnUrl({ authDone: authSucceeded });
     try {
       window.sessionStorage?.setItem(OAUTH_RETURNED_FLAG_KEY, '1');
     } catch {}
-    try {
-      window.history.replaceState(null, '', nextUrl);
-    } catch {}
-    window.location.replace(nextUrl);
+    window.location.replace(targetUrl);
   } catch {}
 }
 
@@ -733,6 +773,7 @@ export async function handleOAuthCallback(): Promise<RedirectAuthCheckResult> {
   const runExchange = async (): Promise<RedirectAuthCheckResult> => {
     const finalize = (result: RedirectAuthCheckResult): RedirectAuthCheckResult => {
       if (hadPendingRedirect) {
+        clearOAuthPendingFlag();
         clearPendingOAuthMeta();
         cleanOAuthCallbackUrl();
       }
@@ -2489,6 +2530,60 @@ export async function listSupabaseAudioTracks(): Promise<SupabaseAudioObject[]> 
   return collected;
 }
 
+const ALLOWED_IMAGE_MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+const ALLOWED_VIDEO_MIME_TO_EXT: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/x-m4v': 'mp4',
+  'video/3gpp': '3gp',
+};
+
+const ALLOWED_AUDIO_MIME_TO_EXT: Record<string, string> = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'm4a',
+  'audio/ogg': 'ogg',
+  'audio/webm': 'webm',
+};
+
+const EXT_FALLBACK_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  '3gp': 'video/3gpp',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+};
+
+const UPLOAD_SIZE_LIMITS_BYTES = {
+  image: 15 * 1024 * 1024,
+  avatarOrThumbnail: 10 * 1024 * 1024,
+  audio: 25 * 1024 * 1024,
+  video: 105 * 1024 * 1024,
+};
+
 export async function uploadMediaToSupabaseStorage(
   fileOrBlob: File | Blob,
   folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' | 'audio' = 'reels',
@@ -2496,12 +2591,11 @@ export async function uploadMediaToSupabaseStorage(
   mediaId?: string,
   signal?: AbortSignal
 ): Promise<SupabaseUploadResult> {
-  const MAX_LIMIT = 105 * 1024 * 1024;
-  if (fileOrBlob.size > MAX_LIMIT) {
+  if (!fileOrBlob || fileOrBlob.size <= 0) {
     return {
       url: '',
-      errorCode: 'FILE_TOO_LARGE',
-      errorMessage: 'File size exceeds 100 MB limit.',
+      errorCode: 'EMPTY_FILE',
+      errorMessage: 'Selected file is empty.',
     };
   }
   if (signal?.aborted) {
@@ -2511,46 +2605,70 @@ export async function uploadMediaToSupabaseStorage(
   const rawMime = String(fileOrBlob.type || '').toLowerCase();
   const baseMime = rawMime.split(';')[0].trim();
   const fileName = fileOrBlob instanceof File ? fileOrBlob.name.toLowerCase() : '';
-  const isAudio = folder === 'audio' || baseMime.startsWith('audio/');
-  const isVideo = !isAudio && (baseMime.startsWith('video/') || folder === 'reels');
-  const ext = isAudio
-    ? baseMime.includes('wav') || fileName.endsWith('.wav')
-      ? 'wav'
-      : baseMime.includes('ogg') || fileName.endsWith('.ogg')
-      ? 'ogg'
-      : baseMime.includes('mp4') || baseMime.includes('m4a') || fileName.endsWith('.m4a')
-      ? 'm4a'
-      : 'mp3'
-    : isVideo
-    ? baseMime.includes('webm')
-      ? 'webm'
-      : baseMime.includes('quicktime')
-      ? 'mov'
-      : 'mp4'
-    : baseMime.includes('png')
-    ? 'png'
-    : baseMime.includes('webp')
-    ? 'webp'
-    : 'jpg';
-  const contentType =
-    baseMime && /^[a-z]+\/[a-z0-9.+-]+$/i.test(baseMime)
-      ? baseMime
-      : isAudio
-      ? ext === 'wav'
-        ? 'audio/wav'
-        : ext === 'ogg'
-        ? 'audio/ogg'
-        : ext === 'm4a'
-        ? 'audio/mp4'
-        : 'audio/mpeg'
-      : isVideo
-      ? ext === 'webm'
-        ? 'video/webm'
-        : 'video/mp4'
-      : 'image/jpeg';
+  const nameExt = fileName.includes('.') ? fileName.split('.').pop() || '' : '';
+  const resolvedMime = baseMime || EXT_FALLBACK_MIME[nameExt] || '';
+
+  const isAudioMime = resolvedMime in ALLOWED_AUDIO_MIME_TO_EXT;
+  const isVideoMime = resolvedMime in ALLOWED_VIDEO_MIME_TO_EXT;
+  const isImageMime = resolvedMime in ALLOWED_IMAGE_MIME_TO_EXT;
+
+  if (!isAudioMime && !isVideoMime && !isImageMime) {
+    return {
+      url: '',
+      errorCode: 'INVALID_FILE_TYPE',
+      errorMessage: 'Unsupported file type. Upload a valid MP4/WebM/MOV video, JPG/PNG/WebP/GIF image, or MP3/WAV/M4A/OGG audio file.',
+    };
+  }
+
+  if (folder === 'audio' && !isAudioMime) {
+    return {
+      url: '',
+      errorCode: 'INVALID_FILE_TYPE',
+      errorMessage: 'Audio uploads must be MP3, WAV, M4A, OGG, or WebM audio files.',
+    };
+  }
+  if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars') && !isImageMime) {
+    return {
+      url: '',
+      errorCode: 'INVALID_FILE_TYPE',
+      errorMessage: 'Image uploads must be JPG, PNG, WebP, or GIF files.',
+    };
+  }
+  if (folder === 'reels' && !isVideoMime) {
+    return {
+      url: '',
+      errorCode: 'INVALID_FILE_TYPE',
+      errorMessage: 'Reel uploads must be MP4, WebM, MOV, or 3GP video files.',
+    };
+  }
+
+  const maxLimit = isAudioMime
+    ? UPLOAD_SIZE_LIMITS_BYTES.audio
+    : isVideoMime
+    ? UPLOAD_SIZE_LIMITS_BYTES.video
+    : folder === 'avatars' || folder === 'thumbnails'
+    ? UPLOAD_SIZE_LIMITS_BYTES.avatarOrThumbnail
+    : UPLOAD_SIZE_LIMITS_BYTES.image;
+
+  if (fileOrBlob.size > maxLimit) {
+    const mbLimit = Math.round(maxLimit / (1024 * 1024));
+    return {
+      url: '',
+      errorCode: 'FILE_TOO_LARGE',
+      errorMessage: `File size exceeds the ${mbLimit} MB limit for ${folder}.`,
+    };
+  }
+
+  const ext = isAudioMime
+    ? ALLOWED_AUDIO_MIME_TO_EXT[resolvedMime]
+    : isVideoMime
+    ? ALLOWED_VIDEO_MIME_TO_EXT[resolvedMime]
+    : ALLOWED_IMAGE_MIME_TO_EXT[resolvedMime];
+  const contentType = resolvedMime;
 
   const ownerFolder = cachedAuthUser?.uid || 'public';
-  const assignedId = mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const assignedId = (mediaId || `${folder}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`)
+    .replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `${assignedId}.${ext}`;
   const storagePath = `${folder}/${ownerFolder}/${filename}`;
 

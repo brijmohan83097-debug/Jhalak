@@ -1,3 +1,5 @@
+import { isDebugAuthorizedEmail } from '../constants/admin';
+
 export interface DebugEntry {
   id: string;
   timestamp: string;
@@ -43,11 +45,48 @@ export interface DebugOAuthDiagnostics {
 }
 
 const DEBUG_STORAGE_KEY = 'jhalak_debug_panel_enabled';
+const DEBUG_REQUESTED_KEY = 'jhalak_debug_requested';
 const DEBUG_URL_KEY = 'jhalak_debug_initial_url';
 const DEBUG_ENTRIES_KEY = 'jhalak_debug_entries';
 const DEBUG_OAUTH_KEY = 'jhalak_debug_oauth_diagnostics';
 const DEBUG_REDIRECT_TO_KEY = 'jhalak_debug_last_redirect_to';
 const DEBUG_EVENT = 'jhalak:debug_update';
+
+let currentDebugUserEmail: string | null = null;
+
+export function isDevelopmentEnvironment(): boolean {
+  try {
+    if (Boolean((import.meta as any).env?.DEV)) {
+      return true;
+    }
+  } catch {}
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function canAccessDebugMode(): boolean {
+  return isDevelopmentEnvironment() || isDebugAuthorizedEmail(currentDebugUserEmail);
+}
+
+export function setDebugUserEmail(email?: string | null): void {
+  const normalized = email && typeof email === 'string' ? email.trim().toLowerCase() : null;
+  if (currentDebugUserEmail === normalized) return;
+  currentDebugUserEmail = normalized;
+  if (typeof window !== 'undefined' && !canAccessDebugMode()) {
+    try {
+      window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
+    } catch {}
+  }
+  if (isDebugModeEnabled()) {
+    initDebugTracker();
+  }
+  emitUpdate();
+}
 
 const SENSITIVE_PARAMS = new Set([
   'access_token',
@@ -85,11 +124,8 @@ export function isDebugModeEnabled(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('debug') === '1') {
-      window.sessionStorage.setItem(DEBUG_STORAGE_KEY, '1');
-      return true;
-    }
     if (params.get('debug') === '0') {
+      window.sessionStorage.removeItem(DEBUG_REQUESTED_KEY);
       window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
       window.sessionStorage.removeItem(DEBUG_URL_KEY);
       window.sessionStorage.removeItem(DEBUG_ENTRIES_KEY);
@@ -97,7 +133,27 @@ export function isDebugModeEnabled(): boolean {
       window.sessionStorage.removeItem(DEBUG_REDIRECT_TO_KEY);
       return false;
     }
-    return window.sessionStorage.getItem(DEBUG_STORAGE_KEY) === '1';
+    if (params.get('debug') === '1') {
+      window.sessionStorage.setItem(DEBUG_REQUESTED_KEY, '1');
+    }
+
+    const requested =
+      params.get('debug') === '1' ||
+      window.sessionStorage.getItem(DEBUG_REQUESTED_KEY) === '1' ||
+      window.sessionStorage.getItem(DEBUG_STORAGE_KEY) === '1';
+
+    if (!requested) {
+      return false;
+    }
+
+    // Never expose the debug panel or capture diagnostics for regular users in production
+    if (!canAccessDebugMode()) {
+      window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
+      return false;
+    }
+
+    window.sessionStorage.setItem(DEBUG_STORAGE_KEY, '1');
+    return true;
   } catch {
     return false;
   }
@@ -106,6 +162,7 @@ export function isDebugModeEnabled(): boolean {
 export function disableDebugMode(): void {
   if (typeof window === 'undefined') return;
   try {
+    window.sessionStorage.removeItem(DEBUG_REQUESTED_KEY);
     window.sessionStorage.removeItem(DEBUG_STORAGE_KEY);
     window.sessionStorage.removeItem(DEBUG_URL_KEY);
     window.sessionStorage.removeItem(DEBUG_ENTRIES_KEY);

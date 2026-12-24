@@ -79,19 +79,90 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       return;
     }
 
-    if (!req.file) {
-      res.status(400).json({ error: 'No media file uploaded.' });
+    if (!req.file || req.file.size <= 0) {
+      res.status(400).json({ error: 'No valid media file uploaded.' });
       return;
     }
 
+    const allowedFolders = new Set(['reels', 'photos', 'thumbnails', 'stories', 'avatars', 'audio']);
     const rawFolder = String(req.body?.folder || req.query?.folder || 'reels')
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '');
-    const folder = rawFolder || 'reels';
-    const rawName = String(req.body?.filename || req.file.originalname || `media_${Date.now()}.webm`);
-    const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const folder = allowedFolders.has(rawFolder) ? rawFolder : 'reels';
+
+    const allowedImageMimes: Record<string, string> = {
+      'image/jpeg': '.jpg',
+      'image/jpg': '.jpg',
+      'image/png': '.png',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+    };
+    const allowedVideoMimes: Record<string, string> = {
+      'video/mp4': '.mp4',
+      'video/webm': '.webm',
+      'video/quicktime': '.mov',
+      'video/x-m4v': '.mp4',
+      'video/3gpp': '.3gp',
+    };
+    const allowedAudioMimes: Record<string, string> = {
+      'audio/mpeg': '.mp3',
+      'audio/mp3': '.mp3',
+      'audio/wav': '.wav',
+      'audio/x-wav': '.wav',
+      'audio/wave': '.wav',
+      'audio/mp4': '.m4a',
+      'audio/x-m4a': '.m4a',
+      'audio/m4a': '.m4a',
+      'audio/aac': '.m4a',
+      'audio/ogg': '.ogg',
+      'audio/webm': '.webm',
+    };
+
+    const baseMime = String(req.file.mimetype || '').split(';')[0].trim().toLowerCase();
+    const isImage = baseMime in allowedImageMimes;
+    const isVideo = baseMime in allowedVideoMimes;
+    const isAudio = baseMime in allowedAudioMimes;
+
+    if (!isImage && !isVideo && !isAudio) {
+      res.status(400).json({ error: 'Unsupported media file type.' });
+      return;
+    }
+    if (folder === 'audio' && !isAudio) {
+      res.status(400).json({ error: 'Audio folder accepts only supported audio formats.' });
+      return;
+    }
+    if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars') && !isImage) {
+      res.status(400).json({ error: 'Image folder accepts only JPG, PNG, WebP, or GIF files.' });
+      return;
+    }
+    if (folder === 'reels' && !isVideo) {
+      res.status(400).json({ error: 'Reels folder accepts only supported video formats.' });
+      return;
+    }
+
+    const maxBytes = isAudio
+      ? 25 * 1024 * 1024
+      : isVideo
+      ? 105 * 1024 * 1024
+      : folder === 'avatars' || folder === 'thumbnails'
+      ? 10 * 1024 * 1024
+      : 15 * 1024 * 1024;
+    if (req.file.size > maxBytes) {
+      res.status(413).json({
+        error: `File exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.`,
+      });
+      return;
+    }
+
+    const safeExt = isAudio
+      ? allowedAudioMimes[baseMime]
+      : isVideo
+      ? allowedVideoMimes[baseMime]
+      : allowedImageMimes[baseMime];
+    const rawName = String(req.body?.filename || req.file.originalname || `media_${Date.now()}`);
+    const baseWithoutExt = path.basename(rawName).replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeName = `${baseWithoutExt || `media_${Date.now()}`}${safeExt}`;
     const storagePath = `${folder}/${userData.user.id}/${safeName}`;
-    const baseMime = String(req.file.mimetype || 'video/webm').split(';')[0].trim().toLowerCase();
 
     const { error: uploadErr } = await supabaseAdmin.storage
       .from('media')

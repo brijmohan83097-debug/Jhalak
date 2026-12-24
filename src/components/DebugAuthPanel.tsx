@@ -9,6 +9,7 @@ import {
   getInitialDebugUrl,
   isDebugModeEnabled,
   redactQueryString,
+  setDebugUserEmail,
   subscribeDebugUpdates,
   type DebugEntry,
   type DebugOAuthDiagnostics,
@@ -41,12 +42,12 @@ export const DebugAuthPanel: React.FC = () => {
   const [probeResults, setProbeResults] = useState<ProbeResult[]>([]);
 
   useEffect(() => {
-    if (!enabled) return;
-    const unsub = subscribeDebugUpdates(() => {
+    const syncState = () => {
       setEnabled(isDebugModeEnabled());
       setEntries(getDebugEntries());
       setOauthDiag(getDebugOAuthDiagnostics());
-    });
+    };
+    const unsub = subscribeDebugUpdates(syncState);
 
     let authUnsub: (() => void) | undefined;
     if (supabase) {
@@ -54,34 +55,47 @@ export const DebugAuthPanel: React.FC = () => {
         .getSession()
         .then(({ data, error }) => {
           if (error) {
+            setDebugUserEmail(null);
             setAuthSummary(`error: ${error.message}`);
           } else if (data.session?.user) {
             const u = data.session.user;
+            setDebugUserEmail(u.email || null);
             setAuthSummary(`signed in (${u.email || u.id.slice(0, 8)})`);
           } else {
+            setDebugUserEmail(null);
             setAuthSummary('guest (no session)');
           }
+          syncState();
         })
-        .catch((err) => setAuthSummary(`error: ${err?.message || 'unknown'}`));
+        .catch((err) => {
+          setDebugUserEmail(null);
+          setAuthSummary(`error: ${err?.message || 'unknown'}`);
+          syncState();
+        });
 
       const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
         if (session?.user) {
           const u = session.user;
+          setDebugUserEmail(u.email || null);
           setAuthSummary(`signed in (${u.email || u.id.slice(0, 8)}) [${event}]`);
         } else {
+          setDebugUserEmail(null);
           setAuthSummary(`guest (no session) [${event}]`);
         }
+        syncState();
       });
       authUnsub = () => authSub.subscription.unsubscribe();
     } else {
+      setDebugUserEmail(null);
       setAuthSummary('supabase client not initialized');
+      syncState();
     }
 
     return () => {
       unsub();
       authUnsub?.();
     };
-  }, [enabled]);
+  }, []);
 
   if (!enabled) return null;
 
