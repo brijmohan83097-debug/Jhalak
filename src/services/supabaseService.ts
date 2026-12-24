@@ -488,6 +488,22 @@ export function hasPendingOAuthCallback(): boolean {
   );
 }
 
+const OAUTH_RETURNED_FLAG_KEY = 'jhalak_oauth_returned_to_root';
+
+const OAUTH_QUERY_KEYS = ['code', 'state', 'error', 'error_code', 'error_description'];
+const OAUTH_HASH_KEYS = [
+  'access_token',
+  'refresh_token',
+  'provider_token',
+  'provider_refresh_token',
+  'token_type',
+  'expires_in',
+  'expires_at',
+  'error',
+  'error_code',
+  'error_description',
+];
+
 function getPostOAuthReturnUrl(): string {
   try {
     const currentParams = new URLSearchParams(window.location.search);
@@ -500,24 +516,63 @@ function getPostOAuthReturnUrl(): string {
   }
 }
 
-function cleanOAuthCallbackUrl() {
-  if (typeof window === 'undefined') return;
+export function cleanRemainingOAuthParamsFromUrl(): boolean {
+  if (typeof window === 'undefined') return false;
   try {
-    if (hasPendingOAuthCallback()) {
-      const nextUrl = getPostOAuthReturnUrl();
-      window.history.replaceState({}, document.title, nextUrl);
+    const isCallbackPath = isOAuthCallbackPath(window.location.pathname);
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashRaw = window.location.hash.startsWith('#')
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    const hashParams = new URLSearchParams(hashRaw);
+
+    const hasOAuthQuery = OAUTH_QUERY_KEYS.some((k) => searchParams.has(k));
+    const hasOAuthHash = OAUTH_HASH_KEYS.some((k) => hashParams.has(k));
+
+    if (!isCallbackPath && !hasOAuthQuery && !hasOAuthHash) {
+      return false;
     }
-  } catch {}
+
+    const nextUrl = getPostOAuthReturnUrl();
+    window.history.replaceState(null, '', nextUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function consumeOAuthReturnedFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const flag = window.sessionStorage?.getItem(OAUTH_RETURNED_FLAG_KEY) === '1';
+    if (flag) {
+      window.sessionStorage.removeItem(OAUTH_RETURNED_FLAG_KEY);
+    }
+    return flag;
+  } catch {
+    return false;
+  }
+}
+
+function cleanOAuthCallbackUrl() {
+  cleanRemainingOAuthParamsFromUrl();
 }
 
 /**
- * Replaces the current browser history entry after finishing /auth/callback so pressing Back
- * returns to the feed instead of re-entering /auth/callback or Google's account chooser.
+ * Replaces the current browser history entry after finishing /auth/callback using
+ * history.replaceState(null, '', '/') + window.location.replace('/') so neither
+ * /auth/callback nor Google's account chooser stays as the active previous route.
  */
 export function replaceToAppRootAfterOAuth(): void {
   if (typeof window === 'undefined') return;
   try {
     const nextUrl = getPostOAuthReturnUrl();
+    try {
+      window.sessionStorage?.setItem(OAUTH_RETURNED_FLAG_KEY, '1');
+    } catch {}
+    try {
+      window.history.replaceState(null, '', nextUrl);
+    } catch {}
     window.location.replace(nextUrl);
   } catch {}
 }

@@ -76,6 +76,8 @@ import {
   handleOAuthCallback,
   hasPendingOAuthCallback,
   replaceToAppRootAfterOAuth,
+  cleanRemainingOAuthParamsFromUrl,
+  consumeOAuthReturnedFlag,
   isEmbeddedPreview,
   getAuthErrorMessage,
   subscribeToConversations as subscribeToFirestoreConversations,
@@ -864,27 +866,83 @@ export default function App() {
 
     let isMounted = true;
     let authSessionResolved = false;
+    let oauthBackGuardArmed = Boolean(
+      typeof window !== 'undefined' && window.history.state?.jhalakFeedGuard
+    );
+
+    const getCleanRootUrl = () => {
+      try {
+        const keepDebug =
+          new URLSearchParams(window.location.search).get('debug') === '1' ||
+          window.sessionStorage?.getItem('jhalak_debug_panel_enabled') === '1';
+        return keepDebug ? '/?debug=1' : '/';
+      } catch {
+        return '/';
+      }
+    };
+
+    const armRootBackGuard = () => {
+      if (oauthBackGuardArmed || hasPendingOAuthCallback()) return;
+      try {
+        const rootUrl = getCleanRootUrl();
+        window.history.replaceState({ jhalakRoot: true }, '', rootUrl);
+        window.history.pushState({ jhalakFeedGuard: true }, '', rootUrl);
+        oauthBackGuardArmed = true;
+      } catch {}
+    };
+
+    const arrivedWithOAuthCallback = hasPendingOAuthCallback();
+
+    // If we just landed on '/' via window.location.replace() from /auth/callback,
+    // immediately strip any lingering OAuth params and arm the one-time Back guard
+    if (!arrivedWithOAuthCallback) {
+      const cleanedOnLoad = cleanRemainingOAuthParamsFromUrl();
+      if (consumeOAuthReturnedFlag() || cleanedOnLoad) {
+        armRootBackGuard();
+      }
+    }
 
     const handlePageShow = () => {
       // Never auto-trigger signOut() or reopen Google OAuth when tapping Back
+      setGoogleAuthError(null);
+      setIsGoogleAuthModalOpen(false);
       setIsGoogleAuthLoading(false);
       if (!hasPendingOAuthCallback()) {
         setIsProcessingOAuthCallback(false);
         setIsAuthHydrating(false);
+        cleanRemainingOAuthParamsFromUrl();
       }
     };
     const handlePopState = () => {
+      // Safe popstate guard: never reopen Google OAuth modal/chooser or call signOut() on Back
+      setGoogleAuthError(null);
+      setIsGoogleAuthModalOpen(false);
       setIsGoogleAuthLoading(false);
-      if (!hasPendingOAuthCallback()) {
+
+      if (hasPendingOAuthCallback()) {
+        cleanRemainingOAuthParamsFromUrl();
         setIsProcessingOAuthCallback(false);
         setIsAuthHydrating(false);
+        setCurrentTab('home');
+        return;
+      }
+
+      setIsProcessingOAuthCallback(false);
+      setIsAuthHydrating(false);
+
+      // First Back tap after OAuth return stays cleanly on '/'; subsequent Back tap exits browser cleanly
+      if (oauthBackGuardArmed && window.location.pathname === '/') {
+        oauthBackGuardArmed = false;
+        setCurrentTab('home');
+        try {
+          window.history.replaceState(null, '', getCleanRootUrl());
+        } catch {}
       }
     };
     window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('popstate', handlePopState);
 
     // 2. Complete Supabase Google OAuth /auth/callback PKCE code/hash/session exchange
-    const arrivedWithOAuthCallback = hasPendingOAuthCallback();
     handleOAuthCallback().then(async ({ user: authUser, error, hadPendingRedirect }) => {
       if (!isMounted) return;
       const shouldReplaceToRoot = Boolean(arrivedWithOAuthCallback || hadPendingRedirect);
@@ -988,6 +1046,10 @@ export default function App() {
         setIsGoogleAuthModalOpen(false);
         setIsGoogleAuthLoading(false);
         setIsProcessingOAuthCallback(false);
+        // Immediately clean any remaining ?code= / #access_token= params once signed in on '/'
+        if (window.location.pathname === '/' || !arrivedWithOAuthCallback) {
+          cleanRemainingOAuthParamsFromUrl();
+        }
         const isAccountSwitch = lastHydratedUid !== fbUser.uid;
         if (isAccountSwitch) {
           // Snapshot current feed scroll / active reel before switching to loading screen during hydration
