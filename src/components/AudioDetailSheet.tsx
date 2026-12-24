@@ -438,6 +438,11 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
         <video
           ref={mediaRef}
           src={resolvedPreview.url}
+          crossOrigin={
+            resolvedPreview.isDirectAudio && /^https?:\/\//i.test(resolvedPreview.url)
+              ? 'anonymous'
+              : undefined
+          }
           playsInline
           loop
           preload="metadata"
@@ -451,7 +456,17 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
           onTimeUpdate={(e) => {
             setPreviewCurrentTime(e.currentTarget.currentTime || 0);
           }}
-          onError={() => {
+          onError={(e) => {
+            const el = e.currentTarget;
+            if (el.hasAttribute('crossorigin')) {
+              el.removeAttribute('crossorigin');
+              el.src = resolvedPreview.url;
+              el.load();
+              if (isPlayingPreview) {
+                el.play().catch(() => startSynthPreview());
+              }
+              return;
+            }
             if (isPlayingPreview) {
               startSynthPreview();
             }
@@ -642,7 +657,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
               className="w-full min-h-[48px] py-3 px-6 rounded-2xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-[0.99] font-bold text-sm sm:text-base text-white shadow-lg shadow-rose-950/40 flex items-center justify-center gap-2.5 transition cursor-pointer"
             >
               <Clapperboard className="w-5 h-5 text-white" />
-              <span>Use audio</span>
+              <span>Use Audio / Record Reel</span>
             </button>
           </div>
 

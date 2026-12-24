@@ -31,7 +31,12 @@ interface ExploreViewProps {
   currentUser?: User;
   onSelectPost: (post: Post) => void;
   onViewUser?: (username: string, userObj?: User) => void;
-  onUseAudio?: (audioTitle: string, artist?: string) => void;
+  onUseAudio?: (
+    audioTitle: string,
+    artist?: string,
+    audioUrl?: string,
+    coverUrl?: string
+  ) => void;
   currentLanguage?: SupportedLanguage;
   autoFocusSearch?: boolean;
   initialQuery?: string;
@@ -791,7 +796,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                             activeAudioPreviewRef.current.stop();
                           }
                           setPreviewingAudioId(null);
-                          onUseAudio(track.title, track.artist);
+                          onUseAudio(track.title, track.artist, track.audioUrl, track.coverUrl);
                         }}
                         className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-500 hover:bg-rose-600 text-white shadow-xs transition cursor-pointer active:scale-95"
                       >
@@ -874,7 +879,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                               activeAudioPreviewRef.current.stop();
                             }
                             setPreviewingAudioId(null);
-                            onUseAudio(track.title, track.artist);
+                            onUseAudio(track.title, track.artist, track.audioUrl, track.coverUrl);
                           }}
                           className="px-2 py-1 text-[10px] font-bold rounded-lg bg-rose-500 hover:bg-rose-600 text-white transition flex-shrink-0 cursor-pointer active:scale-95"
                         >

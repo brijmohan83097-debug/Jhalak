@@ -47,6 +47,8 @@ import {
   CheckCircle2,
   LayoutGrid,
   ChevronDown,
+  Headphones,
+  ShieldCheck,
 } from 'lucide-react';
 import { User, Post, Reel, ContentCategory } from '../types';
 import {
@@ -535,7 +537,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
   useEffect(() => {
     if (initialAudio) {
-      setSelectedAudio(resolveTrackFromInitialAudio(initialAudio));
+      const resolved = resolveTrackFromInitialAudio(initialAudio);
+      setSelectedAudio(resolved);
+      if (resolved?.audioUrl) {
+        setIsMicMuted(true);
+      }
     }
   }, [initialAudio, resolveTrackFromInitialAudio]);
 
@@ -543,7 +549,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [maxRecordingSeconds, setMaxRecordingSeconds] = useState(30);
   const [isShutterPressed, setIsShutterPressed] = useState(false);
-  const [isMicMuted, setIsMicMuted] = useState(false);
+  // Safe default: when a backing music track URL is pre-selected, keep Mic OFF (audio: false) to avoid echo
+  const [isMicMuted, setIsMicMuted] = useState<boolean>(() => {
+    const resolved = resolveTrackFromInitialAudio(initialAudio);
+    return Boolean(resolved?.audioUrl);
+  });
+  const [isBackingAudioBlocked, setIsBackingAudioBlocked] = useState(false);
+  const [isBackingAudioPlaying, setIsBackingAudioPlaying] = useState(false);
+  const [backingAudioCorsMode, setBackingAudioCorsMode] = useState<'anonymous' | 'none'>('anonymous');
+  const [backingAudioError, setBackingAudioError] = useState<string | null>(null);
   const [recordingSpeed, setRecordingSpeed] = useState<'0.3x' | '0.5x' | '1x' | '2x' | '3x'>('1x');
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
 
@@ -614,6 +628,21 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [uploadStepProgress, setUploadStepProgress] = useState<StepUploadProgress | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
 
+  // Mandatory preview audio test & rights confirmation gate for recorded/selected video reels
+  const [hasTestedPreviewAudio, setHasTestedPreviewAudio] = useState(false);
+  const [previewListenedSec, setPreviewListenedSec] = useState(0);
+  const [publishRightsConfirmed, setPublishRightsConfirmed] = useState(false);
+  const lastEditorTimeRef = useRef<number>(0);
+  const publishPreviewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const requiredPreviewListenSec = useMemo(() => {
+    const dur = Math.max(
+      1,
+      trimEnd > trimStart ? trimEnd - trimStart : videoDuration || 3
+    );
+    return Number(Math.min(3, Math.max(1, dur * 0.8)).toFixed(1));
+  }, [trimStart, trimEnd, videoDuration]);
+
   // Dragging overlay support
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
   const editorViewportRef = useRef<HTMLDivElement | null>(null);
@@ -646,6 +675,280 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const cameraInitSeqRef = useRef<number>(0);
   const editorPlayingRef = useRef<boolean>(editorPlaying);
   editorPlayingRef.current = editorPlaying;
+
+  // Backing audio & Web Audio API mixer refs (kept alive across front/back camera flips)
+  const backingAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const mixDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const backingSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const backingSourceElRef = useRef<HTMLAudioElement | null>(null);
+  const backingGainRef = useRef<GainNode | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const micGainRef = useRef<GainNode | null>(null);
+  const isMicTogglingRef = useRef<boolean>(false);
+  const isMicMutedRef = useRef<boolean>(isMicMuted);
+  isMicMutedRef.current = isMicMuted;
+  const backingAudioCorsModeRef = useRef<'anonymous' | 'none'>(backingAudioCorsMode);
+  backingAudioCorsModeRef.current = backingAudioCorsMode;
+  const selectedAudioRef = useRef<BhojpuriTrack | null>(selectedAudio);
+  selectedAudioRef.current = selectedAudio;
+  const isEditingRef = useRef<boolean>(isEditing);
+  isEditingRef.current = isEditing;
+
+  const resetPreviewVerification = useCallback(() => {
+    setHasTestedPreviewAudio(false);
+    setPreviewListenedSec(0);
+    setPublishRightsConfirmed(false);
+    lastEditorTimeRef.current = 0;
+  }, []);
+
+  const recordPreviewListenTick = useCallback(
+    (vid: HTMLVideoElement, extraMuted?: boolean) => {
+      if (!vid || vid.paused || vid.muted || extraMuted) {
+        lastEditorTimeRef.current = vid ? vid.currentTime : 0;
+        return;
+      }
+      const nowTime = vid.currentTime || 0;
+      const prevTime = lastEditorTimeRef.current;
+      const delta = nowTime - prevTime;
+      lastEditorTimeRef.current = nowTime;
+
+      // Ignore forward scrub jumps and backward loop resets
+      if (delta > 0 && delta <= 1.5) {
+        setPreviewListenedSec((prev) => {
+          const next = Number(Math.min(requiredPreviewListenSec, prev + delta).toFixed(2));
+          if (next >= requiredPreviewListenSec) {
+            setHasTestedPreviewAudio(true);
+          }
+          return next;
+        });
+      }
+    },
+    [requiredPreviewListenSec]
+  );
+
+  const stopMicStream = useCallback(() => {
+    if (micSourceRef.current) {
+      try {
+        micSourceRef.current.disconnect();
+      } catch {}
+      micSourceRef.current = null;
+    }
+    if (micGainRef.current && audioCtxRef.current) {
+      try {
+        micGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
+      } catch {}
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      micStreamRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getAudioTracks().forEach((t) => {
+        try {
+          t.stop();
+          streamRef.current?.removeTrack(t);
+        } catch {}
+      });
+    }
+  }, []);
+
+  const ensureAudioMixerContext = useCallback(() => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtxCtor =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) return null;
+
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const ctx = new AudioCtxCtor();
+      audioCtxRef.current = ctx;
+      mixDestRef.current = ctx.createMediaStreamDestination();
+      backingSourceRef.current = null;
+      backingSourceElRef.current = null;
+      backingGainRef.current = null;
+      micSourceRef.current = null;
+      micGainRef.current = null;
+    }
+    if (!mixDestRef.current) {
+      mixDestRef.current = audioCtxRef.current.createMediaStreamDestination();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const connectBackingToMixer = useCallback(
+    (audioEl: HTMLAudioElement): boolean => {
+      if (backingAudioCorsModeRef.current !== 'anonymous') return false;
+      const ctx = ensureAudioMixerContext();
+      if (!ctx || !mixDestRef.current) return false;
+
+      try {
+        if (backingSourceElRef.current !== audioEl) {
+          if (backingSourceRef.current) {
+            try {
+              backingSourceRef.current.disconnect();
+            } catch {}
+          }
+          const srcNode = ctx.createMediaElementSource(audioEl);
+          const gainNode = ctx.createGain();
+          gainNode.gain.setValueAtTime(isMicMutedRef.current ? 1.0 : 0.78, ctx.currentTime);
+          srcNode.connect(gainNode);
+          // Route backing music to BOTH recording mix destination AND user speakers/headphones
+          gainNode.connect(mixDestRef.current);
+          gainNode.connect(ctx.destination);
+          backingSourceRef.current = srcNode;
+          backingSourceElRef.current = audioEl;
+          backingGainRef.current = gainNode;
+        } else if (backingGainRef.current) {
+          backingGainRef.current.gain.setValueAtTime(
+            isMicMutedRef.current ? 1.0 : 0.78,
+            ctx.currentTime
+          );
+        }
+        return true;
+      } catch (err) {
+        console.warn('Web Audio backing track connect failed, falling back to direct speaker playback:', err);
+        return false;
+      }
+    },
+    [ensureAudioMixerContext]
+  );
+
+  const connectMicToMixer = useCallback(
+    (micMediaStream: MediaStream): boolean => {
+      const audioTracks = micMediaStream.getAudioTracks();
+      if (audioTracks.length === 0) return false;
+      const ctx = ensureAudioMixerContext();
+      if (!ctx || !mixDestRef.current) return false;
+
+      try {
+        if (micSourceRef.current) {
+          try {
+            micSourceRef.current.disconnect();
+          } catch {}
+        }
+        const micSrc = ctx.createMediaStreamSource(new MediaStream([audioTracks[0]]));
+        const micGain = micGainRef.current || ctx.createGain();
+        micGain.gain.setValueAtTime(isMicMutedRef.current ? 0 : 0.95, ctx.currentTime);
+        micSrc.connect(micGain);
+        // Never route mic back to ctx.destination to prevent howling/echo feedback!
+        micGain.disconnect();
+        micGain.connect(mixDestRef.current);
+        micSourceRef.current = micSrc;
+        micGainRef.current = micGain;
+        return true;
+      } catch (err) {
+        console.warn('Web Audio mic connect failed:', err);
+        return false;
+      }
+    },
+    [ensureAudioMixerContext]
+  );
+
+  // Toggle Mic ON / OFF cleanly without interrupting or restarting the live camera video feed
+  const handleToggleMic = useCallback(async () => {
+    if (isMicTogglingRef.current) return;
+    const nextMuted = !isMicMutedRef.current;
+
+    if (nextMuted) {
+      stopMicStream();
+      setIsMicMuted(true);
+      if (backingGainRef.current && audioCtxRef.current) {
+        try {
+          backingGainRef.current.gain.setValueAtTime(1.0, audioCtxRef.current.currentTime);
+        } catch {}
+      }
+      if (onShowToast) {
+        onShowToast(
+          selectedAudioRef.current?.audioUrl
+            ? 'Mic OFF — sirf selected music record hoga'
+            : 'Mic OFF (silent video)'
+        );
+      }
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (onShowToast) onShowToast('Mic capture is not supported in this browser.');
+      return;
+    }
+
+    isMicTogglingRef.current = true;
+    try {
+      let acquiredMic: MediaStream;
+      try {
+        acquiredMic = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: { ideal: 1 },
+          },
+        });
+      } catch {
+        acquiredMic = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: true,
+        });
+      }
+
+      stopMicStream();
+      micStreamRef.current = acquiredMic;
+      setIsMicMuted(false);
+      isMicMutedRef.current = false;
+
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        connectMicToMixer(acquiredMic);
+        if (backingGainRef.current) {
+          try {
+            backingGainRef.current.gain.setValueAtTime(0.78, audioCtxRef.current.currentTime);
+          } catch {}
+        }
+      }
+
+      if (onShowToast) {
+        onShowToast(
+          selectedAudioRef.current?.audioUrl
+            ? 'Mic ON — Music + Mic mix honge. Echo kam karne ke liye headphones lagayein.'
+            : 'Mic ON — voice recording enabled'
+        );
+      }
+    } catch {
+      setIsMicMuted(true);
+      if (onShowToast) {
+        onShowToast('Mic permission blocked — sirf music track record hoga.');
+      }
+    } finally {
+      isMicTogglingRef.current = false;
+    }
+  }, [stopMicStream, connectMicToMixer, onShowToast]);
+
+  const handlePlayBackingAudioManually = useCallback(() => {
+    const audioEl = backingAudioRef.current;
+    if (!audioEl || !selectedAudioRef.current?.audioUrl) return;
+    setIsBackingAudioBlocked(false);
+    setBackingAudioError(null);
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    audioEl
+      .play()
+      .then(() => {
+        setIsBackingAudioPlaying(true);
+        setIsBackingAudioBlocked(false);
+      })
+      .catch(() => {
+        setIsBackingAudioBlocked(true);
+      });
+  }, []);
 
   // Bind MediaStream to <video> and trigger play() reliably on loadedmetadata / canplay
   const attachAndPlayLiveVideo = useCallback(
@@ -806,6 +1109,94 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   }, []);
 
+  // Full audio & mixer teardown strictly on modal unmount (so front/back camera flips keep music playing)
+  useEffect(() => {
+    return () => {
+      if (backingAudioRef.current) {
+        try {
+          backingAudioRef.current.pause();
+          backingAudioRef.current.removeAttribute('src');
+        } catch {}
+      }
+      stopMicStream();
+      if (backingSourceRef.current) {
+        try {
+          backingSourceRef.current.disconnect();
+        } catch {}
+        backingSourceRef.current = null;
+      }
+      if (backingGainRef.current) {
+        try {
+          backingGainRef.current.disconnect();
+        } catch {}
+        backingGainRef.current = null;
+      }
+      if (micGainRef.current) {
+        try {
+          micGainRef.current.disconnect();
+        } catch {}
+        micGainRef.current = null;
+      }
+      backingSourceElRef.current = null;
+      mixDestRef.current = null;
+      if (audioCtxRef.current) {
+        try {
+          audioCtxRef.current.close().catch(() => {});
+        } catch {}
+        audioCtxRef.current = null;
+      }
+    };
+  }, [stopMicStream]);
+
+  // Reset CORS mode & autoplay error whenever the selected track URL changes
+  useEffect(() => {
+    setBackingAudioCorsMode('anonymous');
+    setBackingAudioError(null);
+    setIsBackingAudioBlocked(false);
+    setIsBackingAudioPlaying(false);
+    backingSourceRef.current = null;
+    backingSourceElRef.current = null;
+  }, [selectedAudio?.audioUrl]);
+
+  // Auto-play selected backing track while camera is active so the creator hears it while preparing/recording
+  useEffect(() => {
+    const audioEl = backingAudioRef.current;
+    const trackUrl = selectedAudio?.audioUrl;
+
+    if (!audioEl) return;
+
+    if (isEditing || !trackUrl) {
+      try {
+        audioEl.pause();
+      } catch {}
+      setIsBackingAudioPlaying(false);
+      return;
+    }
+
+    if (audioEl.getAttribute('data-loaded-url') !== trackUrl || audioEl.getAttribute('data-cors-mode') !== backingAudioCorsMode) {
+      audioEl.setAttribute('data-loaded-url', trackUrl);
+      audioEl.setAttribute('data-cors-mode', backingAudioCorsMode);
+      audioEl.src = trackUrl;
+      audioEl.loop = true;
+      audioEl.preload = 'auto';
+      audioEl.load();
+    }
+
+    const playPromise = audioEl.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise
+        .then(() => {
+          setIsBackingAudioPlaying(true);
+          setIsBackingAudioBlocked(false);
+          setBackingAudioError(null);
+        })
+        .catch(() => {
+          setIsBackingAudioPlaying(false);
+          setIsBackingAudioBlocked(true);
+        });
+    }
+  }, [selectedAudio?.audioUrl, isEditing, backingAudioCorsMode]);
+
   // Initialize Camera Stream (serialized safely across StrictMode remounts & flips)
   const startCamera = useCallback(async (forcedSize?: CameraSizeOption) => {
     cleanupHardwareResources();
@@ -859,27 +1250,36 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           videoConstraints.height = { ideal: 720 };
         }
 
+        // When Mic OFF (safe default with music), explicitly request video-only (audio: false).
+        // Also skip duplicating mic capture if a dedicated micStreamRef is already live.
+        const shouldRequestMicInCamera =
+          !isMicMutedRef.current &&
+          !(micStreamRef.current && micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live'));
+
         newStream = await navigator.mediaDevices.getUserMedia({
           video: videoConstraints,
-          audio: isMicMuted
-            ? false
-            : {
+          audio: shouldRequestMicInCamera
+            ? {
                 echoCancellation: true,
                 noiseSuppression: true,
                 autoGainControl: true,
                 channelCount: { ideal: 1 },
-              },
+              }
+            : false,
         });
       } catch (err1) {
         console.warn('Tier 1 constraint failed, trying flexible fallback...', err1);
         try {
+          const shouldRequestMicInCamera =
+            !isMicMutedRef.current &&
+            !(micStreamRef.current && micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live'));
           // Tier 2: Flexible wide-angle camera fallback without forcing sensor crop
           newStream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: isFrontCamera ? 'user' : 'environment',
               frameRate: { ideal: 30, max: 30 },
             },
-            audio: isMicMuted ? false : true,
+            audio: shouldRequestMicInCamera ? true : false,
           });
         } catch (err2) {
           console.warn('Tier 2 failed, trying basic video...', err2);
@@ -971,7 +1371,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         setCameraLoading(false);
       }
     }
-  }, [isFrontCamera, isMicMuted, cleanupHardwareResources, attachAndPlayLiveVideo]);
+  }, [isFrontCamera, cleanupHardwareResources, attachAndPlayLiveVideo]);
 
   // Handle changing camera framing size
   const handleSelectCameraSize = (newSize: CameraSizeOption) => {
@@ -1332,10 +1732,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         // ignore
       }
     }
+
+    // Pause backing track as soon as recording stops so it doesn't overlap the editor preview
+    if (backingAudioRef.current) {
+      try {
+        backingAudioRef.current.pause();
+      } catch {}
+      setIsBackingAudioPlaying(false);
+    }
+
     setIsRecording(false);
   }, []);
 
-  // Start Video Recording with safe 720p resolution, balanced bitrate, and smooth chunk handling
+  // Start Video Recording with safe 720p resolution, balanced bitrate, and Web Audio music+mic mixing
   const startRecording = () => {
     if (isRecordingRef.current || isRecording || !stream) return;
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') return;
@@ -1345,13 +1754,86 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setShowSizeMenu(false);
     setShowSpeedMenu(false);
 
+    // Prepare mixed audio track(s) inside user gesture:
+    // - Backing track selected + Mic OFF: record ONLY backing music track (CORS-safe Web Audio mix).
+    // - Backing track selected + Mic ON: mix backingTrack + micAudio via AudioContext destination.
+    // - No backing track + Mic ON: record mic audio only.
+    // - No backing track + Mic OFF: video-only stream.
+    let audioTracksToRecord: MediaStreamTrack[] = [];
+    const activeTrackUrl = selectedAudioRef.current?.audioUrl;
+    const backingEl = backingAudioRef.current;
+
+    if (activeTrackUrl && backingEl) {
+      const hasLiveMicTrack = Boolean(
+        !isMicMutedRef.current &&
+          ((micStreamRef.current && micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')) ||
+            stream.getAudioTracks().some((t) => t.readyState === 'live'))
+      );
+
+      // Restart backing music from start cleanly and play through speakers/headphones
+      try {
+        backingEl.currentTime = 0;
+      } catch {}
+
+      const backingConnected = connectBackingToMixer(backingEl);
+      let micConnected = false;
+
+      if (hasLiveMicTrack) {
+        const micSourceStream =
+          micStreamRef.current && micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+            ? micStreamRef.current
+            : stream;
+        if (backingConnected) {
+          micConnected = connectMicToMixer(micSourceStream);
+        } else {
+          // If backing track hit a CORS fallback, still capture live mic cleanly
+          audioTracksToRecord = micSourceStream.getAudioTracks().filter((t) => t.readyState === 'live');
+        }
+      } else if (micGainRef.current && audioCtxRef.current) {
+        try {
+          micGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
+        } catch {}
+      }
+
+      if (backingConnected && mixDestRef.current) {
+        if (backingGainRef.current && audioCtxRef.current) {
+          try {
+            backingGainRef.current.gain.setValueAtTime(
+              hasLiveMicTrack && micConnected ? 0.78 : 1.0,
+              audioCtxRef.current.currentTime
+            );
+          } catch {}
+        }
+        audioTracksToRecord = mixDestRef.current.stream.getAudioTracks();
+      }
+
+      backingEl
+        .play()
+        .then(() => {
+          setIsBackingAudioPlaying(true);
+          setIsBackingAudioBlocked(false);
+        })
+        .catch(() => {
+          setIsBackingAudioBlocked(true);
+        });
+    } else if (!isMicMutedRef.current) {
+      const micTracks =
+        micStreamRef.current && micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+          ? micStreamRef.current.getAudioTracks().filter((t) => t.readyState === 'live')
+          : stream.getAudioTracks().filter((t) => t.readyState === 'live');
+      audioTracksToRecord = micTracks;
+    }
+
     const mimeType = getSupportedMimeType();
     const vid = videoLiveRef.current;
     const hasFilter = Boolean(activeFilterPreset && activeFilterPreset.id !== 'normal');
     const needsCustomAspectCrop =
       cameraSize === '1:1' || cameraSize === '4:5' || cameraSize === '16:9';
 
-    let recordingStream = stream;
+    let recordingStream: MediaStream =
+      audioTracksToRecord.length > 0 || stream.getAudioTracks().length > 0
+        ? new MediaStream([...stream.getVideoTracks(), ...audioTracksToRecord])
+        : stream;
     let usingCanvasPipeline = false;
 
     // Bypass 2D canvas re-encoding unless an active visual filter or custom crop (1:1, 4:5, 16:9) is needed.
@@ -1420,8 +1902,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             }
 
             const combinedTracks: MediaStreamTrack[] = [vTrack];
-            if (stream.getAudioTracks().length > 0) {
-              stream.getAudioTracks().forEach((at) => combinedTracks.push(at));
+            if (audioTracksToRecord.length > 0) {
+              audioTracksToRecord.forEach((at) => combinedTracks.push(at));
             }
             canvasRecordingStreamRef.current = canvasStream;
             recordingStream = new MediaStream(combinedTracks);
@@ -1505,7 +1987,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         }
       } catch (err) {
         console.warn('Canvas stream setup fallback to direct camera stream:', err);
-        recordingStream = stream;
+        recordingStream =
+          audioTracksToRecord.length > 0 || stream.getAudioTracks().length > 0
+            ? new MediaStream([...stream.getVideoTracks(), ...audioTracksToRecord])
+            : stream;
         usingCanvasPipeline = false;
       }
     }
@@ -1587,6 +2072,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         actualRecordedDurationRef.current = elapsedSec;
 
         const videoUrl = URL.createObjectURL(blob);
+        resetPreviewVerification();
         setRecordedVideoBlob(blob);
         setRecordedVideoUrl(videoUrl);
         setEditorView('edit');
@@ -1747,6 +2233,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setTrimStart(0);
     setTrimEnd(15);
     setEditorSpeed(1.0);
+    resetPreviewVerification();
   };
 
   // Editor Video Loaded Metadata - Ensure instant playback without black frame
@@ -1773,21 +2260,24 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     }
   };
 
-  // Video Time Update (Enforce Trim looping only when trimmed; otherwise let native <video loop> run smoothly)
+  // Video Time Update (Enforce Trim looping & track real unmuted preview audio listen-test)
   const handleEditorVideoTimeUpdate = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const vid = e.currentTarget;
     if (!vid) return;
     setVideoCurrentTime(vid.currentTime);
+    recordPreviewListenTick(vid, editorMuted);
     const isTrimmed = trimStart > 0.05 || trimEnd < videoDuration - 0.15;
     if (isTrimmed) {
       if (vid.currentTime >= trimEnd || vid.ended) {
         vid.currentTime = trimStart;
+        lastEditorTimeRef.current = trimStart;
         const playPromise = vid.play();
         if (playPromise !== undefined) {
           playPromise.catch(() => {});
         }
       } else if (vid.currentTime < trimStart) {
         vid.currentTime = trimStart;
+        lastEditorTimeRef.current = trimStart;
       }
     }
   };
@@ -1904,6 +2394,21 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         setMediaValidationError({
           title: 'Invalid Video File',
           message: 'Video file missing or unreadable hai. Kripya dobara valid video select karein.',
+        });
+        return;
+      }
+      if (!hasTestedPreviewAudio) {
+        setMediaValidationError({
+          title: 'Audio Preview Test Zaroori Hai',
+          message: `Publish karne se pehle kam se kam ${requiredPreviewListenSec}s tak unmuted preview player mein audio sun kar test karein.`,
+          details: 'Isse yeh confirm hota hai ki reel mein awaaz ya music bilkul sahi aur clear hai.',
+        });
+        return;
+      }
+      if (!publishRightsConfirmed) {
+        setMediaValidationError({
+          title: 'Rights Confirmation Zaroori Hai',
+          message: 'Publish karne se pehle Rights / Copyright Confirmation checkbox ko tick karein.',
         });
         return;
       }
@@ -2264,6 +2769,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       setTrimEnd(Math.min(MAX_VIDEO_UPLOAD_DURATION_SEC, validDur));
 
       const url = URL.createObjectURL(file);
+      resetPreviewVerification();
       setRecordedVideoBlob(file);
       setRecordedVideoUrl(url);
       setEditorView('edit');
@@ -2422,6 +2928,32 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         accept="image/*,video/*"
         className="hidden"
         onChange={handleFilePicked}
+      />
+
+      {/* Hidden CORS-enabled backing audio track for playback & Web Audio mixing during recording */}
+      <audio
+        key={`backing-audio-${backingAudioCorsMode}`}
+        ref={backingAudioRef}
+        crossOrigin={backingAudioCorsMode === 'anonymous' ? 'anonymous' : undefined}
+        preload="auto"
+        loop
+        playsInline
+        className="hidden"
+        onPlay={() => {
+          setIsBackingAudioPlaying(true);
+          setIsBackingAudioBlocked(false);
+        }}
+        onPause={() => setIsBackingAudioPlaying(false)}
+        onError={() => {
+          if (!selectedAudio?.audioUrl) return;
+          if (backingAudioCorsMode === 'anonymous') {
+            // Retry without crossOrigin so speaker playback still works even if a third-party server omits CORS headers
+            setBackingAudioCorsMode('none');
+            return;
+          }
+          setIsBackingAudioPlaying(false);
+          setBackingAudioError('Audio load nahi ho saka. Internet ya track check karein.');
+        }}
       />
 
       {/* Screen Shutter Flash Burst Animation */}
@@ -2616,7 +3148,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   className="max-w-[58vw] sm:max-w-[260px] min-h-[40px] px-3.5 py-1.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white text-xs font-semibold flex items-center gap-2 shadow-lg transition active:scale-95 cursor-pointer"
                   title="Change or choose audio track"
                 >
-                  <Music className="w-3.5 h-3.5 text-rose-400 flex-shrink-0" />
+                  <Music className={`w-3.5 h-3.5 flex-shrink-0 ${isBackingAudioPlaying ? 'text-emerald-400 animate-pulse' : 'text-rose-400'}`} />
                   <span className="truncate">
                     {selectedAudio ? selectedAudio.title : 'Add Audio'}
                   </span>
@@ -2641,6 +3173,38 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             </div>
           )}
 
+          {/* Contextual Audio Status Badges (Autoplay Tap-to-Play, Headphones Tip when Mic ON + Music, or Audio Error) */}
+          {!isEditing && (mode === 'REEL' || selectedAudio) && (
+            <div className="fixed top-[68px] inset-x-0 z-30 flex flex-col items-center gap-1.5 px-4 pointer-events-none">
+              {selectedAudio?.audioUrl && isBackingAudioBlocked && (
+                <button
+                  type="button"
+                  id="camera-tap-play-music-btn"
+                  onClick={handlePlayBackingAudioManually}
+                  className="pointer-events-auto px-3.5 py-1.5 rounded-full bg-rose-600/95 hover:bg-rose-500 text-white text-[11px] font-bold flex items-center gap-1.5 shadow-xl border border-rose-300/40 active:scale-95 transition cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  <span>Tap to Play Music</span>
+                </button>
+              )}
+              {selectedAudio && !isMicMuted && (
+                <div
+                  id="camera-headphones-tip"
+                  className="px-3 py-1 rounded-full bg-amber-500/90 text-black text-[10px] font-bold flex items-center gap-1.5 shadow-lg border border-amber-200/60"
+                >
+                  <Headphones className="w-3 h-3 shrink-0" />
+                  <span>Echo kam karne ke liye headphones lagayein</span>
+                </div>
+              )}
+              {selectedAudio?.audioUrl && backingAudioError && (
+                <div className="px-3 py-1 rounded-full bg-neutral-900/90 text-rose-300 text-[10px] font-semibold flex items-center gap-1.5 shadow-lg border border-rose-500/40">
+                  <AlertCircle className="w-3 h-3 shrink-0" />
+                  <span>{backingAudioError}</span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* OVERLAY 2: Left Side Clean Toolbar (Hidden during recording) */}
           {!isRecording && (
             <div className="fixed left-3 sm:left-5 top-20 z-30 flex flex-col items-center gap-3 pointer-events-auto">
@@ -2658,6 +3222,46 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               >
                 <Sparkles className="w-5 h-5 text-amber-300" />
               </button>
+            </div>
+          )}
+
+          {/* OVERLAY 2B: Right Side Mic ON / OFF Toggle (always accessible so user knows exact recording mode) */}
+          {mode !== 'POST' && (
+            <div className="fixed right-3 sm:right-5 top-20 z-30 flex flex-col items-center gap-1.5 pointer-events-auto">
+              <button
+                type="button"
+                id="camera-mic-toggle-btn"
+                onClick={handleToggleMic}
+                aria-label={isMicMuted ? 'Turn microphone ON' : 'Turn microphone OFF'}
+                className={`px-2.5 py-2 rounded-2xl border flex flex-col items-center justify-center gap-0.5 transition active:scale-90 shadow-xl cursor-pointer backdrop-blur-md min-w-[56px] ${
+                  isMicMuted
+                    ? 'bg-black/65 hover:bg-black/85 border-white/25 text-white'
+                    : 'bg-emerald-600/90 hover:bg-emerald-500 border-emerald-300/60 text-white ring-2 ring-emerald-400/40'
+                }`}
+                title={
+                  isMicMuted
+                    ? selectedAudio?.audioUrl
+                      ? 'Mic OFF: Sirf music track record hoga (tap to turn Mic ON)'
+                      : 'Mic OFF (tap to turn Mic ON)'
+                    : selectedAudio?.audioUrl
+                    ? 'Mic ON: Music + Mic dono mix honge'
+                    : 'Mic ON (tap to mute)'
+                }
+              >
+                {isMicMuted ? (
+                  <MicOff className="w-4 h-4 text-rose-300" />
+                ) : (
+                  <Mic className="w-4 h-4 text-white" />
+                )}
+                <span className="text-[9px] font-black tracking-wide leading-none">
+                  {isMicMuted ? 'Mic OFF' : 'Mic ON'}
+                </span>
+              </button>
+              {selectedAudio?.audioUrl && !isRecording && (
+                <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full bg-black/60 text-white/80 border border-white/15 backdrop-blur-sm">
+                  {isMicMuted ? 'Music Only' : 'Music + Mic'}
+                </span>
+              )}
             </div>
           )}
 
@@ -3180,7 +3784,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   {recordedVideoUrl && (
                     <button
                       type="button"
-                      onClick={() => setEditorMuted((m) => !m)}
+                      onClick={() => {
+                        setEditorMuted((m) => {
+                          const next = !m;
+                          const vid = videoEditorPreviewRef.current;
+                          if (vid) {
+                            vid.muted = next;
+                            lastEditorTimeRef.current = vid.currentTime || 0;
+                            if (!next && vid.paused) {
+                              vid.play().then(() => setEditorPlaying(true)).catch(() => {});
+                            }
+                          }
+                          return next;
+                        });
+                      }}
                       className={`p-2.5 rounded-full backdrop-blur-md border transition active:scale-95 shadow-lg cursor-pointer ${
                         editorMuted
                           ? 'bg-rose-500 text-white border-rose-400'
@@ -3198,6 +3815,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   type="button"
                   id="editor-next-btn"
                   onClick={() => {
+                    if (videoEditorPreviewRef.current) {
+                      try {
+                        videoEditorPreviewRef.current.pause();
+                      } catch {}
+                      setEditorPlaying(false);
+                    }
+                    lastEditorTimeRef.current = 0;
                     setActiveEditorDrawer('none');
                     setEditorView('publish');
                   }}
@@ -3456,6 +4080,40 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   </div>
                 )}
 
+                {/* Audio Preview Test Status Pill (required before publishing recorded video reels) */}
+                {recordedVideoUrl && (
+                  <div className="w-full max-w-md mb-2 flex items-center justify-center px-2">
+                    {hasTestedPreviewAudio ? (
+                      <div className="px-3 py-1.5 rounded-full bg-emerald-600/90 text-white text-[11px] font-bold flex items-center gap-1.5 shadow-lg border border-emerald-300/40">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Audio preview tested</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        id="editor-audio-test-btn"
+                        onClick={() => {
+                          const vid = videoEditorPreviewRef.current;
+                          if (vid) {
+                            vid.muted = false;
+                            setEditorMuted(false);
+                            lastEditorTimeRef.current = vid.currentTime || 0;
+                            vid.play().then(() => setEditorPlaying(true)).catch(() => {});
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-full bg-amber-500/95 hover:bg-amber-400 text-black text-[11px] font-bold flex items-center gap-1.5 shadow-lg border border-amber-200/60 transition active:scale-95 cursor-pointer"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>
+                          {editorMuted || !editorPlaying
+                            ? `Tap to unmute & test audio (${previewListenedSec.toFixed(1)}/${requiredPreviewListenSec}s)`
+                            : `Audio test chal raha hai: ${previewListenedSec.toFixed(1)}/${requiredPreviewListenSec}s`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* 5. FILTER SELECTOR SHELF */}
                 {(activeEditorDrawer === 'filters' || activeEditorDrawer === 'none') && (
                   <div className="w-full max-w-md mb-3 flex items-center justify-center gap-3 overflow-x-auto no-scrollbar py-1 px-4">
@@ -3564,7 +4222,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               <div className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-white/10 bg-neutral-950/90 backdrop-blur-md pt-safe z-20">
                 <button
                   type="button"
-                  onClick={() => setEditorView('edit')}
+                  onClick={() => {
+                    if (publishPreviewVideoRef.current) {
+                      try {
+                        publishPreviewVideoRef.current.pause();
+                      } catch {}
+                    }
+                    lastEditorTimeRef.current = videoEditorPreviewRef.current?.currentTime || 0;
+                    setEditorView('edit');
+                  }}
                   className="flex items-center gap-1 text-white/80 hover:text-white text-xs font-bold cursor-pointer transition active:scale-95"
                 >
                   <ChevronLeft className="w-5 h-5" />
@@ -3671,6 +4337,98 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   </button>
                 </div>
 
+                {/* Mandatory Preview Listen-Test Player & Rights Gate for Video Reels */}
+                {recordedVideoUrl && (
+                  <div className="flex flex-col gap-3">
+                    <div
+                      id="camera-publish-audio-preview-card"
+                      className={`p-3 rounded-xl border transition ${
+                        hasTestedPreviewAudio
+                          ? 'bg-emerald-950/30 border-emerald-500/40'
+                          : 'bg-amber-950/25 border-amber-500/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <Volume2 className={`w-4 h-4 ${hasTestedPreviewAudio ? 'text-emerald-400' : 'text-amber-400'}`} />
+                          <span>Step 1: Preview Audio Sun Kar Test Karein</span>
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            hasTestedPreviewAudio
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {hasTestedPreviewAudio
+                            ? 'Tested ✓'
+                            : `${previewListenedSec.toFixed(1)}s / ${requiredPreviewListenSec}s`}
+                        </span>
+                      </div>
+
+                      <video
+                        ref={publishPreviewVideoRef}
+                        src={recordedVideoUrl}
+                        poster={videoThumbnail || undefined}
+                        controls
+                        playsInline
+                        preload="auto"
+                        className="w-full max-h-48 rounded-lg bg-black object-contain"
+                        onPlay={(e) => {
+                          lastEditorTimeRef.current = e.currentTarget.currentTime || 0;
+                        }}
+                        onSeeked={(e) => {
+                          lastEditorTimeRef.current = e.currentTarget.currentTime || 0;
+                        }}
+                        onTimeUpdate={(e) => recordPreviewListenTick(e.currentTarget)}
+                      />
+
+                      <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden mt-2">
+                        <div
+                          className={`h-full transition-all duration-150 ${
+                            hasTestedPreviewAudio ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round((previewListenedSec / requiredPreviewListenSec) * 100)
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                      {!hasTestedPreviewAudio && (
+                        <p className="text-[11px] text-amber-200/90 mt-1.5">
+                          Publish unlock karne ke liye upar video unmute karke kam se kam {requiredPreviewListenSec}s sun kar test karein.
+                        </p>
+                      )}
+                    </div>
+
+                    <label
+                      htmlFor="camera-publish-rights-checkbox"
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                        publishRightsConfirmed
+                          ? 'bg-emerald-950/25 border-emerald-500/40'
+                          : 'bg-neutral-900 border-white/15 hover:border-white/25'
+                      }`}
+                    >
+                      <input
+                        id="camera-publish-rights-checkbox"
+                        type="checkbox"
+                        checked={publishRightsConfirmed}
+                        onChange={(e) => setPublishRightsConfirmed(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 accent-emerald-500 shrink-0 cursor-pointer"
+                      />
+                      <span className="text-[11px] leading-relaxed text-neutral-200">
+                        <span className="font-bold text-white flex items-center gap-1 mb-0.5">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                          Step 2: Rights & Audio Confirmation
+                        </span>
+                        Main confirm karta/karti hoon ki is reel aur audio ke usage ka mujhe copyright/permission right hai, aur maine preview audio sun kar test kar liya hai.
+                      </span>
+                    </label>
+                  </div>
+                )}
+
                 {/* Share Options Toggle */}
                 {mode === 'REEL' && (
                   <div className="flex items-center justify-between p-3 rounded-xl bg-neutral-900 border border-white/10">
@@ -3690,12 +4448,27 @@ export const CameraModal: React.FC<CameraModalProps> = ({
               {/* Sticky Bottom Final Share / Upload Action Bar (Guaranteed Never Cut Off) */}
               <div className="shrink-0 sticky bottom-0 inset-x-0 w-full bg-neutral-950/95 backdrop-blur-xl border-t border-white/15 px-4 pt-3 pb-safe pb-4 shadow-[0_-12px_30px_rgba(0,0,0,0.85)] z-50">
                 <div className="max-w-lg mx-auto w-full flex flex-col gap-1.5">
+                  {recordedVideoUrl && (!hasTestedPreviewAudio || !publishRightsConfirmed) && (
+                    <p className="text-[11px] text-center text-amber-300 font-semibold">
+                      {!hasTestedPreviewAudio
+                        ? `Pehle preview audio test karein (${previewListenedSec.toFixed(1)}s/${requiredPreviewListenSec}s)`
+                        : 'Publish karne ke liye Rights Confirmation checkbox tick karein'}
+                    </p>
+                  )}
                   <button
                     type="button"
                     id="final-share-button"
                     onClick={handleFinalPublish}
-                    disabled={isSharing}
-                    className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 text-white font-black text-sm flex items-center justify-center gap-2 shadow-2xl shadow-rose-500/30 active:scale-[0.98] transition cursor-pointer"
+                    disabled={
+                      isSharing ||
+                      (Boolean(recordedVideoUrl) && (!hasTestedPreviewAudio || !publishRightsConfirmed))
+                    }
+                    className={`w-full py-3.5 px-6 rounded-2xl font-black text-sm flex items-center justify-center gap-2 shadow-2xl transition ${
+                      isSharing ||
+                      (Boolean(recordedVideoUrl) && (!hasTestedPreviewAudio || !publishRightsConfirmed))
+                        ? 'bg-neutral-800 text-neutral-400 border border-white/10 cursor-not-allowed'
+                        : 'bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 text-white shadow-rose-500/30 active:scale-[0.98] cursor-pointer'
+                    }`}
                   >
                     {isSharing ? (
                       <RefreshCw className="w-5 h-5 animate-spin" />
@@ -3727,6 +4500,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           currentTrackTitle={selectedAudio ? selectedAudio.title : ''}
           onSelectTrack={(track) => {
             setSelectedAudio(track);
+            if (track?.audioUrl) {
+              setIsMicMuted(true);
+            }
+            if (recordedVideoUrl) {
+              resetPreviewVerification();
+            }
             setIsAudioDrawerOpen(false);
           }}
         />

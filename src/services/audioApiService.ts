@@ -12,6 +12,12 @@ import { SAMPLE_COVER_ASSETS, TrackLanguage } from '../data/sampleAudioTracks';
 import { isSuperAdmin } from '../constants/admin';
 import { supabase } from '../lib/supabase';
 import { listSupabaseAudioTracks } from './supabaseService';
+import {
+  ALLOWED_AUDIO_MIME_TO_EXT,
+  EXT_TO_CANONICAL_MIME,
+  detectAudioFormatFromBytes,
+  parseAudioDurationFromBytes,
+} from '../utils/audioBinaryValidation';
 
 export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'webm'] as const;
 export const MAX_CUSTOM_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -402,8 +408,18 @@ export async function fetchVerifiedSupabaseAudioTracks(
 }
 
 /**
- * Upload a verified, preview-tested, rights-confirmed audio file through the server route.
- * Server validates auth, format magic bytes, size (<= 25 MB), and admin (<= 240s) vs user (<= 120s) duration.
+ * Upload a verified, preview-tested, rights-confirmed audio file up to 25 MB.
+ *
+ * Flow:
+ * 1. Enforce preview-test, rights confirmation, 25 MB size, real binary magic-bytes,
+ *    and role-based duration limits (Admin: 4:00 / 240s, Users: 2:00 / 120s).
+ * 2. Upload file directly to Supabase Storage (`media/audio/<uid>/...`) so 5–25 MB MP3s
+ *    never hit Vercel's 4.5 MB serverless body limit.
+ * 3. Call POST /api/supabase/audio/upload (JSON verify mode) for server-side verification
+ *    & DB record creation (Express server.ts OR Vercel api/supabase/audio/upload.ts).
+ * 4. If the API endpoint returns 404/405/502 or SERVER_KEY_MISSING (503), safely fall back
+ *    to RLS-enforced direct insert into public.audio_tracks using the signed-in JWT.
+ *    If DB insert fails for any reason, remove the uploaded Storage object so nothing untracked stays live.
  */
 export async function uploadVerifiedAudioTrack(params: {
   file: File;
@@ -425,6 +441,19 @@ export async function uploadVerifiedAudioTrack(params: {
       error: 'Publish karne se pehle rights/copyright confirmation tick karein.',
     };
   }
+  if (!params.file || params.file.size <= 0) {
+    return {
+      success: false,
+      error: 'Selected audio file is empty.',
+    };
+  }
+  if (params.file.size > MAX_CUSTOM_AUDIO_SIZE_BYTES) {
+    const mb = (params.file.size / (1024 * 1024)).toFixed(1);
+    return {
+      success: false,
+      error: `Audio file is too large (${mb} MB). Maximum allowed size is 25 MB.`,
+    };
+  }
   if (!supabase) {
     return {
       success: false,
@@ -433,53 +462,233 @@ export async function uploadVerifiedAudioTrack(params: {
   }
 
   const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-  const accessToken = sessionData?.session?.access_token;
-  if (sessionErr || !accessToken) {
+  const session = sessionData?.session;
+  const accessToken = session?.access_token;
+  const user = session?.user;
+  if (sessionErr || !accessToken || !user) {
     return {
       success: false,
-      error: 'Audio library mein upload karne ke liye pehle Google se sign in karein.',
+      error: 'Audio library mein publish karne ke liye pehle Google se sign in karein.',
     };
   }
 
-  const formData = new FormData();
-  formData.append('audio', params.file);
-  formData.append('title', params.title.trim() || 'Original Audio');
-  formData.append('language', params.language || 'Original');
-  formData.append('durationSeconds', String(params.durationSeconds || 0));
-  formData.append('rightsConfirmed', params.rightsConfirmed ? 'true' : 'false');
-  formData.append('previewTested', params.previewTested ? 'true' : 'false');
+  const isAdmin = isSuperAdmin(user.email || '');
+  const maxDurationSec = isAdmin ? ADMIN_MAX_AUDIO_DURATION_SEC : USER_MAX_AUDIO_DURATION_SEC;
 
+  // Validate real binary audio signature & duration before uploading
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await params.file.arrayBuffer());
+  } catch {
+    return {
+      success: false,
+      error: 'Could not read audio file data. Please select the file again.',
+    };
+  }
+
+  const detectedExt = detectAudioFormatFromBytes(bytes);
+  if (!detectedExt) {
+    return {
+      success: false,
+      error: 'Invalid or corrupted audio file. Please upload a real MP3, WAV, M4A, OGG, or WebM audio file.',
+    };
+  }
+
+  const baseMime = (params.file.type || '').split(';')[0].trim().toLowerCase();
+  const mimeExt = ALLOWED_AUDIO_MIME_TO_EXT[baseMime];
+  if (mimeExt && mimeExt !== detectedExt) {
+    return {
+      success: false,
+      error: `Audio file content does not match declared format (${baseMime}).`,
+    };
+  }
+
+  const parsedDuration = parseAudioDurationFromBytes(bytes, detectedExt);
+  const effectiveDuration =
+    parsedDuration > 0
+      ? detectedExt === 'mp3'
+        ? parsedDuration
+        : Math.max(parsedDuration, params.durationSeconds || 0)
+      : params.durationSeconds || 0;
+
+  if (!Number.isFinite(effectiveDuration) || effectiveDuration < MIN_CUSTOM_AUDIO_DURATION_SEC) {
+    return {
+      success: false,
+      error: 'Could not verify audio duration. Please choose a valid audio file of at least 1 second.',
+    };
+  }
+  if (effectiveDuration > maxDurationSec + 0.75) {
+    return {
+      success: false,
+      error: isAdmin
+        ? `Audio is too long (${formatAudioDuration(effectiveDuration)}). Admin uploads can be up to 4:00 (240s).`
+        : `Audio is too long (${formatAudioDuration(effectiveDuration)}). Users can upload up to 2:00 (120s) only. 3–4 minute MP3 tracks are admin-only.`,
+    };
+  }
+
+  const clampedDuration = Math.min(maxDurationSec, Number(effectiveDuration.toFixed(2)));
+  const canonicalMime = EXT_TO_CANONICAL_MIME[detectedExt];
+  const trackId = `aud_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const storagePath = `audio/${user.id}/${trackId}.${detectedExt}`;
+  const cleanTitle = params.title.trim().slice(0, 140) || 'Original Audio';
+  const cleanLanguage = params.language || 'Original';
+
+  const cleanupStorageObject = async () => {
+    try {
+      await supabase!.storage.from('media').remove([storagePath]);
+    } catch {}
+  };
+
+  // Step 1: Upload audio directly to Supabase Storage bucket ("media")
+  const { error: storageErr } = await supabase.storage
+    .from('media')
+    .upload(storagePath, params.file, {
+      contentType: canonicalMime,
+      upsert: false,
+    });
+
+  if (storageErr) {
+    return {
+      success: false,
+      error: storageErr.message || 'Supabase Storage upload failed. Please check bucket permissions.',
+    };
+  }
+
+  // Step 2: Verify via backend endpoint (/api/supabase/audio/upload — Express or Vercel Serverless)
+  let shouldFallbackDirectDb = false;
   try {
     const res = await fetch('/api/supabase/audio/upload', {
       method: 'POST',
       headers: {
+        'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
       },
-      body: formData,
+      body: JSON.stringify({
+        storagePath,
+        title: cleanTitle,
+        language: cleanLanguage,
+        durationSeconds: clampedDuration,
+        mimeType: canonicalMime,
+        ext: detectedExt,
+        sizeBytes: params.file.size,
+        rightsConfirmed: true,
+        previewTested: true,
+      }),
     });
 
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.success) {
+    const rawText = await res.text().catch(() => '');
+    let data: any = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      data = {};
+    }
+
+    if (res.ok && data?.success) {
+      invalidateSupabaseAudioCache();
+      const mappedTrack = data.track ? mapDbAudioRowToTrack(data.track) : undefined;
+      return {
+        success: true,
+        status: data.status as AudioTrackStatus,
+        durationVerifiedBy: data.durationVerifiedBy,
+        track: mappedTrack,
+      };
+    }
+
+    // Only fall back to RLS-enforced direct DB insert when the API route is missing/unconfigured
+    const isRouteUnavailable =
+      res.status === 404 ||
+      res.status === 405 ||
+      res.status === 502 ||
+      (res.status === 503 && data?.code === 'SERVER_KEY_MISSING');
+
+    if (isRouteUnavailable) {
+      shouldFallbackDirectDb = true;
+    } else {
+      // Business/validation error from server (ensure object is removed)
+      await cleanupStorageObject();
       return {
         success: false,
-        error: data?.error || `Upload failed (${res.status}).`,
+        error: data?.error || `Audio publish rejected (${res.status}).`,
+      };
+    }
+  } catch {
+    shouldFallbackDirectDb = true;
+  }
+
+  // Step 3: Safe RLS-enforced direct public.audio_tracks insert fallback
+  if (shouldFallbackDirectDb) {
+    const { data: urlData } = supabase.storage.from('media').getPublicUrl(storagePath);
+    const status: AudioTrackStatus = isAdmin ? 'approved' : 'pending_review';
+    const artist = isAdmin
+      ? 'Jhalak Official Audio'
+      : String(user.user_metadata?.full_name || user.user_metadata?.name || 'Creator Audio')
+          .trim()
+          .slice(0, 80) || 'Creator Audio';
+
+    const { data: insertedRow, error: dbErr } = await supabase
+      .from('audio_tracks')
+      .insert({
+        id: trackId,
+        title: cleanTitle,
+        artist,
+        language: cleanLanguage,
+        storage_path: storagePath,
+        audio_url: urlData.publicUrl,
+        mime_type: canonicalMime,
+        ext: detectedExt,
+        size_bytes: params.file.size,
+        duration_seconds: clampedDuration,
+        rights_confirmed: true,
+        preview_tested: true,
+        is_admin_upload: isAdmin,
+        status,
+        uploaded_by: user.id,
+        uploader_email: String(user.email || '').trim().toLowerCase(),
+      })
+      .select(
+        'id, title, artist, language, storage_path, audio_url, mime_type, ext, size_bytes, duration_seconds, rights_confirmed, preview_tested, is_admin_upload, status, created_at'
+      )
+      .single();
+
+    if (dbErr) {
+      await cleanupStorageObject();
+      const msg = dbErr.message || 'Failed to save audio track.';
+      const lower = msg.toLowerCase();
+      if (dbErr.code === '42P01' || (lower.includes('audio_tracks') && lower.includes('does not exist'))) {
+        return {
+          success: false,
+          error:
+            'Supabase mein `public.audio_tracks` table abhi bana nahi hai. Kripya updated `supabase/schema.sql` ko Supabase Dashboard → SQL Editor mein run karein.',
+        };
+      }
+      if (dbErr.code === '42501' || lower.includes('row-level security') || lower.includes('permission denied')) {
+        return {
+          success: false,
+          error:
+            'Database permission/RLS check ne ye upload rok diya. Kripya `supabase/schema.sql` ke latest policies run karein aur verify karein ki aap sahi account se signed in hain.',
+        };
+      }
+      return {
+        success: false,
+        error: msg,
       };
     }
 
     invalidateSupabaseAudioCache();
-    const mappedTrack = data.track ? mapDbAudioRowToTrack(data.track) : undefined;
     return {
       success: true,
-      status: data.status as AudioTrackStatus,
-      durationVerifiedBy: data.durationVerifiedBy,
-      track: mappedTrack,
-    };
-  } catch (err: any) {
-    return {
-      success: false,
-      error: err?.message || 'Network error while uploading audio.',
+      status,
+      durationVerifiedBy: 'client',
+      track: insertedRow ? mapDbAudioRowToTrack(insertedRow) : undefined,
     };
   }
+
+  await cleanupStorageObject();
+  return {
+    success: false,
+    error: 'Audio upload complete nahi ho saka. Kripya dobara try karein.',
+  };
 }
 
 /**
@@ -541,10 +750,17 @@ class RealAudioPlayer {
       return;
     }
 
-    const audio = new Audio(track.previewUrl);
+    const audio = new Audio();
+    const isRemoteHttp = /^https?:\/\//i.test(track.previewUrl);
+    if (isRemoteHttp) {
+      audio.crossOrigin = 'anonymous';
+    }
+    audio.src = track.previewUrl;
     audio.volume = 0.85;
     this.currentAudio = audio;
     this.currentTrackId = track.id;
+
+    let retriedWithoutCors = false;
 
     audio.onplay = () => {
       if (this.currentTrackId === track.id) {
@@ -566,15 +782,30 @@ class RealAudioPlayer {
     };
 
     audio.onerror = () => {
-      if (this.currentTrackId === track.id) {
-        this.currentAudio = null;
-        this.currentTrackId = null;
-        this.onStateChange?.(false, null);
+      if (this.currentTrackId !== track.id) return;
+      if (isRemoteHttp && !retriedWithoutCors) {
+        retriedWithoutCors = true;
+        try {
+          audio.removeAttribute('crossorigin');
+          audio.src = track.previewUrl;
+          audio.load();
+          audio.play().catch(() => {
+            if (this.currentTrackId === track.id) {
+              this.currentAudio = null;
+              this.currentTrackId = null;
+              this.onStateChange?.(false, null);
+            }
+          });
+          return;
+        } catch {}
       }
+      this.currentAudio = null;
+      this.currentTrackId = null;
+      this.onStateChange?.(false, null);
     };
 
     audio.play().catch(() => {
-      if (this.currentTrackId === track.id) {
+      if (this.currentTrackId === track.id && !retriedWithoutCors) {
         this.currentAudio = null;
         this.currentTrackId = null;
         this.onStateChange?.(false, null);

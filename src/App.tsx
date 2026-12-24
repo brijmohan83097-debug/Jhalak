@@ -5236,9 +5236,9 @@ export default function App() {
                   setIsSearchOverlayOpen(false);
                   handleViewUser(username);
                 }}
-                onUseAudio={(title, artist) => {
+                onUseAudio={(title, artist, audioUrl, coverUrl) => {
                   setIsSearchOverlayOpen(false);
-                  handleUseAudio(title, artist);
+                  handleUseAudio(title, artist, audioUrl, coverUrl);
                 }}
                 onClose={() => setIsSearchOverlayOpen(false)}
                 currentLanguage={currentLanguage}

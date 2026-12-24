@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/supabase/audio/upload.ts": {
+      "maxDuration": 60
+    }
+  },
   "rewrites": [
     { "source": "/auth/callback", "destination": "/index.html" },
     { "source": "/((?!api/|assets/|screenshots/|.*\\..*).*)", "destination": "/index.html" }
