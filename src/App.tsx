@@ -3200,13 +3200,9 @@ export default function App() {
     showToast('Your account and all associated personal data have been permanently deleted.');
   };
 
-  // Tab change handler enforcing Guest Mode authentication gate for Profile
+  // Tab change handler (never auto-trigger OAuth on tab tap; Profile view shows explicit Google Sign-In button)
   const handleTabChange = (tab: NavTab) => {
     pauseAllMedia();
-    if (tab === 'profile' && !isAuthenticated) {
-      handleTriggerGoogleAuth();
-      return;
-    }
     setCurrentTab(tab);
   };
 
