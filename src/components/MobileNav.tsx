@@ -429,7 +429,7 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
         id="mobile-nav-profile"
         onClick={() => onTabChange('profile')}
         aria-label={t.profile}
-        className="w-10 h-10 min-w-[40px] max-w-[40px] shrink-0 flex items-center justify-center p-0 transition"
+        className="w-10 h-10 min-w-[40px] max-w-[40px] shrink-0 flex items-center justify-center p-0 transition cursor-pointer"
       >
         <div
           className={`w-7 h-7 min-w-[28px] max-w-[28px] min-h-[28px] max-h-[28px] shrink-0 rounded-full box-border flex items-center justify-center overflow-hidden bg-neutral-200 dark:bg-neutral-800 ${
@@ -438,22 +438,21 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
               : 'border border-transparent'
           }`}
         >
-          <img
-            src={
-              currentUser.avatar ||
-              'https://api.dicebear.com/7.x/initials/svg?seed=Guest'
-            }
-            alt=""
-            className="w-6 h-6 min-w-[24px] max-w-[24px] min-h-[24px] max-h-[24px] rounded-full object-cover block"
-            onError={(e) => {
-              const fallback = `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(
-                currentUser.name || currentUser.username || 'Guest'
-              )}`;
-              if (e.currentTarget.src !== fallback) {
-                e.currentTarget.src = fallback;
-              }
-            }}
-          />
+          {!currentUser?.id ||
+          currentUser.id.toLowerCase().startsWith('guest') ||
+          currentUser.username?.toLowerCase() === 'guest' ||
+          (!currentUser.email && !currentUser.isGoogleAuth) ? (
+            <UserIcon className="w-4 h-4 shrink-0 text-neutral-700 dark:text-neutral-200" />
+          ) : (
+            <img
+              src={currentUser.avatar}
+              alt=""
+              className="w-6 h-6 min-w-[24px] max-w-[24px] min-h-[24px] max-h-[24px] rounded-full object-cover block"
+              onError={(e) => {
+                e.currentTarget.style.display = 'none';
+              }}
+            />
+          )}
         </div>
       </button>
     </nav>

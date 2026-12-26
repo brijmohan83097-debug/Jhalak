@@ -5,7 +5,7 @@ import {
   detectAudioFormatFromBytes,
   parseAudioDurationFromBytes,
   type VerifiedAudioExt,
-} from '../../../src/utils/audioBinaryValidation.ts';
+} from '../../../src/utils/audioBinaryValidation';
 
 const SUPABASE_URL =
   process.env['NEXT_PUBLIC_SUPABASE_URL'] ||

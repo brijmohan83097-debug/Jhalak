@@ -14,6 +14,7 @@ import {
   Heart,
   ShieldAlert,
   Bell,
+  User as UserIcon,
 } from 'lucide-react';
 import { NavTab, User } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -214,17 +215,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
             }`}
           >
             <div
-              className={`p-[1.5px] rounded-full mx-auto xl:mx-0 ${
+              className={`w-6 h-6 rounded-full flex items-center justify-center overflow-hidden bg-neutral-200 dark:bg-neutral-800 mx-auto xl:mx-0 ${
                 currentTab === 'profile'
                   ? 'border-2 border-neutral-900 dark:border-white'
                   : 'border border-transparent'
               }`}
             >
-              <img
-                src={currentUser.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400&auto=format&fit=crop&q=80'}
-                alt={currentUser.username}
-                className="w-6 h-6 rounded-full object-cover"
-              />
+              {!currentUser?.id ||
+              currentUser.id.toLowerCase().startsWith('guest') ||
+              currentUser.username?.toLowerCase() === 'guest' ||
+              (!currentUser.email && !currentUser.isGoogleAuth) ? (
+                <UserIcon className="w-4 h-4 text-neutral-700 dark:text-neutral-200" />
+              ) : (
+                <img
+                  src={currentUser.avatar}
+                  alt={currentUser.username}
+                  className="w-6 h-6 rounded-full object-cover"
+                />
+              )}
             </div>
             <span className="hidden xl:inline text-sm">{t.profile}</span>
           </button>

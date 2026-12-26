@@ -1291,8 +1291,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setIsBackingAudioBlocked(false);
     setIsBackingAudioPlaying(false);
     stopBackingBufferAndSynth();
-    backingSourceRef.current = null;
-    backingSourceElRef.current = null;
+    if (backingSourceElRef.current && backingSourceElRef.current !== backingAudioRef.current) {
+      try {
+        backingSourceRef.current?.disconnect();
+      } catch {}
+      backingSourceRef.current = null;
+      backingSourceElRef.current = null;
+    }
 
     const trackUrl = selectedAudio?.audioUrl;
     if (!trackUrl) {
