@@ -46,6 +46,7 @@ import {
 } from '../utils/persistentMediaStore';
 import { JhalakLogo } from './JhalakLogo';
 import { CreatorMonetizationView } from './CreatorMonetizationView';
+import defaultChannelBanner from '../assets/images/mohan_vishwas_banner_1798378475612.jpg';
 
 interface ProfileViewProps {
   user: User;
@@ -876,58 +877,102 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           (!user?.email && !user?.isGoogleAuth))
       ) && (<>
 
-      {/* Profile Header */}
-      <div className="flex flex-col md:flex-row items-start md:items-center gap-6 md:gap-14 mb-8">
-        {/* Avatar with gradient border */}
-        <div className="relative mx-auto md:mx-0 flex-shrink-0">
-          <div
-            onClick={canManageOwnProfile ? onOpenStoryModal : undefined}
-            className={`p-[3px] rounded-full bg-gradient-to-tr from-amber-500 via-rose-500 to-fuchsia-600 transition ${
-              canManageOwnProfile ? 'cursor-pointer hover:scale-105' : ''
-            }`}
-            title={canManageOwnProfile ? 'View user story' : user?.username || 'Profile'}
-          >
-            <div className="bg-white dark:bg-black p-[3px] rounded-full">
-              <img
-                src={user?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400&auto=format&fit=crop&q=80'}
-                alt={user?.name || user?.username || 'User'}
-                className="w-20 h-20 sm:w-28 sm:h-28 md:w-36 md:h-36 rounded-full object-cover"
-              />
-            </div>
-          </div>
+      {/* YouTube / Channel-Style Profile Header */}
+      <div className="mb-6">
+        <input
+          ref={bannerInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleBannerFileSelect}
+          className="hidden"
+        />
+
+        {/* 1. Top Full-Width Banner Poster */}
+        <div
+          id="profile-banner-slot"
+          className="relative w-full aspect-[16/5] min-h-[125px] sm:min-h-[175px] max-h-[240px] rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-neutral-950 shadow-sm group"
+        >
+          <img
+            src={bannerUrl || defaultChannelBanner}
+            alt={`${user?.username || 'Creator'} channel banner`}
+            className="w-full h-full object-cover object-center"
+          />
+          {/* Subtle dark gradient scrim for crisp contrast */}
+          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-black/20 pointer-events-none" />
+
           {canManageOwnProfile && (
-            <button
-              onClick={onOpenEditProfile}
-              title="Change profile photo"
-              className="absolute bottom-1 right-1 p-2 bg-neutral-900 dark:bg-neutral-800 text-white rounded-full border-2 border-white dark:border-black shadow-md hover:scale-110 transition"
-            >
-              <Camera className="w-4 h-4" />
-            </button>
+            <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+              <button
+                id="profile-banner-replace-btn"
+                type="button"
+                disabled={isUploadingBanner}
+                onClick={() => bannerInputRef.current?.click()}
+                className="px-2.5 py-1 rounded-full bg-black/70 hover:bg-black/85 backdrop-blur-md text-white text-[11px] font-semibold flex items-center gap-1 border border-white/20 cursor-pointer transition"
+              >
+                {isUploadingBanner ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Upload className="w-3 h-3" />
+                )}
+                <span>{bannerUrl ? 'Replace' : 'Upload Poster'}</span>
+              </button>
+              {bannerUrl && (
+                <button
+                  id="profile-banner-remove-btn"
+                  type="button"
+                  onClick={handleRemoveBanner}
+                  aria-label="Reset banner"
+                  title="Reset to default banner"
+                  className="p-1.5 rounded-full bg-black/70 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/20 cursor-pointer transition"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
           )}
         </div>
 
-        {/* User Details & Stats */}
-        <div className="flex-1 w-full flex flex-col gap-4 text-neutral-900 dark:text-neutral-100">
-          {/* Username & Action Buttons */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <h1 className="text-xl md:text-2xl font-semibold flex items-center gap-1.5 flex-wrap">
-                {user?.username || 'User'}
-                {user?.isVerified && (
-                  <BadgeCheck className="w-5 h-5 text-sky-500 fill-sky-500" />
-                )}
-                {canManageOwnProfile && isSuperAdmin(user) && (
-                  <span className="text-[10px] uppercase font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-black shadow-xs tracking-wider">
-                    Super Admin
-                  </span>
-                )}
-              </h1>
-            </div>
+        {bannerError && (
+          <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1.5 px-1">
+            {bannerError}
+          </p>
+        )}
 
-            {/* Top Right Action & Settings Group */}
+        {/* 2. Circular Logo Avatar (Overlapping bottom-left of banner) + Action Buttons Row */}
+        <div className="relative z-10 -mt-10 sm:-mt-14 px-3 sm:px-5 flex flex-wrap items-end justify-between gap-3">
+          <div className="relative flex-shrink-0">
+            <div
+              onClick={canManageOwnProfile ? onOpenStoryModal : undefined}
+              className={`p-[3px] rounded-full bg-gradient-to-tr from-amber-500 via-rose-500 to-fuchsia-600 shadow-xl transition ${
+                canManageOwnProfile ? 'cursor-pointer hover:scale-[1.03]' : ''
+              }`}
+              title={canManageOwnProfile ? 'View user story' : user?.username || 'Profile'}
+            >
+              <div className="bg-white dark:bg-black p-[3px] rounded-full">
+                <img
+                  src={user?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=400&auto=format&fit=crop&q=80'}
+                  alt={user?.name || user?.username || 'User'}
+                  className="w-20 h-20 sm:w-28 sm:h-28 rounded-full object-cover"
+                />
+              </div>
+            </div>
+            {canManageOwnProfile && (
+              <button
+                type="button"
+                onClick={onOpenEditProfile}
+                aria-label="Change profile photo"
+                title="Change profile photo"
+                className="absolute bottom-0.5 right-0.5 p-1.5 sm:p-2 bg-neutral-900 dark:bg-neutral-800 text-white rounded-full border-2 border-white dark:border-black shadow-md hover:scale-110 transition cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Right Action Buttons (Edit Profile + Settings Gear for owner; Follow + Message for visitors) */}
+          <div className="pb-1 pt-2 flex flex-wrap items-center gap-2">
             {!canManageOwnProfile ? (
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Follow / Following Button */}
+              <>
                 <button
                   id={`profile-follow-btn-${user?.username}`}
                   onClick={() => {
@@ -941,8 +986,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 >
                   <span>{isActuallyFollowing ? (t.following || 'Following') : (t.follow || 'Follow')}</span>
                 </button>
-
-                {/* Message Button */}
                 {onStartChat && (
                   <button
                     id="profile-message-btn"
@@ -952,10 +995,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     {t.messages || 'Message'}
                   </button>
                 )}
-              </div>
+              </>
             ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Edit Profile Button */}
+              <>
                 <button
                   id="edit-profile-btn"
                   onClick={onOpenEditProfile}
@@ -963,8 +1005,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 >
                   {t.editProfile}
                 </button>
-
-                {/* Settings Gear Icon (⚙️) Button */}
                 <button
                   id="profile-settings-btn"
                   onClick={onOpenSettings}
@@ -975,12 +1015,32 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <Settings className="w-4 h-4" />
                   <span className="hidden sm:inline text-xs font-semibold">{t.settings}</span>
                 </button>
-              </div>
+              </>
             )}
+          </div>
+        </div>
+
+        {/* 3. Clean Name, Stats, Bio & Creator Badge Below */}
+        <div className="mt-3 px-1 sm:px-2 flex flex-col gap-2.5 text-neutral-900 dark:text-neutral-100">
+          <div className="flex flex-col gap-0.5">
+            <h1 className="text-xl md:text-2xl font-bold flex items-center gap-1.5 flex-wrap leading-tight">
+              <span>{user?.name || user?.username || 'User'}</span>
+              {user?.isVerified && (
+                <BadgeCheck className="w-5 h-5 text-sky-500 fill-sky-500" />
+              )}
+              {canManageOwnProfile && isSuperAdmin(user) && (
+                <span className="text-[10px] uppercase font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-black shadow-xs tracking-wider">
+                  Super Admin
+                </span>
+              )}
+            </h1>
+            <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 font-medium">
+              @{user?.username || 'creator'}
+            </p>
           </div>
 
           {/* Counts (Desktop & Tablet) */}
-          <div className="hidden sm:flex items-center gap-8 text-sm">
+          <div className="hidden sm:flex items-center gap-7 text-sm">
             <div>
               <span className="font-bold text-neutral-900 dark:text-white">
                 {effectivePostsCount}
@@ -1012,10 +1072,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
 
           {/* Bio & Links */}
-          <div className="text-sm">
-            <h2 className="font-semibold text-neutral-900 dark:text-white">{user?.name || user?.username || ''}</h2>
+          <div className="text-sm space-y-1.5">
             {user?.bio && (
-              <p className="whitespace-pre-line text-neutral-800 dark:text-neutral-200 mt-1">
+              <p className="whitespace-pre-line text-neutral-800 dark:text-neutral-200 leading-relaxed">
                 {user.bio}
               </p>
             )}
@@ -1024,102 +1083,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 href={user.website}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-medium hover:underline mt-1.5"
+                className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-medium hover:underline"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 {user.website.replace(/^https?:\/\//, '')}
               </a>
             )}
             {/* Official Jhalak Reels Verified Creator Badge */}
-            <div className="mt-2.5 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-gradient-to-r from-blue-900/20 via-neutral-900/40 to-emerald-950/20 dark:from-blue-950/40 dark:via-neutral-900/60 dark:to-emerald-950/40 border border-blue-500/25 dark:border-blue-400/25 shadow-xs">
-              <JhalakLogo size={20} showGlow={false} />
-              <span className="text-xs font-bold text-neutral-800 dark:text-neutral-100">
-                Jhalak Reels Creator
-              </span>
-              <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold uppercase tracking-wider">
-                Made in India 🇮🇳
-              </span>
+            <div className="pt-1">
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-gradient-to-r from-blue-900/20 via-neutral-900/40 to-emerald-950/20 dark:from-blue-950/40 dark:via-neutral-900/60 dark:to-emerald-950/40 border border-blue-500/25 dark:border-blue-400/25 shadow-xs">
+                <JhalakLogo size={20} showGlow={false} />
+                <span className="text-xs font-bold text-neutral-800 dark:text-neutral-100">
+                  Jhalak Reels Creator
+                </span>
+                <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold uppercase tracking-wider">
+                  Made in India 🇮🇳
+                </span>
+              </div>
             </div>
           </div>
         </div>
       </div>
-
-      {/* Full-Width Profile Banner / Poster Slot (below Creator badge) */}
-      {(canManageOwnProfile || bannerUrl) && (
-        <div id="profile-banner-slot" className="mb-5">
-          <input
-            ref={bannerInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleBannerFileSelect}
-            className="hidden"
-          />
-          {bannerUrl ? (
-            <div className="relative w-full aspect-[3/1] sm:aspect-[16/5] max-h-[220px] rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-neutral-100 dark:bg-neutral-900 shadow-xs group">
-              <img
-                src={bannerUrl}
-                alt={`${user?.username || 'Creator'} profile banner`}
-                className="w-full h-full object-cover"
-              />
-              {canManageOwnProfile && (
-                <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-                  <button
-                    id="profile-banner-replace-btn"
-                    type="button"
-                    disabled={isUploadingBanner}
-                    onClick={() => bannerInputRef.current?.click()}
-                    className="px-2.5 py-1 rounded-full bg-black/70 hover:bg-black/85 backdrop-blur-md text-white text-[11px] font-semibold flex items-center gap-1 border border-white/20 cursor-pointer"
-                  >
-                    {isUploadingBanner ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Upload className="w-3 h-3" />
-                    )}
-                    <span>Replace</span>
-                  </button>
-                  <button
-                    id="profile-banner-remove-btn"
-                    type="button"
-                    onClick={handleRemoveBanner}
-                    aria-label="Remove banner"
-                    className="p-1.5 rounded-full bg-black/70 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/20 cursor-pointer transition"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <button
-              id="profile-banner-upload-btn"
-              type="button"
-              disabled={isUploadingBanner}
-              onClick={() => bannerInputRef.current?.click()}
-              className="w-full h-28 sm:h-36 rounded-2xl border border-dashed border-neutral-300 dark:border-neutral-700 bg-gradient-to-r from-neutral-50 via-neutral-100/70 to-neutral-50 dark:from-neutral-900/90 dark:via-neutral-900/50 dark:to-neutral-900/90 hover:border-rose-400/70 dark:hover:border-rose-500/60 flex flex-col items-center justify-center gap-1.5 text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200 transition cursor-pointer"
-            >
-              {isUploadingBanner ? (
-                <>
-                  <Loader2 className="w-5 h-5 animate-spin text-rose-500" />
-                  <span className="text-xs font-semibold">Uploading banner...</span>
-                </>
-              ) : (
-                <>
-                  <div className="w-9 h-9 rounded-xl bg-neutral-200/80 dark:bg-neutral-800 flex items-center justify-center">
-                    <ImageIcon className="w-4 h-4" />
-                  </div>
-                  <span className="text-xs font-semibold">Add Profile Banner / Poster</span>
-                  <span className="text-[10px] opacity-75">Tap to upload wide cover image (1500 × 500 px)</span>
-                </>
-              )}
-            </button>
-          )}
-          {bannerError && (
-            <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1.5 px-1">
-              {bannerError}
-            </p>
-          )}
-        </div>
-      )}
 
       {/* Mobile Stats Row */}
       <div className="flex sm:hidden items-center justify-around py-3 border-y border-neutral-200 dark:border-neutral-800 text-center text-sm mb-4">
