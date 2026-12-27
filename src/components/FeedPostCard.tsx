@@ -507,31 +507,25 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   };
 
   const handleMediaClick = (e: React.MouseEvent) => {
+    // Video/reel posts: tapping the video area immediately opens Reels viewer focused on this exact reel
+    if (post.mediaType === 'video') {
+      handleTriggerOpenReel(e);
+      return;
+    }
+
     const now = Date.now();
     const DOUBLE_TAP_DELAY = 240;
     const isDoubleTap = now - lastTapTimeRef.current < DOUBLE_TAP_DELAY;
     lastTapTimeRef.current = now;
 
     if (isDoubleTap) {
-      // Double tap triggered -> Like post & show heart animation
+      // Double tap triggered -> Like photo post & show heart animation
       if (!post.isLiked) {
         onToggleLike(post.id);
         recommendationEngine.recordLanguageInteraction(inferLanguage(post), 'like');
       }
       setShowHeartBurst(true);
       setTimeout(() => setShowHeartBurst(false), 800);
-
-      // If video was paused, resume it on like
-      if (post.mediaType === 'video' && videoRef.current && videoRef.current.paused) {
-        isUserPausedRef.current = false;
-        videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
-      }
-      return;
-    }
-
-    // Video posts: single tap toggles play/pause in feed smoothly
-    if (post.mediaType === 'video') {
-      handleTogglePlayPause(e);
       return;
     }
 
@@ -964,7 +958,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               )}
             </button>
 
-            {/* Persistent Center Play Icon when Paused - Tap to resume video in feed */}
+            {/* Persistent Center Play Icon when Paused - Tap to open Reel directly */}
             {!isPlaying && (
               <div
                 className="absolute inset-0 flex items-center justify-center pointer-events-none z-20"
@@ -972,10 +966,10 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                 <button
                   type="button"
                   onClick={(e) => {
-                    handleTogglePlayPause(e);
+                    handleTriggerOpenReel(e);
                   }}
-                  aria-label="Play video"
-                  title="Tap to Play Video"
+                  aria-label="Open reel"
+                  title="Tap to watch Reel"
                   className="w-14 h-14 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-white border border-white/20 shadow-xl transition-all hover:scale-110 active:scale-95 group pointer-events-auto cursor-pointer"
                 >
                   <Play className="w-7 h-7 fill-white ml-1 text-white group-hover:scale-105 transition" />
