@@ -29,7 +29,6 @@ import {
   Clapperboard,
   Trash2,
   RefreshCw,
-  ArrowLeft,
   Share2,
   Copy,
   Lock,
@@ -1802,20 +1801,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
             {/* Top Bar on Reel: Clean Full-Screen Header */}
             <div className="absolute top-0 inset-x-0 pt-3 sm:pt-4 px-3 sm:px-5 flex items-center justify-between z-30 text-white pointer-events-none">
               <div className="flex items-center gap-2.5 pointer-events-auto">
-                {onBack && (
-                  <button
-                    id={`reel-back-btn-${index}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onBack();
-                    }}
-                    className="min-w-[44px] min-h-[44px] -ml-1 rounded-full bg-black/40 hover:bg-black/70 backdrop-blur-md border border-white/20 text-white transition active:scale-95 cursor-pointer shadow-lg flex items-center justify-center"
-                    aria-label="Back to feed"
-                    title="Back to feed"
-                  >
-                    <ArrowLeft className="w-5 h-5 text-white" />
-                  </button>
-                )}
                 <div className="flex items-baseline gap-2">
                   <span className="font-brand-sans font-bold text-lg sm:text-xl drop-shadow-md tracking-tight whitespace-nowrap">
                     {t.reels}

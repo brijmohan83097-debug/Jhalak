@@ -85,6 +85,7 @@ import {
   subscribeToConversations as subscribeToFirestoreConversations,
   sendMessage as sendFirestoreMessage,
 } from './services/supabaseService';
+import { SUPABASE_AUTH_STORAGE_KEY } from './lib/supabase';
 const testConnection = async () => (await verifySupabaseConfig()).databaseConnected;
 import { ADMIN_EMAIL, isSuperAdmin } from './constants/admin';
 import { isPostOwnedByUser, isSameUserProfile } from './utils/ownership';
@@ -176,10 +177,22 @@ export default function App() {
   );
   latestTabRef.current = currentTab;
 
+  // Check if a persisted Supabase session token exists so logged-in users never see the Sign-In screen again on reopen/back
+  const hasPersistedSupabaseSession = (): boolean => {
+    try {
+      const raw = localStorage.getItem(SUPABASE_AUTH_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed?.access_token || parsed?.refresh_token);
+    } catch {
+      return false;
+    }
+  };
+
   // Google Authentication State
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     const saved = localStorage.getItem('jhalak_auth_state');
-    return saved !== null ? saved === 'true' : false;
+    return saved === 'true' || hasPersistedSupabaseSession();
   });
 
   const [isGuestMode, setIsGuestMode] = useState<boolean>(false);
@@ -1208,6 +1221,12 @@ export default function App() {
         }
       } else {
         lastHydratedUid = null;
+        if (!hasPendingOAuthCallback() && !hasPersistedSupabaseSession() && !auth.currentUser) {
+          setIsAuthenticated(false);
+          try {
+            safeSetItem('jhalak_auth_state', 'false');
+          } catch {}
+        }
         setIsAuthHydrating(false);
       }
     });
@@ -3987,6 +4006,7 @@ export default function App() {
       localStorage.removeItem('ig_current_user_id');
       localStorage.removeItem('ig_current_user');
       localStorage.removeItem('ig_followed_users');
+      localStorage.removeItem(SUPABASE_AUTH_STORAGE_KEY);
       safeSetItem('jhalak_auth_state', 'false');
       safeSetItem('jhalak_guest_mode', 'false');
     } catch {

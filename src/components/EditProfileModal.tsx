@@ -145,31 +145,16 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({
                   {t.profilePhoto}
                 </span>
                 <p className="text-[11px] text-neutral-500 mb-2">
-                  Upload an image from your device or paste a URL below
+                  Upload a photo from your device
                 </p>
                 <button
                   type="button"
                   onClick={() => document.getElementById('avatar-file-upload')?.click()}
-                  className="px-3 py-1.5 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-900 dark:text-white rounded-lg text-xs font-semibold transition"
+                  className="px-3 py-1.5 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-900 dark:text-white rounded-lg text-xs font-semibold transition cursor-pointer"
                 >
                   Choose File
                 </button>
               </div>
-            </div>
-
-            {/* Avatar URL input */}
-            <div className="mt-3 pt-3 border-t border-neutral-200/60 dark:border-neutral-700/60">
-              <label className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 block mb-1">
-                {t.photoUrl}
-              </label>
-              <input
-                id="edit-avatar-url"
-                type="text"
-                value={avatar}
-                onChange={(e) => setAvatar(e.target.value)}
-                placeholder="https://images.unsplash.com/..."
-                className="w-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg px-3 py-1.5 text-xs text-neutral-900 dark:text-white focus:outline-none focus:border-sky-500 font-mono"
-              />
             </div>
           </div>
 
