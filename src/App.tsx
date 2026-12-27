@@ -10,6 +10,7 @@ import { AdMobBannerAd } from './components/AdMobBannerAd';
 import { AdMobNativeFeedAd } from './components/AdMobNativeFeedAd';
 import { adMobService, ADMOB_CONFIG } from './services/adMobService';
 import { StoryViewerModal } from './components/StoryViewerModal';
+import { StoriesBar } from './components/StoriesBar';
 import { CameraModal } from './components/CameraModal';
 import { PhotoToReelModal } from './components/PhotoToReelModal';
 import { ExploreView } from './components/ExploreView';
@@ -4682,6 +4683,14 @@ export default function App() {
                 id="home-feed-column"
                 className={`w-full ${isMobileLayout ? 'max-w-[100vw]' : 'max-w-[470px] sm:max-w-[540px]'} shrink-0 flex flex-col overflow-x-clip`}
               >
+                {/* Instagram-style Stories Strip */}
+                <StoriesBar
+                  stories={stories}
+                  currentUser={currentUser}
+                  onOpenStory={(idx) => setActiveStoryIndex(idx)}
+                  onAddStory={handleAddStory}
+                />
+
                 {/* Posts Feed */}
                 <div className="space-y-2">
                   {sortedFeedPosts.length === 0 ? (

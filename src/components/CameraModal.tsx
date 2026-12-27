@@ -49,6 +49,13 @@ import {
   ChevronDown,
   Headphones,
   ShieldCheck,
+  Bookmark,
+  Search,
+  FlipHorizontal,
+  ZoomIn,
+  Copy,
+  Aperture,
+  Ban,
 } from 'lucide-react';
 import { User, Post, Reel, ContentCategory } from '../types';
 import {
@@ -90,32 +97,45 @@ export type FilterId =
   | 'bw_high_contrast'
   | 'party_sparkle'
   | 'vignette_moody'
+  | 'mirror_flip'
+  | 'clone_split'
+  | 'fisheye_lens'
+  | 'zoom_punch'
+  | 'vivid_hdr'
   | 'smooth_beauty_glow'
   | 'soft_dreamy_blur'
   | 'rosy_blush'
   | 'sun_kissed_bronze'
   | 'pearl_radiance';
 
+export type EffectMode = 'filter' | 'mirror' | 'clone' | 'fisheye' | 'zoom';
+export type EffectCategory = 'trending' | 'reels' | 'appearance';
+
 export interface FilterPreset {
   id: FilterId;
   name: string;
-  category: 'trending' | 'appearance';
+  category: EffectCategory;
   tag: string;
   cssClass: string;
   canvasFilter: string;
   bubbleClass: string;
+  effectMode?: EffectMode;
+  previewScale?: number;
 }
+
+const SAVED_EFFECTS_STORAGE_KEY = 'jhalak_saved_effects';
 
 export const FILTER_PRESETS: FilterPreset[] = [
   // Trending Category Filters
   {
     id: 'normal',
-    name: 'Normal',
+    name: 'No Effect',
     category: 'trending',
     tag: 'Original',
     cssClass: '',
     canvasFilter: 'none',
     bubbleClass: 'bg-neutral-800/90 border border-white/30',
+    effectMode: 'filter',
   },
   {
     id: 'cinematic_warm',
@@ -125,6 +145,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'sepia-[0.38] saturate-[1.4] contrast-[1.12] brightness-[1.02] hue-rotate-[-4deg]',
     canvasFilter: 'sepia(0.38) saturate(1.4) contrast(1.12) brightness(1.02) hue-rotate(-4deg)',
     bubbleClass: 'bg-gradient-to-tr from-amber-700 via-orange-500 to-yellow-400',
+    effectMode: 'filter',
   },
   {
     id: 'cyberpunk_neon',
@@ -134,6 +155,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'saturate-[1.85] contrast-[1.28] hue-rotate-[315deg] brightness-[1.12]',
     canvasFilter: 'saturate(1.85) contrast(1.28) hue-rotate(315deg) brightness(1.12)',
     bubbleClass: 'bg-gradient-to-tr from-fuchsia-600 via-purple-600 to-cyan-400',
+    effectMode: 'filter',
   },
   {
     id: 'retro_vhs_tape',
@@ -143,6 +165,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'contrast-[1.25] saturate-[0.85] sepia-[0.25] brightness-[0.98]',
     canvasFilter: 'contrast(1.25) saturate(0.85) sepia(0.25) brightness(0.98)',
     bubbleClass: 'bg-gradient-to-tr from-cyan-700 via-stone-600 to-amber-600',
+    effectMode: 'filter',
   },
   {
     id: 'golden_hour',
@@ -152,6 +175,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'sepia-[0.45] saturate-[1.5] contrast-[1.1] brightness-[1.06] hue-rotate-[8deg]',
     canvasFilter: 'sepia(0.45) saturate(1.5) contrast(1.1) brightness(1.06) hue-rotate(8deg)',
     bubbleClass: 'bg-gradient-to-tr from-amber-500 via-yellow-400 to-orange-400',
+    effectMode: 'filter',
   },
   {
     id: 'bw_high_contrast',
@@ -161,6 +185,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'grayscale contrast-[1.55] brightness-[0.92]',
     canvasFilter: 'grayscale(1) contrast(1.55) brightness(0.92)',
     bubbleClass: 'bg-gradient-to-tr from-black via-neutral-700 to-white',
+    effectMode: 'filter',
   },
   {
     id: 'party_sparkle',
@@ -170,6 +195,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'brightness-[1.15] contrast-[1.2] saturate-[1.4] hue-rotate-[15deg]',
     canvasFilter: 'brightness(1.15) contrast(1.2) saturate(1.4) hue-rotate(15deg)',
     bubbleClass: 'bg-gradient-to-tr from-yellow-300 via-rose-500 to-indigo-500',
+    effectMode: 'filter',
   },
   {
     id: 'vignette_moody',
@@ -179,6 +205,60 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'contrast-[1.3] brightness-[0.88] saturate-[0.9] sepia-[0.15]',
     canvasFilter: 'contrast(1.3) brightness(0.88) saturate(0.9) sepia(0.15)',
     bubbleClass: 'bg-gradient-to-tr from-neutral-950 via-stone-800 to-amber-900',
+    effectMode: 'filter',
+  },
+  // Reels Special & Lens Effects Category
+  {
+    id: 'mirror_flip',
+    name: 'Mirror',
+    category: 'reels',
+    tag: 'Symmetry',
+    cssClass: '',
+    canvasFilter: 'none',
+    bubbleClass: 'bg-gradient-to-tr from-sky-500 via-indigo-500 to-purple-500',
+    effectMode: 'mirror',
+  },
+  {
+    id: 'clone_split',
+    name: 'Clone 2x',
+    category: 'reels',
+    tag: 'Split Frame',
+    cssClass: '',
+    canvasFilter: 'none',
+    bubbleClass: 'bg-gradient-to-tr from-rose-500 via-fuchsia-500 to-violet-600',
+    effectMode: 'clone',
+  },
+  {
+    id: 'fisheye_lens',
+    name: 'Fisheye',
+    category: 'reels',
+    tag: 'Wide Lens',
+    cssClass: 'contrast-[1.12] saturate-[1.18]',
+    canvasFilter: 'contrast(1.12) saturate(1.18)',
+    bubbleClass: 'bg-gradient-to-tr from-teal-500 via-cyan-500 to-blue-600',
+    effectMode: 'fisheye',
+    previewScale: 1.18,
+  },
+  {
+    id: 'zoom_punch',
+    name: 'Zoom',
+    category: 'reels',
+    tag: '1.32x Punch',
+    cssClass: 'contrast-[1.06] saturate-[1.12]',
+    canvasFilter: 'contrast(1.06) saturate(1.12)',
+    bubbleClass: 'bg-gradient-to-tr from-orange-500 via-amber-500 to-rose-500',
+    effectMode: 'zoom',
+    previewScale: 1.32,
+  },
+  {
+    id: 'vivid_hdr',
+    name: 'Vivid HDR',
+    category: 'reels',
+    tag: 'HDR Pop',
+    cssClass: 'contrast-[1.22] saturate-[1.52] brightness-[1.06]',
+    canvasFilter: 'contrast(1.22) saturate(1.52) brightness(1.06)',
+    bubbleClass: 'bg-gradient-to-tr from-emerald-400 via-amber-400 to-rose-500',
+    effectMode: 'filter',
   },
   // Appearance / Face & Glow Category
   {
@@ -189,6 +269,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'brightness-[1.08] contrast-[1.03] saturate-[1.18]',
     canvasFilter: 'brightness(1.08) contrast(1.03) saturate(1.18)',
     bubbleClass: 'bg-gradient-to-tr from-pink-400 via-rose-300 to-amber-200',
+    effectMode: 'filter',
   },
   {
     id: 'soft_dreamy_blur',
@@ -198,6 +279,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'brightness-[1.12] contrast-[0.96] saturate-[1.22]',
     canvasFilter: 'brightness(1.12) contrast(0.96) saturate(1.22)',
     bubbleClass: 'bg-gradient-to-tr from-purple-300 via-pink-300 to-sky-200',
+    effectMode: 'filter',
   },
   {
     id: 'rosy_blush',
@@ -207,6 +289,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'saturate-[1.32] brightness-[1.06] contrast-[1.04] hue-rotate-[-6deg]',
     canvasFilter: 'saturate(1.32) brightness(1.06) contrast(1.04) hue-rotate(-6deg)',
     bubbleClass: 'bg-gradient-to-tr from-rose-500 via-pink-400 to-red-300',
+    effectMode: 'filter',
   },
   {
     id: 'sun_kissed_bronze',
@@ -216,6 +299,7 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'sepia-[0.28] saturate-[1.38] brightness-[1.05] contrast-[1.08]',
     canvasFilter: 'sepia(0.28) saturate(1.38) brightness(1.05) contrast(1.08)',
     bubbleClass: 'bg-gradient-to-tr from-amber-600 via-orange-400 to-yellow-300',
+    effectMode: 'filter',
   },
   {
     id: 'pearl_radiance',
@@ -225,8 +309,162 @@ export const FILTER_PRESETS: FilterPreset[] = [
     cssClass: 'brightness-[1.14] contrast-[1.06] saturate-[1.08]',
     canvasFilter: 'brightness(1.14) contrast(1.06) saturate(1.08)',
     bubbleClass: 'bg-gradient-to-tr from-sky-200 via-white to-pink-200',
+    effectMode: 'filter',
   },
 ];
+
+function renderPresetIcon(preset: FilterPreset, className: string) {
+  if (preset.id === 'normal') return <Ban className={className} />;
+  if (preset.effectMode === 'mirror') return <FlipHorizontal className={className} />;
+  if (preset.effectMode === 'clone') return <Copy className={className} />;
+  if (preset.effectMode === 'fisheye') return <Aperture className={className} />;
+  if (preset.effectMode === 'zoom') return <ZoomIn className={className} />;
+  return <Sparkles className={className} />;
+}
+
+/**
+ * Safely draws a video frame onto a 2D canvas with the active effect preset.
+ * Falls back cleanly to a normal frame if ctx.filter or a transform fails on a device.
+ */
+function renderPresetFrameToCanvas(
+  ctx: CanvasRenderingContext2D,
+  vid: HTMLVideoElement,
+  targetWidth: number,
+  targetHeight: number,
+  isFrontCamera: boolean,
+  preset: FilterPreset
+): boolean {
+  const curW = vid.videoWidth;
+  const curH = vid.videoHeight;
+  if (!curW || !curH || targetWidth <= 0 || targetHeight <= 0) return false;
+
+  const targetRatio = targetWidth / targetHeight;
+  const videoRatio = curW / curH;
+  let sWidth = curW;
+  let sHeight = curH;
+  let sx = 0;
+  let sy = 0;
+  if (videoRatio > targetRatio) {
+    sHeight = curH;
+    sWidth = curH * targetRatio;
+    sx = (curW - sWidth) / 2;
+  } else {
+    sWidth = curW;
+    sHeight = curW / targetRatio;
+    sy = (curH - sHeight) / 2;
+  }
+
+  let filterApplied = true;
+  ctx.save();
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (preset.canvasFilter && preset.canvasFilter !== 'none') {
+      try {
+        ctx.filter = preset.canvasFilter;
+        if (ctx.filter === 'none') {
+          filterApplied = false;
+        }
+      } catch {
+        ctx.filter = 'none';
+        filterApplied = false;
+      }
+    } else {
+      ctx.filter = 'none';
+    }
+
+    const mode: EffectMode = preset.effectMode || 'filter';
+
+    if (mode === 'mirror') {
+      const halfDstW = targetWidth / 2;
+      const halfSrcW = sWidth / 2;
+      const srcStartX = isFrontCamera ? sx + halfSrcW : sx;
+      // Left half
+      ctx.save();
+      if (isFrontCamera) {
+        ctx.translate(halfDstW, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(vid, srcStartX, sy, halfSrcW, sHeight, 0, 0, halfDstW, targetHeight);
+      ctx.restore();
+      // Right half (mirrored copy of left half)
+      ctx.save();
+      ctx.translate(targetWidth, 0);
+      ctx.scale(-1, 1);
+      if (isFrontCamera) {
+        ctx.translate(halfDstW, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(vid, srcStartX, sy, halfSrcW, sHeight, 0, 0, halfDstW, targetHeight);
+      ctx.restore();
+    } else if (mode === 'clone') {
+      const halfDstW = targetWidth / 2;
+      for (let i = 0; i < 2; i++) {
+        ctx.save();
+        const destX = i * halfDstW;
+        ctx.beginPath();
+        ctx.rect(destX, 0, halfDstW, targetHeight);
+        ctx.clip();
+        if (isFrontCamera) {
+          ctx.translate(destX + halfDstW, 0);
+          ctx.scale(-1, 1);
+          ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, halfDstW, targetHeight);
+        } else {
+          ctx.drawImage(vid, sx, sy, sWidth, sHeight, destX, 0, halfDstW, targetHeight);
+        }
+        ctx.restore();
+      }
+      // Subtle center divider line
+      ctx.filter = 'none';
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fillRect(halfDstW - 1, 0, 2, targetHeight);
+    } else if (mode === 'zoom' || mode === 'fisheye') {
+      const zoomFactor = preset.previewScale || (mode === 'fisheye' ? 1.18 : 1.32);
+      const zW = sWidth / zoomFactor;
+      const zH = sHeight / zoomFactor;
+      const zX = sx + (sWidth - zW) / 2;
+      const zY = sy + (sHeight - zH) / 2;
+      if (isFrontCamera) {
+        ctx.translate(targetWidth, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(vid, zX, zY, zW, zH, 0, 0, targetWidth, targetHeight);
+
+      if (mode === 'fisheye') {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.filter = 'none';
+        const cx = targetWidth / 2;
+        const cy = targetHeight / 2;
+        const maxR = Math.hypot(cx, cy);
+        const vig = ctx.createRadialGradient(cx, cy, maxR * 0.42, cx, cy, maxR);
+        vig.addColorStop(0, 'rgba(0,0,0,0)');
+        vig.addColorStop(0.75, 'rgba(0,0,0,0.22)');
+        vig.addColorStop(1, 'rgba(0,0,0,0.72)');
+        ctx.fillStyle = vig;
+        ctx.fillRect(0, 0, targetWidth, targetHeight);
+      }
+    } else {
+      if (isFrontCamera) {
+        ctx.translate(targetWidth, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, targetWidth, targetHeight);
+    }
+  } catch {
+    filterApplied = false;
+    try {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.filter = 'none';
+      if (isFrontCamera) {
+        ctx.translate(targetWidth, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, targetWidth, targetHeight);
+    } catch {}
+  } finally {
+    ctx.restore();
+  }
+  return filterApplied;
+}
 
 export interface TextOverlay {
   id: string;
@@ -436,11 +674,54 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   // Filter effect selection & Instagram Effects Drawer
   const [selectedFilter, setSelectedFilter] = useState<FilterId>('normal');
   const [isEffectsDrawerOpen, setIsEffectsDrawerOpen] = useState(false);
-  const [effectsTab, setEffectsTab] = useState<'trending' | 'appearance'>('trending');
+  const [effectsTab, setEffectsTab] = useState<'trending' | 'reels' | 'appearance' | 'saved'>('trending');
+  const [effectsSearchQuery, setEffectsSearchQuery] = useState('');
+  const [savedEffectIds, setSavedEffectIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(SAVED_EFFECTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((id) => typeof id === 'string');
+      }
+    } catch {}
+    return [];
+  });
+  const [effectFallbackNotice, setEffectFallbackNotice] = useState<string | null>(null);
+  const [bakedFilterId, setBakedFilterId] = useState<FilterId>('normal');
+  const liveEffectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeFilterPreset = useMemo(
     () => FILTER_PRESETS.find((f) => f.id === selectedFilter) || FILTER_PRESETS[0],
     [selectedFilter]
   );
+  const shouldApplyEditorOverlay = selectedFilter !== bakedFilterId;
+
+  const toggleSaveEffect = useCallback((effectId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSavedEffectIds((prev) => {
+      const exists = prev.includes(effectId);
+      const next = exists ? prev.filter((id) => id !== effectId) : [...prev, effectId];
+      try {
+        localStorage.setItem(SAVED_EFFECTS_STORAGE_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const displayedEffects = useMemo(() => {
+    const q = effectsSearchQuery.trim().toLowerCase();
+    if (q) {
+      return FILTER_PRESETS.filter(
+        (f) =>
+          f.name.toLowerCase().includes(q) ||
+          f.tag.toLowerCase().includes(q) ||
+          f.category.toLowerCase().includes(q)
+      );
+    }
+    if (effectsTab === 'saved') {
+      return FILTER_PRESETS.filter((f) => savedEffectIds.includes(f.id));
+    }
+    return FILTER_PRESETS.filter((f) => f.category === effectsTab);
+  }, [effectsSearchQuery, effectsTab, savedEffectIds]);
 
   // Audio state
   const resolveTrackFromInitialAudio = useCallback(
@@ -595,8 +876,10 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [videoCurrentTime, setVideoCurrentTime] = useState<number>(0);
   const [trimStart, setTrimStart] = useState<number>(0);
   const [trimEnd, setTrimEnd] = useState<number>(15);
+  const [editorVideoVolume, setEditorVideoVolume] = useState<number>(1.0);
+  const [editorMusicVolume, setEditorMusicVolume] = useState<number>(0.85);
   const [activeEditorDrawer, setActiveEditorDrawer] = useState<
-    'none' | 'filters' | 'trim' | 'speed' | 'text' | 'stickers'
+    'none' | 'filters' | 'trim' | 'speed' | 'audio' | 'text' | 'stickers'
   >('none');
 
   // Text Overlays
@@ -1830,37 +2113,16 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         ctx.fillRect(0, 0, targetWidth, targetHeight);
 
         if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
-          if (cameraSize === 'free') {
-            if (isFrontCamera) {
-              ctx.translate(canvas.width, 0);
-              ctx.scale(-1, 1);
-            }
-            ctx.filter = activeFilterPreset.canvasFilter;
-            ctx.drawImage(vid, 0, 0, targetWidth, targetHeight);
-          } else {
-            const targetRatio = targetWidth / targetHeight;
-            const currentRatio = vWidth / vHeight;
-
-            let sWidth = vWidth;
-            let sHeight = vHeight;
-            let sx = 0;
-            let sy = 0;
-
-            if (currentRatio > targetRatio) {
-              sWidth = vHeight * targetRatio;
-              sx = (vWidth - sWidth) / 2;
-            } else {
-              sHeight = vWidth / targetRatio;
-              sy = (vHeight - sHeight) / 2;
-            }
-
-            if (isFrontCamera) {
-              ctx.translate(canvas.width, 0);
-              ctx.scale(-1, 1);
-            }
-
-            ctx.filter = activeFilterPreset.canvasFilter;
-            ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, targetWidth, targetHeight);
+          const ok = renderPresetFrameToCanvas(
+            ctx,
+            vid,
+            targetWidth,
+            targetHeight,
+            isFrontCamera,
+            activeFilterPreset
+          );
+          if (!ok && activeFilterPreset.canvasFilter !== 'none') {
+            setEffectFallbackNotice('Device filter fallback active — photo safely saved.');
           }
         } else {
           // Dynamic camera backdrop fallback if camera hardware frame not yet available
@@ -1892,6 +2154,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           0.88
         );
 
+        setBakedFilterId(vid && vid.videoWidth > 0 && vid.videoHeight > 0 ? selectedFilter : 'normal');
         setEditorView('edit');
       }
     } catch (err) {
@@ -2162,50 +2425,26 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             recordingStream = new MediaStream(combinedTracks);
             usingCanvasPipeline = true;
 
-            if (isFrontCamera) {
-              ctx.setTransform(-1, 0, 0, 1, targetWidth, 0);
-            } else {
-              ctx.setTransform(1, 0, 0, 1, 0, 0);
-            }
-            ctx.filter = activeFilterPreset?.canvasFilter || 'none';
-
-            let cachedW = 0;
-            let cachedH = 0;
-            let sx = 0;
-            let sy = 0;
-            let sWidth = targetWidth;
-            let sHeight = targetHeight;
-            const targetRatio = targetWidth / targetHeight;
-
             isCanvasRecordingRef.current = true;
             let lastDrawTime = 0;
             const MIN_FRAME_INTERVAL_MS = 22;
+            let fallbackWarned = false;
 
             const drawCanvasFrame = () => {
               if (!isCanvasRecordingRef.current || !vid) return;
               try {
-                const curW = vid.videoWidth;
-                const curH = vid.videoHeight;
-                if (!curW || !curH) return;
-
-                if (curW !== cachedW || curH !== cachedH) {
-                  cachedW = curW;
-                  cachedH = curH;
-                  const videoRatio = curW / curH;
-                  if (videoRatio > targetRatio) {
-                    sHeight = curH;
-                    sWidth = curH * targetRatio;
-                    sx = (curW - sWidth) / 2;
-                    sy = 0;
-                  } else {
-                    sWidth = curW;
-                    sHeight = curW / targetRatio;
-                    sx = 0;
-                    sy = (curH - sHeight) / 2;
-                  }
+                const ok = renderPresetFrameToCanvas(
+                  ctx,
+                  vid,
+                  targetWidth,
+                  targetHeight,
+                  isFrontCamera,
+                  activeFilterPreset
+                );
+                if (!ok && !fallbackWarned && activeFilterPreset.canvasFilter !== 'none') {
+                  fallbackWarned = true;
+                  setEffectFallbackNotice('Device safe fallback active for selected filter.');
                 }
-
-                ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, targetWidth, targetHeight);
                 if (useManualRequestFrame && vTrack?.requestFrame) {
                   vTrack.requestFrame();
                 }
@@ -2326,6 +2565,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
         const videoUrl = URL.createObjectURL(blob);
         resetPublishRights();
+        setBakedFilterId(usingCanvasPipeline ? selectedFilter : 'normal');
         setRecordedVideoBlob(blob);
         setRecordedVideoUrl(videoUrl);
         setEditorView('edit');
@@ -2377,25 +2617,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       canvas.height = tHeight;
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        if (isFrontCamera) {
-          ctx.translate(canvas.width, 0);
-          ctx.scale(-1, 1);
-        }
-        ctx.filter = activeFilterPreset.canvasFilter;
-        const targetRatio = canvas.width / canvas.height;
-        const currentRatio = vWidth / vHeight;
-        let sWidth = vWidth;
-        let sHeight = vHeight;
-        let sx = 0;
-        let sy = 0;
-        if (currentRatio > targetRatio) {
-          sWidth = vHeight * targetRatio;
-          sx = (vWidth - sWidth) / 2;
-        } else if (currentRatio < targetRatio) {
-          sHeight = vWidth / targetRatio;
-          sy = (vHeight - sHeight) / 2;
-        }
-        ctx.drawImage(vid, sx, sy, sWidth, sHeight, 0, 0, canvas.width, canvas.height);
+        renderPresetFrameToCanvas(
+          ctx,
+          vid,
+          canvas.width,
+          canvas.height,
+          isFrontCamera,
+          activeFilterPreset
+        );
         const thumb = canvas.toDataURL('image/jpeg', 0.85);
         setVideoThumbnail(thumb);
       }
@@ -2403,6 +2632,63 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       // ignore
     }
   };
+
+  // Real-time lightweight canvas preview overlay for Mirror & Clone spatial effects
+  useEffect(() => {
+    const mode = activeFilterPreset.effectMode || 'filter';
+    if (isEditing || (mode !== 'mirror' && mode !== 'clone')) {
+      return;
+    }
+    let rafId = 0;
+    let active = true;
+    const drawLiveOverlay = () => {
+      if (!active) return;
+      const vid = videoLiveRef.current;
+      const cvs = liveEffectCanvasRef.current;
+      if (vid && cvs && vid.videoWidth > 0 && vid.videoHeight > 0) {
+        const rect = cvs.getBoundingClientRect();
+        const w = Math.max(240, Math.min(540, Math.round(rect.width || 360)));
+        const h = Math.max(240, Math.min(960, Math.round(rect.height || 640)));
+        if (cvs.width !== w || cvs.height !== h) {
+          cvs.width = w;
+          cvs.height = h;
+        }
+        const ctx = cvs.getContext('2d');
+        if (ctx) {
+          try {
+            renderPresetFrameToCanvas(ctx, vid, w, h, isFrontCamera, activeFilterPreset);
+          } catch {
+            setEffectFallbackNotice('Live preview fallback active — effect will still apply safely.');
+            active = false;
+            return;
+          }
+        }
+      }
+      rafId = requestAnimationFrame(drawLiveOverlay);
+    };
+    rafId = requestAnimationFrame(drawLiveOverlay);
+    return () => {
+      active = false;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [activeFilterPreset, isEditing, isFrontCamera]);
+
+  // Keep editor video & backing audio volumes in sync
+  useEffect(() => {
+    if (videoEditorPreviewRef.current) {
+      try {
+        videoEditorPreviewRef.current.volume = Math.max(0, Math.min(1, editorVideoVolume));
+      } catch {}
+    }
+  }, [editorVideoVolume, recordedVideoUrl, editorView]);
+
+  useEffect(() => {
+    if (backingAudioRef.current) {
+      try {
+        backingAudioRef.current.volume = Math.max(0, Math.min(1, editorMusicVolume));
+      } catch {}
+    }
+  }, [editorMusicVolume]);
 
   const captureThumbnailRef = useRef(captureThumbnail);
   captureThumbnailRef.current = captureThumbnail;
@@ -2486,6 +2772,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     setCapturedPhotoUrl(null);
     setCapturedPhotoBlob(null);
     setVideoThumbnail(null);
+    setBakedFilterId('normal');
+    setEffectFallbackNotice(null);
     setTextOverlays([]);
     setStickerOverlays([]);
     setActiveEditorDrawer('none');
@@ -3252,7 +3540,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                     width: '100%',
                     height: '100%',
                     objectFit: frontObjectFit,
-                    transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
+                    transform: `${isFrontCamera ? 'scaleX(-1) ' : ''}scale(${activeFilterPreset.previewScale || 1}) translateZ(0)`,
                     willChange: isRecording ? 'transform' : 'auto',
                   }}
                   className={`w-full h-full ${frontObjectFit === 'contain' ? 'object-contain' : 'object-cover'} ${
@@ -3284,7 +3572,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                       width: '100%',
                       height: '100%',
                       objectFit: 'cover',
-                      transform: isFrontCamera ? 'scaleX(-1) translateZ(0)' : 'translateZ(0)',
+                      transform: `${isFrontCamera ? 'scaleX(-1) ' : ''}scale(${activeFilterPreset.previewScale || 1}) translateZ(0)`,
                       willChange: isRecording ? 'transform' : 'auto',
                     }}
                     className={`w-full h-full object-cover ${
@@ -3295,6 +3583,25 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   <div className="absolute inset-0 border-2 border-white/35 pointer-events-none shadow-[0_0_0_9999px_rgba(0,0,0,0.65)]" />
                 </div>
               </div>
+            )}
+
+            {/* Live spatial effect overlay for Mirror / Clone 2x */}
+            {(activeFilterPreset.effectMode === 'mirror' || activeFilterPreset.effectMode === 'clone') && (
+              <canvas
+                ref={liveEffectCanvasRef}
+                className="fixed inset-0 w-full h-full object-cover pointer-events-none z-[5]"
+              />
+            )}
+
+            {/* Fisheye lens radial vignette overlay */}
+            {activeFilterPreset.effectMode === 'fisheye' && (
+              <div
+                className="fixed inset-0 pointer-events-none z-[6]"
+                style={{
+                  background:
+                    'radial-gradient(circle at center, rgba(0,0,0,0) 44%, rgba(0,0,0,0.28) 76%, rgba(0,0,0,0.78) 100%)',
+                }}
+              />
             )}
           </div>
 
@@ -3529,9 +3836,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             </div>
           )}
 
-          {/* EFFECTS DRAWER (Live Filters: Trending & Appearance) */}
+          {/* EFFECTS DRAWER (Search, Saved, Trending, Reels & Appearance Effects) */}
           {isEffectsDrawerOpen && (
-            <div className="fixed inset-x-0 bottom-0 z-40 bg-neutral-950/95 backdrop-blur-2xl border-t border-white/15 rounded-t-3xl pt-3 pb-safe pb-6 px-4 shadow-[0_-15px_35px_rgba(0,0,0,0.85)] pointer-events-auto animate-in slide-in-from-bottom duration-300 max-h-[65vh] flex flex-col">
+            <div
+              id="camera-effects-drawer"
+              className="fixed inset-x-0 bottom-0 z-40 bg-neutral-950/95 backdrop-blur-2xl border-t border-white/15 rounded-t-3xl pt-3 pb-safe pb-6 px-4 shadow-[0_-15px_35px_rgba(0,0,0,0.85)] pointer-events-auto animate-in slide-in-from-bottom duration-300 max-h-[70vh] flex flex-col"
+            >
               {/* Drawer Handle */}
               <div className="w-12 h-1 bg-white/25 rounded-full mx-auto mb-3" />
 
@@ -3546,7 +3856,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                       <span>Effects</span>
                     </h3>
                     <p className="text-[11px] text-white/60">
-                      Live Effect: <span className="text-rose-400 font-bold">{activeFilterPreset.name}</span>
+                      Active: <span className="text-rose-400 font-bold">{activeFilterPreset.name}</span>
                     </p>
                   </div>
                 </div>
@@ -3555,9 +3865,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   {selectedFilter !== 'normal' && (
                     <button
                       type="button"
+                      id="effects-reset-btn"
                       onClick={() => {
                         setSelectedFilter('normal');
-                        if (onShowToast) onShowToast('Reset to Normal effect');
+                        setEffectFallbackNotice(null);
+                        if (onShowToast) onShowToast('Effect removed');
                       }}
                       className="px-3 py-1 rounded-full bg-white/10 hover:bg-white/20 text-white/80 text-xs font-semibold transition cursor-pointer"
                     >
@@ -3575,94 +3887,189 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 </div>
               </div>
 
-              {/* Category Switcher Tabs: Trending | Appearance */}
-              <div className="flex items-center gap-2 py-3 shrink-0">
-                <button
-                  type="button"
-                  id="effects-tab-trending-btn"
-                  onClick={() => setEffectsTab('trending')}
-                  className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
-                    effectsTab === 'trending'
-                      ? 'bg-gradient-to-r from-amber-500 to-rose-500 text-white shadow-lg shadow-rose-500/25 ring-1 ring-white/30'
-                      : 'bg-neutral-900/90 text-neutral-400 hover:text-white border border-white/10'
-                  }`}
-                >
-                  <span>🔥 Trending</span>
-                  <span className="text-[10px] opacity-75">
-                    ({FILTER_PRESETS.filter((f) => f.category === 'trending').length})
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  id="effects-tab-appearance-btn"
-                  onClick={() => setEffectsTab('appearance')}
-                  className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
-                    effectsTab === 'appearance'
-                      ? 'bg-gradient-to-r from-rose-500 to-purple-600 text-white shadow-lg shadow-purple-500/25 ring-1 ring-white/30'
-                      : 'bg-neutral-900/90 text-neutral-400 hover:text-white border border-white/10'
-                  }`}
-                >
-                  <span>✨ Appearance & Glow</span>
-                  <span className="text-[10px] opacity-75">
-                    ({FILTER_PRESETS.filter((f) => f.category === 'appearance').length})
-                  </span>
-                </button>
+              {/* Search Bar */}
+              <div className="relative pt-3 shrink-0">
+                <Search className="w-4 h-4 text-white/45 absolute left-3 top-[22px] pointer-events-none" />
+                <input
+                  id="effects-search-input"
+                  type="text"
+                  value={effectsSearchQuery}
+                  onChange={(e) => setEffectsSearchQuery(e.target.value)}
+                  placeholder="Search effects (Mirror, Fisheye, Zoom, HDR...)"
+                  className="w-full bg-neutral-900 border border-white/15 rounded-xl pl-9 pr-8 py-2 text-xs text-white placeholder-white/40 focus:outline-hidden focus:border-rose-500"
+                />
+                {effectsSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setEffectsSearchQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-[20px] p-0.5 rounded-full bg-white/10 text-white/70 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
 
-              {/* Filter Cards Grid */}
-              <div className="flex-1 overflow-y-auto pr-1 py-1 grid grid-cols-3 sm:grid-cols-4 gap-2.5">
-                {FILTER_PRESETS.filter((f) => f.category === effectsTab).map((filter) => {
-                  const isSelected = selectedFilter === filter.id;
-                  return (
-                    <button
-                      key={filter.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedFilter(filter.id);
-                        if (onShowToast) onShowToast(`${filter.name} effect applied ✨`);
-                      }}
-                      className={`relative p-2.5 rounded-2xl flex flex-col items-center gap-1.5 transition-all text-center cursor-pointer border ${
-                        isSelected
-                          ? 'bg-white/15 border-rose-400 ring-2 ring-rose-500/50 scale-[1.02] shadow-xl'
-                          : 'bg-neutral-900/70 border-white/10 hover:bg-white/10 hover:border-white/20'
-                      }`}
-                    >
-                      {/* Effect Icon Bubble */}
-                      <div
-                        className={`w-12 h-12 rounded-full flex items-center justify-center shadow-lg transition-transform ${
-                          isSelected ? 'scale-110 ring-2 ring-white ring-offset-2 ring-offset-neutral-950' : ''
-                        } ${filter.bubbleClass}`}
-                      >
-                        {isSelected ? (
-                          <Check className="w-5 h-5 text-white stroke-[3]" />
-                        ) : (
-                          <Sparkles className="w-4 h-4 text-white/80" />
-                        )}
-                      </div>
+              {/* Category Switcher Tabs: Trending | Reels | Appearance | Saved */}
+              {!effectsSearchQuery.trim() && (
+                <div className="flex items-center gap-1.5 py-2.5 overflow-x-auto no-scrollbar shrink-0">
+                  <button
+                    type="button"
+                    id="effects-tab-trending-btn"
+                    onClick={() => setEffectsTab('trending')}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition whitespace-nowrap flex items-center gap-1 cursor-pointer shrink-0 ${
+                      effectsTab === 'trending'
+                        ? 'bg-gradient-to-r from-amber-500 to-rose-500 text-white shadow-md ring-1 ring-white/25'
+                        : 'bg-neutral-900 text-neutral-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    <span>Trending</span>
+                  </button>
 
-                      {/* Filter Name */}
-                      <span
-                        className={`text-[11px] leading-tight font-bold line-clamp-1 ${
-                          isSelected ? 'text-white' : 'text-neutral-200'
-                        }`}
-                      >
-                        {filter.name}
-                      </span>
+                  <button
+                    type="button"
+                    id="effects-tab-reels-btn"
+                    onClick={() => setEffectsTab('reels')}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition whitespace-nowrap flex items-center gap-1 cursor-pointer shrink-0 ${
+                      effectsTab === 'reels'
+                        ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white shadow-md ring-1 ring-white/25'
+                        : 'bg-neutral-900 text-neutral-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    <span>Reels</span>
+                  </button>
 
-                      {/* Tag pill */}
-                      <span
-                        className={`text-[9px] px-1.5 py-0.5 rounded-full ${
-                          isSelected
-                            ? 'bg-rose-500/40 text-rose-200 font-bold'
-                            : 'bg-white/5 text-neutral-400'
-                        }`}
-                      >
-                        {filter.tag}
-                      </span>
-                    </button>
-                  );
-                })}
+                  <button
+                    type="button"
+                    id="effects-tab-appearance-btn"
+                    onClick={() => setEffectsTab('appearance')}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition whitespace-nowrap flex items-center gap-1 cursor-pointer shrink-0 ${
+                      effectsTab === 'appearance'
+                        ? 'bg-gradient-to-r from-rose-500 to-purple-600 text-white shadow-md ring-1 ring-white/25'
+                        : 'bg-neutral-900 text-neutral-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    <span>Appearance</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="effects-tab-saved-btn"
+                    onClick={() => setEffectsTab('saved')}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition whitespace-nowrap flex items-center gap-1 cursor-pointer shrink-0 ${
+                      effectsTab === 'saved'
+                        ? 'bg-gradient-to-r from-amber-400 to-pink-500 text-white shadow-md ring-1 ring-white/25'
+                        : 'bg-neutral-900 text-neutral-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    <Bookmark className={`w-3 h-3 ${effectsTab === 'saved' ? 'fill-white' : ''}`} />
+                    <span>Saved ({savedEffectIds.length})</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Safe Fallback Notice */}
+              {effectFallbackNotice && (
+                <div className="mb-2 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/30 text-amber-200 text-[11px] flex items-center gap-1.5 shrink-0">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{effectFallbackNotice}</span>
+                </div>
+              )}
+
+              {/* Effects Cards Grid */}
+              <div className="flex-1 overflow-y-auto pr-1 py-1">
+                {displayedEffects.length === 0 ? (
+                  <div className="py-10 text-center flex flex-col items-center justify-center gap-2 text-neutral-400">
+                    <Bookmark className="w-7 h-7 opacity-40" />
+                    <p className="text-xs font-medium">
+                      {effectsSearchQuery.trim()
+                        ? `No effects match "${effectsSearchQuery}"`
+                        : 'No saved effects yet. Tap the bookmark icon on any effect.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+                    {displayedEffects.map((filter) => {
+                      const isSelected = selectedFilter === filter.id;
+                      const isSaved = savedEffectIds.includes(filter.id);
+                      return (
+                        <div
+                          key={filter.id}
+                          role="button"
+                          tabIndex={0}
+                          id={`effect-card-${filter.id}`}
+                          onClick={() => {
+                            setSelectedFilter(filter.id);
+                            setEffectFallbackNotice(null);
+                            if (onShowToast) onShowToast(`${filter.name} applied`);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedFilter(filter.id);
+                              setEffectFallbackNotice(null);
+                              if (onShowToast) onShowToast(`${filter.name} applied`);
+                            }
+                          }}
+                          className={`relative p-2.5 rounded-2xl flex flex-col items-center gap-1.5 transition-all text-center cursor-pointer border ${
+                            isSelected
+                              ? 'bg-white/15 border-rose-400 ring-2 ring-rose-500/50 scale-[1.02] shadow-xl'
+                              : 'bg-neutral-900/70 border-white/10 hover:bg-white/10 hover:border-white/20'
+                          }`}
+                        >
+                          {/* Bookmark / Save toggle (proper sibling button) */}
+                          {filter.id !== 'normal' && (
+                            <button
+                              type="button"
+                              onClick={(e) => toggleSaveEffect(filter.id, e)}
+                              aria-label={isSaved ? 'Remove from saved' : 'Save effect'}
+                              className={`absolute top-1.5 right-1.5 p-1 rounded-full transition cursor-pointer ${
+                                isSaved
+                                  ? 'bg-amber-500/25 text-amber-300'
+                                  : 'bg-black/40 text-white/50 hover:text-white'
+                              }`}
+                            >
+                              <Bookmark className={`w-3 h-3 ${isSaved ? 'fill-amber-300' : ''}`} />
+                            </button>
+                          )}
+
+                          {/* Effect Icon Bubble */}
+                          <div
+                            className={`w-12 h-12 rounded-full flex items-center justify-center shadow-lg transition-transform ${
+                              isSelected ? 'scale-110 ring-2 ring-white ring-offset-2 ring-offset-neutral-950' : ''
+                            } ${filter.bubbleClass}`}
+                          >
+                            {isSelected ? (
+                              <Check className="w-5 h-5 text-white stroke-[3]" />
+                            ) : (
+                              renderPresetIcon(filter, 'w-5 h-5 text-white/90')
+                            )}
+                          </div>
+
+                          {/* Filter Name */}
+                          <span
+                            className={`text-[11px] leading-tight font-bold line-clamp-1 ${
+                              isSelected ? 'text-white' : 'text-neutral-200'
+                            }`}
+                          >
+                            {filter.name}
+                          </span>
+
+                          {/* Tag label */}
+                          <span
+                            className={`text-[9px] px-1.5 py-0.5 rounded-full ${
+                              isSelected
+                                ? 'bg-rose-500/40 text-rose-200 font-bold'
+                                : 'bg-white/5 text-neutral-400'
+                            }`}
+                          >
+                            {filter.tag}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -3867,6 +4274,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 onPlay={() => setEditorPlaying(true)}
                 onPause={() => setEditorPlaying(false)}
                 onTimeUpdate={handleEditorVideoTimeUpdate}
+                style={{
+                  transform: `scale(${shouldApplyEditorOverlay ? activeFilterPreset.previewScale || 1 : 1})`,
+                }}
                 className={`${
                   cameraSize === 'free' || cameraSize === '9:16'
                     ? 'absolute inset-0 w-full h-full object-cover'
@@ -3875,12 +4285,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                     : cameraSize === '4:5'
                     ? 'h-full max-h-full aspect-[4/5] object-cover shadow-2xl'
                     : 'w-full max-w-full aspect-video object-cover shadow-2xl'
-                } transition-all duration-200 ${activeFilterPreset.cssClass}`}
+                } transition-all duration-200 ${shouldApplyEditorOverlay ? activeFilterPreset.cssClass : ''}`}
               />
             ) : capturedPhotoUrl ? (
               <img
                 src={capturedPhotoUrl}
                 alt="Captured review"
+                style={{
+                  transform: `scale(${shouldApplyEditorOverlay ? activeFilterPreset.previewScale || 1 : 1})`,
+                }}
                 className={`${
                   cameraSize === 'free' || cameraSize === '9:16'
                     ? 'absolute inset-0 w-full h-full object-cover'
@@ -3889,9 +4302,20 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                     : cameraSize === '4:5'
                     ? 'h-full max-h-full aspect-[4/5] object-cover shadow-2xl'
                     : 'w-full max-w-full aspect-video object-cover shadow-2xl'
-                } ${activeFilterPreset.cssClass}`}
+                } ${shouldApplyEditorOverlay ? activeFilterPreset.cssClass : ''}`}
               />
             ) : null}
+
+            {/* Editor Fisheye radial lens vignette (skip if already baked during capture) */}
+            {shouldApplyEditorOverlay && activeFilterPreset.effectMode === 'fisheye' && (
+              <div
+                className="absolute inset-0 pointer-events-none z-10"
+                style={{
+                  background:
+                    'radial-gradient(circle at center, rgba(0,0,0,0) 44%, rgba(0,0,0,0.28) 76%, rgba(0,0,0,0.78) 100%)',
+                }}
+              />
+            )}
 
             {/* Play / Pause Animated Badge overlay */}
             {!editorPlaying && recordedVideoUrl && (
@@ -4342,9 +4766,68 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   </div>
                 )}
 
+                {/* 4B. AUDIO VOLUME MIX DRAWER */}
+                {activeEditorDrawer === 'audio' && (
+                  <div className="w-full max-w-md bg-neutral-900/90 border border-white/20 rounded-2xl p-3 mb-3 backdrop-blur-md shadow-2xl flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between text-xs font-bold text-white">
+                      <span className="flex items-center gap-1.5">
+                        <Sliders className="w-4 h-4 text-rose-400" />
+                        Audio Volume Mix
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsAudioDrawerOpen(true)}
+                        className="text-[11px] font-semibold text-rose-300 hover:text-rose-200 cursor-pointer"
+                      >
+                        Change Music
+                      </button>
+                    </div>
+                    {recordedVideoUrl && (
+                      <div className="flex items-center gap-3">
+                        <span className="text-[10px] text-neutral-300 w-16">Original</span>
+                        <input
+                          type="range"
+                          min="0"
+                          max="1"
+                          step="0.05"
+                          value={editorMuted ? 0 : editorVideoVolume}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setEditorVideoVolume(val);
+                            if (val > 0 && editorMuted) setEditorMuted(false);
+                            if (videoEditorPreviewRef.current) {
+                              videoEditorPreviewRef.current.volume = val;
+                              if (val > 0) videoEditorPreviewRef.current.muted = false;
+                            }
+                          }}
+                          className="flex-1 accent-rose-500 cursor-pointer"
+                        />
+                        <span className="text-[10px] font-mono text-white w-9 text-right">
+                          {Math.round((editorMuted ? 0 : editorVideoVolume) * 100)}%
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center gap-3">
+                      <span className="text-[10px] text-neutral-300 w-16">Music</span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        value={editorMusicVolume}
+                        onChange={(e) => setEditorMusicVolume(parseFloat(e.target.value))}
+                        className="flex-1 accent-amber-500 cursor-pointer"
+                      />
+                      <span className="text-[10px] font-mono text-white w-9 text-right">
+                        {Math.round(editorMusicVolume * 100)}%
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* 5. FILTER SELECTOR SHELF */}
                 {(activeEditorDrawer === 'filters' || activeEditorDrawer === 'none') && (
-                  <div className="w-full max-w-md mb-3 flex items-center justify-center gap-3 overflow-x-auto no-scrollbar py-1 px-4">
+                  <div className="w-full max-w-md mb-3 flex items-center gap-3 overflow-x-auto no-scrollbar py-1 px-2">
                     {FILTER_PRESETS.map((filter) => {
                       const isSelected = selectedFilter === filter.id;
                       return (
@@ -4353,20 +4836,22 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                           type="button"
                           onClick={() => setSelectedFilter(filter.id)}
                           className="flex flex-col items-center gap-1 transition-all duration-200 cursor-pointer flex-shrink-0 group focus:outline-hidden"
-                          aria-label={`Select ${filter.name} filter`}
+                          aria-label={`Select ${filter.name} effect`}
                         >
                           <div
                             className={`w-10 h-10 rounded-full flex items-center justify-center transition-all duration-200 shadow-md ${
                               isSelected
                                 ? 'ring-2 ring-white ring-offset-2 ring-offset-black scale-110'
-                                : 'opacity-65 hover:opacity-90 hover:scale-105'
+                                : 'opacity-70 hover:opacity-95 hover:scale-105'
                             } ${filter.bubbleClass}`}
                           >
-                            {isSelected && <Sparkles className="w-3.5 h-3.5 text-white" />}
+                            {isSelected
+                              ? <Check className="w-4 h-4 text-white stroke-[3]" />
+                              : renderPresetIcon(filter, 'w-4 h-4 text-white/90')}
                           </div>
                           <span
                             className={`text-[9px] font-semibold tracking-wide transition-colors whitespace-nowrap ${
-                              isSelected ? 'text-white font-bold' : 'text-white/50'
+                              isSelected ? 'text-white font-bold' : 'text-white/55'
                             }`}
                           >
                             {filter.name}
@@ -4377,21 +4862,21 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   </div>
                 )}
 
-                {/* Dock Quick Tools: [Filters | Trim | Speed | Music] */}
+                {/* Dock Quick Tools: [Effects | Trim | Speed | Mix | Music] */}
                 <div className="w-full max-w-md flex items-center justify-around bg-neutral-900/80 rounded-2xl p-1.5 border border-white/10 backdrop-blur-md">
                   <button
                     type="button"
                     onClick={() =>
                       setActiveEditorDrawer((d) => (d === 'filters' ? 'none' : 'filters'))
                     }
-                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
                       activeEditorDrawer === 'filters' || activeEditorDrawer === 'none'
                         ? 'bg-white/15 text-white'
                         : 'text-neutral-400 hover:text-white'
                     }`}
                   >
                     <Sparkles className="w-4 h-4 text-amber-400" />
-                    <span>Filters</span>
+                    <span>Effects</span>
                   </button>
 
                   {recordedVideoUrl && (
@@ -4401,7 +4886,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                         onClick={() =>
                           setActiveEditorDrawer((d) => (d === 'trim' ? 'none' : 'trim'))
                         }
-                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
                           activeEditorDrawer === 'trim'
                             ? 'bg-white/15 text-white'
                             : 'text-neutral-400 hover:text-white'
@@ -4416,7 +4901,7 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                         onClick={() =>
                           setActiveEditorDrawer((d) => (d === 'speed' ? 'none' : 'speed'))
                         }
-                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
                           activeEditorDrawer === 'speed'
                             ? 'bg-white/15 text-white'
                             : 'text-neutral-400 hover:text-white'
@@ -4430,11 +4915,27 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
                   <button
                     type="button"
+                    id="editor-audio-mix-btn"
+                    onClick={() =>
+                      setActiveEditorDrawer((d) => (d === 'audio' ? 'none' : 'audio'))
+                    }
+                    className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                      activeEditorDrawer === 'audio'
+                        ? 'bg-white/15 text-white'
+                        : 'text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    <Sliders className="w-4 h-4 text-emerald-400" />
+                    <span>Mix</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setIsAudioDrawerOpen(true)}
-                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-neutral-400 hover:text-white transition cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-bold text-neutral-400 hover:text-white transition cursor-pointer"
                   >
                     <Music className="w-4 h-4 text-pink-400" />
-                    <span>Music</span>
+                    <span>Audio</span>
                   </button>
                 </div>
               </div>
@@ -4481,14 +4982,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                     {recordedVideoUrl ? (
                       <video
                         src={recordedVideoUrl}
-                        className={`w-full h-full object-cover ${activeFilterPreset.cssClass}`}
+                        className={`w-full h-full object-cover ${shouldApplyEditorOverlay ? activeFilterPreset.cssClass : ''}`}
                         muted
                       />
                     ) : (
                       <img
                         src={capturedPhotoUrl || ''}
                         alt="Preview"
-                        className={`w-full h-full object-cover ${activeFilterPreset.cssClass}`}
+                        className={`w-full h-full object-cover ${shouldApplyEditorOverlay ? activeFilterPreset.cssClass : ''}`}
                       />
                     )}
                     <div className="absolute bottom-1 right-1 p-1 rounded-md bg-black/60 text-white text-[10px] font-mono">
