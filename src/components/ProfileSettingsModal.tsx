@@ -26,6 +26,8 @@ import {
   CheckCircle2,
   UserX,
   Search,
+  Share2,
+  MessageCircle,
 } from 'lucide-react';
 import { SupportedLanguage, SUPPORTED_LANGUAGES, translations } from '../translations';
 import { User } from '../types';
@@ -90,10 +92,13 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   const [blockedUsers, setBlockedUsers] = useState<string[]>(() => moderationService.getBlockedUsers());
   const [blockedSearchQuery, setBlockedSearchQuery] = useState('');
   const [unblockToast, setUnblockToast] = useState<string | null>(null);
+  const [shareToast, setShareToast] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setBlockedUsers(moderationService.getBlockedUsers());
+    } else {
+      setShareToast(null);
     }
   }, [isOpen]);
 
@@ -104,6 +109,65 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     setUnblockToast(`Unblocked @${username.replace(/^@/, '')}`);
     setTimeout(() => setUnblockToast(null), 2500);
   };
+
+  const getShareDetails = () => {
+    const fallbackUrl = 'https://jhalak-six.vercel.app';
+    let url = fallbackUrl;
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      const host = window.location.hostname || '';
+      if (host && host !== 'localhost' && host !== '127.0.0.1' && !host.endsWith('.run.app')) {
+        url = window.location.origin;
+      }
+    }
+    const title = 'Jhalak Reels — Made in India';
+    const text = 'Jhalak Reels try karo! Trending short videos, reels, stories aur music dekho aur banao 🎬✨';
+    const whatsappHref = `https://wa.me/?text=${encodeURIComponent(`${text}\n${url}`)}`;
+    return { title, text, url, whatsappHref };
+  };
+
+  const copyShareLinkFallback = async (url: string): Promise<boolean> => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        return true;
+      }
+    } catch {
+      // Fall through to execCommand fallback
+    }
+    try {
+      const textArea = document.createElement('textarea');
+      textArea.value = url;
+      textArea.setAttribute('readonly', '');
+      textArea.style.position = 'fixed';
+      textArea.style.opacity = '0';
+      document.body.appendChild(textArea);
+      textArea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textArea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleShareApp = async () => {
+    const { title, text, url } = getShareDetails();
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title, text, url });
+        return;
+      } catch (err: any) {
+        // User dismissed native share sheet — do nothing
+        if (err?.name === 'AbortError') return;
+        // Otherwise fall back to copying the link
+      }
+    }
+    const copied = await copyShareLinkFallback(url);
+    setShareToast(copied ? 'Link copied! Apne doston ko share karein.' : `Share link: ${url}`);
+    setTimeout(() => setShareToast(null), 3200);
+  };
+
+  const shareDetails = getShareDetails();
 
   if (!isOpen) return null;
 
@@ -346,6 +410,63 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 </div>
                 <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform" />
               </button>
+
+              {/* 5b. Share App / Invite Friends */}
+              <div className="w-full flex items-center gap-2 p-2.5 pl-3.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800/70 transition group">
+                <button
+                  id="settings-share-app-opt"
+                  type="button"
+                  onClick={handleShareApp}
+                  className="flex-1 flex items-center justify-between text-left cursor-pointer min-w-0"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-amber-500/15 via-rose-500/15 to-fuchsia-500/15 text-rose-500 flex items-center justify-center shrink-0">
+                      <Share2 className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-sm font-semibold text-neutral-900 dark:text-white block truncate">
+                        Share App
+                      </span>
+                      <span className="text-xs text-neutral-500 block truncate">
+                        Invite friends to Jhalak Reels
+                      </span>
+                    </div>
+                  </div>
+                </button>
+                <a
+                  id="settings-share-whatsapp-btn"
+                  href={shareDetails.whatsappHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  aria-label="Share on WhatsApp"
+                  title="Share on WhatsApp"
+                  className="shrink-0 p-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 transition active:scale-95"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                </a>
+                <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0 pointer-events-none" />
+              </div>
+
+              {shareToast && (
+                <div
+                  id="settings-share-toast"
+                  className="mx-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center justify-between gap-2"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{shareToast}</span>
+                  </span>
+                  <a
+                    href={shareDetails.whatsappHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 text-[11px] font-bold underline underline-offset-2 text-emerald-700 dark:text-emerald-300"
+                  >
+                    WhatsApp
+                  </a>
+                </div>
+              )}
 
               {/* 6. Account Settings & Data Management (Google Play Compliance) */}
               <button
