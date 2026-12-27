@@ -3,6 +3,7 @@ export interface User {
   username: string;
   name: string;
   avatar: string;
+  bannerUrl?: string;
   bio: string;
   website?: string;
   postsCount: number;

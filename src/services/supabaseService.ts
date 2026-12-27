@@ -1117,6 +1117,7 @@ function mapUserRow(row: any): User {
     username: String(row.username || row.name || 'creator'),
     name: String(row.name || row.username || 'Creator'),
     avatar: String(row.avatar || ''),
+    bannerUrl: String(row.banner_url || row.cover_url || ''),
     bio: String(row.bio || ''),
     email: String(row.email || ''),
     website: String(row.website || ''),
@@ -1549,6 +1550,57 @@ export async function updateUserProfile(
     emitDbChange('users', { id: userId });
   } catch (err) {
     logDbFailure('users', 'update', err);
+  }
+}
+
+export async function updateUserBanner(
+  userId: string,
+  bannerUrl: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!userId) return { ok: false, error: 'Missing user id.' };
+  if (!supabase) return { ok: false, error: 'Database unavailable.' };
+
+  // Strict guard: only allow updating the signed-in user's own banner_url
+  const sessionUid = cachedAuthUser?.uid || cachedSession?.user?.id || '';
+  if (sessionUid && sessionUid !== userId) {
+    return { ok: false, error: 'Cannot update another creator banner.' };
+  }
+
+  try {
+    const { error } = await supabase
+      .from('users')
+      .update({
+        banner_url: bannerUrl || '',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', userId);
+
+    if (error) {
+      // Fall back gracefully if DB schema uses cover_url instead of banner_url
+      const msg = String(error.message || '');
+      if (msg.toLowerCase().includes('banner_url')) {
+        const { error: coverErr } = await supabase
+          .from('users')
+          .update({
+            cover_url: bannerUrl || '',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', userId);
+        if (!coverErr) {
+          emitDbChange('users', { id: userId });
+          return { ok: true };
+        }
+        return { ok: false, error: coverErr.message };
+      }
+      logDbFailure('users', 'update:banner_url', error);
+      return { ok: false, error: error.message };
+    }
+
+    emitDbChange('users', { id: userId });
+    return { ok: true };
+  } catch (err: any) {
+    logDbFailure('users', 'update:banner_url', err);
+    return { ok: false, error: err?.message || 'Could not save banner.' };
   }
 }
 

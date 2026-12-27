@@ -11,6 +11,7 @@ create table if not exists public.users (
   name text not null default 'Creator',
   username text not null unique,
   avatar text not null default '',
+  banner_url text not null default '',
   bio text not null default '',
   website text not null default '',
   followers_count integer not null default 0,
@@ -25,6 +26,8 @@ create table if not exists public.users (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.users add column if not exists banner_url text not null default '';
 
 -- 2. FOLLOWS
 create table if not exists public.follows (

@@ -34,6 +34,8 @@ import {
   toggleFollowUser as toggleFollowUserInFirestore,
   loadUserPosts as loadUserPostsFromFirestore,
   uploadMediaToSupabaseStorage,
+  getUserProfile,
+  updateUserBanner,
 } from '../services/supabaseService';
 import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
 import {
@@ -46,7 +48,6 @@ import {
 } from '../utils/persistentMediaStore';
 import { JhalakLogo } from './JhalakLogo';
 import { CreatorMonetizationView } from './CreatorMonetizationView';
-import defaultChannelBanner from '../assets/images/mohan_vishwas_banner_1798378475612.jpg';
 
 interface ProfileViewProps {
   user: User;
@@ -104,29 +105,73 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn'>(
     requestedTab?.tab || 'posts'
   );
-  const [bannerUrl, setBannerUrl] = useState<string>('');
+  const [bannerUrl, setBannerUrl] = useState<string>(user?.bannerUrl || '');
   const [isUploadingBanner, setIsUploadingBanner] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    const uid = user?.id || '';
+    const uid = (user?.id || '').trim();
     if (!uid) {
       setBannerUrl('');
       return;
     }
-    try {
-      const saved = localStorage.getItem(`jhalak_profile_banner_${uid}`);
-      setBannerUrl(saved || '');
-    } catch {
-      setBannerUrl('');
-    }
-  }, [user?.id]);
+
+    // Immediately sync to this profile's own banner (never reuse another creator's banner)
+    setBannerUrl(user?.bannerUrl || '');
+    setBannerError(null);
+
+    let cancelled = false;
+    const viewingOwn = Boolean(isOwnProfile && (!currentUser?.id || currentUser.id === uid));
+
+    getUserProfile(uid, undefined, { strictById: true })
+      .then((profile) => {
+        if (cancelled) return;
+        const dbBanner = typeof profile?.bannerUrl === 'string' ? profile.bannerUrl.trim() : '';
+        if (dbBanner) {
+          setBannerUrl(dbBanner);
+          if (viewingOwn) {
+            safeSetItem(`jhalak_profile_banner_${uid}`, dbBanner);
+          }
+          return;
+        }
+        // Only read per-user local cache for the signed-in owner (if DB column not yet migrated)
+        if (viewingOwn) {
+          try {
+            const localSaved = localStorage.getItem(`jhalak_profile_banner_${uid}`);
+            setBannerUrl(localSaved || '');
+          } catch {
+            setBannerUrl('');
+          }
+        } else {
+          setBannerUrl('');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        if (viewingOwn) {
+          try {
+            const localSaved = localStorage.getItem(`jhalak_profile_banner_${uid}`);
+            setBannerUrl(localSaved || user?.bannerUrl || '');
+          } catch {
+            setBannerUrl(user?.bannerUrl || '');
+          }
+        } else {
+          setBannerUrl(user?.bannerUrl || '');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, user?.bannerUrl, isOwnProfile, currentUser?.id]);
 
   const handleBannerFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !user?.id) return;
+    if (!file || !user?.id || !isOwnProfile) return;
+    if (currentUser?.id && currentUser.id !== user.id) return;
+
     if (!file.type.startsWith('image/')) {
       setBannerError('Please select an image file (JPG, PNG, or WebP).');
       return;
@@ -179,11 +224,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           finalUrl = uploaded.url;
         }
       } catch {
-        // Keep compressed dataUrl fallback locally
+        // Keep compressed dataUrl fallback if storage upload is temporarily unavailable
       }
 
       setBannerUrl(finalUrl);
       safeSetItem(`jhalak_profile_banner_${user.id}`, finalUrl);
+
+      const dbRes = await updateUserBanner(user.id, finalUrl);
+      if (!dbRes.ok && dbRes.error && !dbRes.error.toLowerCase().includes('banner_url')) {
+        setBannerError('Saved locally, but cloud banner sync failed.');
+      }
     } catch {
       setBannerError('Banner upload failed. Please try another image.');
     } finally {
@@ -191,16 +241,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const handleRemoveBanner = () => {
+  const handleRemoveBanner = async () => {
+    if (!user?.id || !isOwnProfile) return;
+    if (currentUser?.id && currentUser.id !== user.id) return;
+
     setBannerUrl('');
     setBannerError(null);
-    if (user?.id) {
-      try {
-        localStorage.removeItem(`jhalak_profile_banner_${user.id}`);
-      } catch {
-        // ignore
-      }
+    try {
+      localStorage.removeItem(`jhalak_profile_banner_${user.id}`);
+    } catch {
+      // ignore
     }
+    await updateUserBanner(user.id, '');
   };
 
   useEffect(() => {
@@ -887,20 +939,48 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           className="hidden"
         />
 
-        {/* 1. Top Full-Width Banner Poster */}
+        {/* 1. Top Full-Width Banner Poster (strictly per-user; neutral dark gradient when empty) */}
         <div
           id="profile-banner-slot"
-          className="relative w-full aspect-[16/5] min-h-[125px] sm:min-h-[175px] max-h-[240px] rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-neutral-950 shadow-sm group"
+          className="relative w-full aspect-[16/5] min-h-[125px] sm:min-h-[175px] max-h-[240px] rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-gradient-to-br from-neutral-900 via-neutral-950 to-zinc-900 shadow-sm group"
         >
-          <img
-            src={bannerUrl || defaultChannelBanner}
-            alt={`${user?.username || 'Creator'} channel banner`}
-            className="w-full h-full object-cover object-center"
-          />
-          {/* Subtle dark gradient scrim for crisp contrast */}
-          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-black/20 pointer-events-none" />
+          {bannerUrl ? (
+            <>
+              <img
+                src={bannerUrl}
+                alt={`${user?.username || 'Creator'} channel banner`}
+                onError={() => setBannerUrl('')}
+                className="w-full h-full object-cover object-center"
+              />
+              {/* Subtle dark gradient scrim for crisp contrast */}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-black/20 pointer-events-none" />
+            </>
+          ) : (
+            <div className="w-full h-full flex flex-col items-center justify-center px-4 text-center bg-gradient-to-br from-neutral-900 via-neutral-950 to-neutral-800">
+              {canManageOwnProfile ? (
+                <button
+                  id="profile-banner-empty-upload-btn"
+                  type="button"
+                  disabled={isUploadingBanner}
+                  onClick={() => bannerInputRef.current?.click()}
+                  className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md text-white text-xs font-semibold flex items-center gap-2 border border-white/20 cursor-pointer transition active:scale-95"
+                >
+                  {isUploadingBanner ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  <span>Upload Poster</span>
+                </button>
+              ) : (
+                <span className="text-[11px] font-medium text-neutral-500 tracking-wide">
+                  No banner uploaded yet
+                </span>
+              )}
+            </div>
+          )}
 
-          {canManageOwnProfile && (
+          {canManageOwnProfile && bannerUrl && (
             <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
               <button
                 id="profile-banner-replace-btn"
@@ -914,20 +994,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 ) : (
                   <Upload className="w-3 h-3" />
                 )}
-                <span>{bannerUrl ? 'Replace' : 'Upload Poster'}</span>
+                <span>Replace</span>
               </button>
-              {bannerUrl && (
-                <button
-                  id="profile-banner-remove-btn"
-                  type="button"
-                  onClick={handleRemoveBanner}
-                  aria-label="Reset banner"
-                  title="Reset to default banner"
-                  className="p-1.5 rounded-full bg-black/70 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/20 cursor-pointer transition"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
+              <button
+                id="profile-banner-remove-btn"
+                type="button"
+                onClick={handleRemoveBanner}
+                aria-label="Remove banner"
+                title="Remove banner"
+                className="p-1.5 rounded-full bg-black/70 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/20 cursor-pointer transition"
+              >
+                <X className="w-3 h-3" />
+              </button>
             </div>
           )}
         </div>
