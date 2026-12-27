@@ -2074,55 +2074,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   })()}
                 </div>
               </button>
-
-              {/* Inline 'Add comment...' Composer Box */}
-              <form
-                onSubmit={(e) => handleInlineCommentSubmit(e, reel)}
-                onClick={(e) => e.stopPropagation()}
-                className="pointer-events-auto flex items-center gap-2 rounded-full bg-black/55 hover:bg-black/70 focus-within:bg-black/80 backdrop-blur-md border border-white/25 focus-within:border-white/50 px-3 py-1.5 min-h-[42px] max-w-sm shadow-lg transition"
-              >
-                <img
-                  src={currentUser?.avatar || reel.userAvatar}
-                  alt={currentUser?.username || 'You'}
-                  referrerPolicy="no-referrer"
-                  className="w-6 h-6 rounded-full object-cover flex-shrink-0 border border-white/30"
-                />
-                <input
-                  id={`reel-inline-comment-input-${index}`}
-                  type="text"
-                  value={isCurrent ? inlineCommentText : ''}
-                  onChange={(e) => setInlineCommentText(e.target.value)}
-                  onClick={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => e.stopPropagation()}
-                  placeholder="Add comment..."
-                  className="flex-1 min-w-0 bg-transparent text-xs text-white placeholder-white/65 focus:outline-none"
-                />
-                {isCurrent && inlineCommentText.trim().length > 0 ? (
-                  <button
-                    type="submit"
-                    className="px-2.5 py-1 rounded-full bg-rose-500 hover:bg-rose-600 text-white text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    Post
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (onRequireAuth && !currentUser?.email && !currentUser?.isGoogleAuth) {
-                        onRequireAuth('comment');
-                        return;
-                      }
-                      setShowCommentsDrawer(true);
-                    }}
-                    aria-label="Open comments sheet"
-                    title="View all comments"
-                    className="p-1 text-white/75 hover:text-white transition cursor-pointer flex-shrink-0"
-                  >
-                    <MessageCircle className="w-4 h-4" />
-                  </button>
-                )}
-              </form>
             </div>
 
             {/* Right Action Rail: Like (count), Comment, Remix, Share, Save, ... + Audio Disc */}
