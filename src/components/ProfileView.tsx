@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Grid,
   Bookmark,
@@ -9,8 +9,6 @@ import {
   Plus,
   Camera,
   Film,
-  LogOut,
-  Scale,
   ShieldAlert,
   Trash2,
   ArrowLeft,
@@ -21,6 +19,8 @@ import {
   Search,
   Loader2,
   IndianRupee,
+  Image as ImageIcon,
+  Upload,
 } from 'lucide-react';
 import { User, Post } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -33,6 +33,7 @@ import {
   subscribeToFollowingList,
   toggleFollowUser as toggleFollowUserInFirestore,
   loadUserPosts as loadUserPostsFromFirestore,
+  uploadMediaToSupabaseStorage,
 } from '../services/supabaseService';
 import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
 import {
@@ -70,6 +71,7 @@ interface ProfileViewProps {
   onDeleteAccount?: () => void;
   onLogout?: () => void;
   currentLanguage?: SupportedLanguage;
+  requestedTab?: { tab: 'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn'; key: number } | null;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -94,10 +96,117 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenLegalPolicies,
   onOpenAdminPanel,
   onDeleteAccount: _onDeleteAccount,
-  onLogout,
+  onLogout: _onLogout,
   currentLanguage = 'en',
+  requestedTab,
 }) => {
-  const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn'>('posts');
+  const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn'>(
+    requestedTab?.tab || 'posts'
+  );
+  const [bannerUrl, setBannerUrl] = useState<string>('');
+  const [isUploadingBanner, setIsUploadingBanner] = useState(false);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const bannerInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const uid = user?.id || '';
+    if (!uid) {
+      setBannerUrl('');
+      return;
+    }
+    try {
+      const saved = localStorage.getItem(`jhalak_profile_banner_${uid}`);
+      setBannerUrl(saved || '');
+    } catch {
+      setBannerUrl('');
+    }
+  }, [user?.id]);
+
+  const handleBannerFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !user?.id) return;
+    if (!file.type.startsWith('image/')) {
+      setBannerError('Please select an image file (JPG, PNG, or WebP).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setBannerError('Banner image should be under 10 MB.');
+      return;
+    }
+
+    setBannerError(null);
+    setIsUploadingBanner(true);
+
+    try {
+      // Gently resize wide poster up to 1500px wide for crisp, fast loading
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read image.'));
+        reader.onload = () => {
+          const img = new window.Image();
+          img.onerror = () => reject(new Error('Invalid image file.'));
+          img.onload = () => {
+            const maxW = 1500;
+            const scale = img.width > maxW ? maxW / img.width : 1;
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(String(reader.result || ''));
+              return;
+            }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', 0.86));
+          };
+          img.src = String(reader.result || '');
+        };
+        reader.readAsDataURL(file);
+      });
+
+      let finalUrl = dataUrl;
+      try {
+        const blob = await (await fetch(dataUrl)).blob();
+        const uploaded = await uploadMediaToSupabaseStorage(
+          blob,
+          'photos',
+          undefined,
+          `banner_${user.id}_${Date.now()}`
+        );
+        if (uploaded?.url) {
+          finalUrl = uploaded.url;
+        }
+      } catch {
+        // Keep compressed dataUrl fallback locally
+      }
+
+      setBannerUrl(finalUrl);
+      safeSetItem(`jhalak_profile_banner_${user.id}`, finalUrl);
+    } catch {
+      setBannerError('Banner upload failed. Please try another image.');
+    } finally {
+      setIsUploadingBanner(false);
+    }
+  };
+
+  const handleRemoveBanner = () => {
+    setBannerUrl('');
+    setBannerError(null);
+    if (user?.id) {
+      try {
+        localStorage.removeItem(`jhalak_profile_banner_${user.id}`);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (requestedTab?.tab) {
+      setActiveTab(requestedTab.tab);
+    }
+  }, [requestedTab?.key, requestedTab?.tab]);
   // Follower & Following live synced state
   const [activeListModal, setActiveListModal] = useState<'followers' | 'following' | null>(null);
   const [followersList, setFollowersList] = useState<User[]>([]);
@@ -866,44 +975,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <Settings className="w-4 h-4" />
                   <span className="hidden sm:inline text-xs font-semibold">{t.settings}</span>
                 </button>
-
-                {/* Legal & Privacy Policies button */}
-                {onOpenLegalPolicies && (
-                  <button
-                    id="profile-legal-btn"
-                    onClick={onOpenLegalPolicies}
-                    className="p-2 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg text-neutral-800 dark:text-neutral-200 transition flex items-center cursor-pointer"
-                    title="Legal, Terms & Privacy Policies"
-                    aria-label="Legal & Privacy Policy"
-                  >
-                    <Scale className="w-4 h-4" />
-                  </button>
-                )}
-
-                {/* Super Admin Dashboard Button */}
-                {isSuperAdmin(user) && onOpenAdminPanel && (
-                  <button
-                    id="profile-admin-dashboard-btn"
-                    onClick={onOpenAdminPanel}
-                    className="px-2.5 py-1.5 bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 hover:bg-amber-500/25 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
-                    title="Super Admin Moderation & Creator Payouts"
-                  >
-                    <ShieldAlert className="w-4 h-4" />
-                    <span className="hidden sm:inline">Admin</span>
-                  </button>
-                )}
-
-                {/* Logout */}
-                {onLogout && (
-                  <button
-                    id="profile-logout-btn"
-                    onClick={onLogout}
-                    className="p-1.5 bg-neutral-100 dark:bg-neutral-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-neutral-600 dark:text-neutral-300 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg text-xs font-semibold transition flex items-center"
-                    title={t.logout}
-                  >
-                    <LogOut className="w-4 h-4" />
-                  </button>
-                )}
               </div>
             )}
           </div>
@@ -972,6 +1043,83 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Full-Width Profile Banner / Poster Slot (below Creator badge) */}
+      {(canManageOwnProfile || bannerUrl) && (
+        <div id="profile-banner-slot" className="mb-5">
+          <input
+            ref={bannerInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleBannerFileSelect}
+            className="hidden"
+          />
+          {bannerUrl ? (
+            <div className="relative w-full aspect-[3/1] sm:aspect-[16/5] max-h-[220px] rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-neutral-100 dark:bg-neutral-900 shadow-xs group">
+              <img
+                src={bannerUrl}
+                alt={`${user?.username || 'Creator'} profile banner`}
+                className="w-full h-full object-cover"
+              />
+              {canManageOwnProfile && (
+                <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                  <button
+                    id="profile-banner-replace-btn"
+                    type="button"
+                    disabled={isUploadingBanner}
+                    onClick={() => bannerInputRef.current?.click()}
+                    className="px-2.5 py-1 rounded-full bg-black/70 hover:bg-black/85 backdrop-blur-md text-white text-[11px] font-semibold flex items-center gap-1 border border-white/20 cursor-pointer"
+                  >
+                    {isUploadingBanner ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Upload className="w-3 h-3" />
+                    )}
+                    <span>Replace</span>
+                  </button>
+                  <button
+                    id="profile-banner-remove-btn"
+                    type="button"
+                    onClick={handleRemoveBanner}
+                    aria-label="Remove banner"
+                    className="p-1.5 rounded-full bg-black/70 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/20 cursor-pointer transition"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              id="profile-banner-upload-btn"
+              type="button"
+              disabled={isUploadingBanner}
+              onClick={() => bannerInputRef.current?.click()}
+              className="w-full h-28 sm:h-36 rounded-2xl border border-dashed border-neutral-300 dark:border-neutral-700 bg-gradient-to-r from-neutral-50 via-neutral-100/70 to-neutral-50 dark:from-neutral-900/90 dark:via-neutral-900/50 dark:to-neutral-900/90 hover:border-rose-400/70 dark:hover:border-rose-500/60 flex flex-col items-center justify-center gap-1.5 text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200 transition cursor-pointer"
+            >
+              {isUploadingBanner ? (
+                <>
+                  <Loader2 className="w-5 h-5 animate-spin text-rose-500" />
+                  <span className="text-xs font-semibold">Uploading banner...</span>
+                </>
+              ) : (
+                <>
+                  <div className="w-9 h-9 rounded-xl bg-neutral-200/80 dark:bg-neutral-800 flex items-center justify-center">
+                    <ImageIcon className="w-4 h-4" />
+                  </div>
+                  <span className="text-xs font-semibold">Add Profile Banner / Poster</span>
+                  <span className="text-[10px] opacity-75">Tap to upload wide cover image (1500 × 500 px)</span>
+                </>
+              )}
+            </button>
+          )}
+          {bannerError && (
+            <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1.5 px-1">
+              {bannerError}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Mobile Stats Row */}
       <div className="flex sm:hidden items-center justify-around py-3 border-y border-neutral-200 dark:border-neutral-800 text-center text-sm mb-4">

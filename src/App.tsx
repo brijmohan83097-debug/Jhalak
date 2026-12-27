@@ -415,6 +415,10 @@ export default function App() {
   const [isUploadPickerOpen, setIsUploadPickerOpen] = useState(false);
   const [isLongVideoUploadOpen, setIsLongVideoUploadOpen] = useState(false);
   const [activeLongVideoPost, setActiveLongVideoPost] = useState<Post | null>(null);
+  const [profileTabRequest, setProfileTabRequest] = useState<{
+    tab: 'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn';
+    key: number;
+  } | null>(null);
   const [createInitialAudio, setCreateInitialAudio] = useState<
     string | { title: string; artist?: string; audioUrl?: string; coverUrl?: string } | undefined
   >(undefined);
@@ -4949,6 +4953,7 @@ export default function App() {
               savedPosts={savedPosts}
               onOpenEditProfile={() => setIsEditProfileOpen(true)}
               onOpenSettings={() => setIsSettingsModalOpen(true)}
+              requestedTab={profileTabRequest}
               onSelectPost={(p, contextList) => {
                 const isOwnItem = isPostOwnedByUser(
                   p,
@@ -5206,6 +5211,12 @@ export default function App() {
         }}
         onOpenSavedPosts={() => {
           setIsSettingsModalOpen(false);
+          setProfileTabRequest({ tab: 'saved', key: Date.now() });
+          setCurrentTab('profile');
+        }}
+        onOpenMonetization={() => {
+          setIsSettingsModalOpen(false);
+          setProfileTabRequest({ tab: 'earn', key: Date.now() });
           setCurrentTab('profile');
         }}
         onOpenLegalPolicies={(tab) => {

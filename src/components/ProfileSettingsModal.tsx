@@ -28,6 +28,7 @@ import {
   Search,
   Share2,
   MessageCircle,
+  IndianRupee,
 } from 'lucide-react';
 import { SupportedLanguage, SUPPORTED_LANGUAGES, translations } from '../translations';
 import { User } from '../types';
@@ -49,6 +50,7 @@ interface ProfileSettingsModalProps {
   onLanguageChange: (lang: SupportedLanguage) => void;
   onOpenEditProfile: () => void;
   onOpenSavedPosts: () => void;
+  onOpenMonetization?: () => void;
   onOpenLegalPolicies?: (tab?: 'privacy' | 'terms' | 'ugc') => void;
   onOpenModerationDashboard?: () => void;
   onDeleteAccount?: () => void;
@@ -70,6 +72,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   onLanguageChange,
   onOpenEditProfile,
   onOpenSavedPosts,
+  onOpenMonetization,
   onOpenLegalPolicies,
   onOpenModerationDashboard,
   onDeleteAccount,
@@ -410,6 +413,34 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 </div>
                 <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform" />
               </button>
+
+              {/* 5a. Monetization / Creator Studio Shortcut */}
+              {onOpenMonetization && (
+                <button
+                  id="settings-monetization-opt"
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenMonetization();
+                  }}
+                  className="w-full flex items-center justify-between p-3.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800/70 transition text-left group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                      <IndianRupee className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-sm font-semibold text-neutral-900 dark:text-white block truncate">
+                        Monetization / Creator Studio
+                      </span>
+                      <span className="text-xs text-neutral-500 block truncate">
+                        Eligibility, earnings & payout settings
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                </button>
+              )}
 
               {/* 5b. Share App / Invite Friends */}
               <div className="w-full flex items-center gap-2 p-2.5 pl-3.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800/70 transition group">
