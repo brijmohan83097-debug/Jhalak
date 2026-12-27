@@ -449,6 +449,116 @@ grant usage, select on all sequences in schema public to anon, authenticated;
 grant all on all tables in schema public to service_role;
 grant all on all sequences in schema public to service_role;
 
+-- 8. CREATOR MONETIZATION (YouTube-style Earn / Studio)
+create table if not exists public.creator_monetization (
+  user_id text primary key references public.users(id) on delete cascade,
+  status text not null default 'not_eligible' check (status in ('not_eligible', 'in_review', 'active')),
+  watch_seconds bigint not null default 0 check (watch_seconds >= 0),
+  shorts_views bigint not null default 0 check (shorts_views >= 0),
+  estimated_revenue numeric(12, 2) not null default 0 check (estimated_revenue >= 0),
+  estimated_revenue_watch numeric(12, 2) not null default 0 check (estimated_revenue_watch >= 0),
+  estimated_revenue_shorts numeric(12, 2) not null default 0 check (estimated_revenue_shorts >= 0),
+  estimated_revenue_tips numeric(12, 2) not null default 0 check (estimated_revenue_tips >= 0),
+  payout_method_type text check (payout_method_type is null or payout_method_type in ('upi', 'bank')),
+  payout_method_masked text not null default '',
+  tax_id_masked text not null default '',
+  strikes integer not null default 0 check (strikes >= 0),
+  verified_by_server boolean not null default false,
+  applied_at timestamptz,
+  updated_at timestamptz not null default now()
+);
+
+-- Guard server-authoritative monetization columns so clients cannot self-approve,
+-- inflate estimated revenue/watch hours/views, or clear copyright/UGC strikes.
+create or replace function public.protect_creator_monetization_server_fields()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  is_service boolean := (
+    coalesce(current_setting('role', true), '') = 'service_role'
+    or coalesce(current_setting('request.jwt.claim.role', true), '') = 'service_role'
+  );
+begin
+  if not is_service then
+    if tg_op = 'INSERT' then
+      new.user_id := auth.uid()::text;
+      if new.status not in ('not_eligible', 'in_review') then
+        new.status := 'not_eligible';
+      end if;
+      new.watch_seconds := 0;
+      new.shorts_views := 0;
+      new.estimated_revenue := 0;
+      new.estimated_revenue_watch := 0;
+      new.estimated_revenue_shorts := 0;
+      new.estimated_revenue_tips := 0;
+      new.strikes := 0;
+      new.verified_by_server := false;
+      if new.status = 'in_review' then
+        new.applied_at := coalesce(new.applied_at, now());
+      end if;
+    elsif tg_op = 'UPDATE' then
+      new.user_id := old.user_id;
+      new.watch_seconds := old.watch_seconds;
+      new.shorts_views := old.shorts_views;
+      new.estimated_revenue := old.estimated_revenue;
+      new.estimated_revenue_watch := old.estimated_revenue_watch;
+      new.estimated_revenue_shorts := old.estimated_revenue_shorts;
+      new.estimated_revenue_tips := old.estimated_revenue_tips;
+      new.strikes := old.strikes;
+      new.verified_by_server := old.verified_by_server;
+
+      -- Clients may only transition not_eligible -> in_review; active/rejection requires service_role
+      if new.status <> old.status then
+        if old.status = 'not_eligible' and new.status = 'in_review' then
+          new.applied_at := now();
+        else
+          new.status := old.status;
+          new.applied_at := old.applied_at;
+        end if;
+      else
+        new.applied_at := old.applied_at;
+      end if;
+    end if;
+  end if;
+
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_protect_creator_monetization on public.creator_monetization;
+create trigger trg_protect_creator_monetization
+  before insert or update on public.creator_monetization
+  for each row execute function public.protect_creator_monetization_server_fields();
+
+alter table public.creator_monetization enable row level security;
+
+drop policy if exists "monetization_select_own" on public.creator_monetization;
+create policy "monetization_select_own" on public.creator_monetization
+  for select using (
+    auth.role() = 'authenticated' and auth.uid()::text = user_id
+  );
+
+drop policy if exists "monetization_insert_own" on public.creator_monetization;
+create policy "monetization_insert_own" on public.creator_monetization
+  for insert with check (
+    auth.role() = 'authenticated'
+    and auth.uid()::text = user_id
+    and status in ('not_eligible', 'in_review')
+  );
+
+drop policy if exists "monetization_update_own" on public.creator_monetization;
+create policy "monetization_update_own" on public.creator_monetization
+  for update
+  using (auth.role() = 'authenticated' and auth.uid()::text = user_id)
+  with check (auth.role() = 'authenticated' and auth.uid()::text = user_id);
+
+grant select, insert, update on public.creator_monetization to authenticated;
+grant all on public.creator_monetization to service_role;
+
 -- ==============================================================================
 -- REALTIME & SCHEMA CACHE RELOAD
 -- ==============================================================================
@@ -456,7 +566,7 @@ do $$
 declare
   tbl text;
 begin
-  foreach tbl in array array['users', 'follows', 'posts', 'conversations', 'notifications', 'audio_tracks']
+  foreach tbl in array array['users', 'follows', 'posts', 'conversations', 'notifications', 'audio_tracks', 'creator_monetization']
   loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', tbl);

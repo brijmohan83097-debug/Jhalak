@@ -74,9 +74,16 @@ export const ADMOB_CONFIG = {
   INTERSTITIAL_ENABLED: false,
   APP_OPEN_ENABLED: false,
 
-  // Feed insertion frequency: Rotate sponsored video ads every 3-4 posts/reels
-  FEED_AD_INTERVAL: 3,
-  REELS_AD_INTERVAL: 3,
+  // Feed & Reels frequency caps (non-intrusive)
+  FEED_AD_INTERVAL: 4,
+  REELS_AD_INTERVAL: 5,
+
+  // Long Video Watch Player ad slot caps
+  LONG_VIDEO_PREROLL_ENABLED: true,
+  LONG_VIDEO_MIDROLL_MIN_DURATION_SECONDS: 480, // Mid-roll only for videos >= 8 min
+  LONG_VIDEO_MIDROLL_INTERVAL_SECONDS: 420, // Every 7 min thereafter
+  LONG_VIDEO_MAX_MIDROLLS_PER_WATCH: 2,
+  AD_SKIP_AFTER_SECONDS: 5,
 };
 
 export interface AdMobRewardedAdData {
@@ -568,6 +575,31 @@ class AdMobService {
     }
 
     return result;
+  }
+
+  /**
+   * Return a clean Watch Player pre-roll or mid-roll ad slot descriptor.
+   */
+  public getWatchPlayerAdSlot(placement: 'preroll' | 'midroll'): {
+    id: string;
+    placement: 'preroll' | 'midroll';
+    advertiser: string;
+    headline: string;
+    ctaText: string;
+    destinationUrl: string;
+    skipAfterSeconds: number;
+  } {
+    const base = placement === 'preroll' ? SAMPLE_BANNER_ADS[0] : SAMPLE_BANNER_ADS[1] || SAMPLE_BANNER_ADS[0];
+    const safeUrl = /^https:\/\//i.test(base.destinationUrl) ? base.destinationUrl : 'https://policies.google.com/technologies/ads';
+    return {
+      id: `watch-${placement}-${Date.now()}`,
+      placement,
+      advertiser: base.advertiser,
+      headline: base.headline,
+      ctaText: base.ctaText,
+      destinationUrl: safeUrl,
+      skipAfterSeconds: ADMOB_CONFIG.AD_SKIP_AFTER_SECONDS,
+    };
   }
 }
 

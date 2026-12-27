@@ -20,6 +20,7 @@ import {
   UserPlus,
   Search,
   Loader2,
+  IndianRupee,
 } from 'lucide-react';
 import { User, Post } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -43,6 +44,7 @@ import {
   getVideoPlaybackCandidates,
 } from '../utils/persistentMediaStore';
 import { JhalakLogo } from './JhalakLogo';
+import { CreatorMonetizationView } from './CreatorMonetizationView';
 
 interface ProfileViewProps {
   user: User;
@@ -95,7 +97,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onLogout,
   currentLanguage = 'en',
 }) => {
-  const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged'>('posts');
+  const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn'>('posts');
   // Follower & Following live synced state
   const [activeListModal, setActiveListModal] = useState<'followers' | 'following' | null>(null);
   const [followersList, setFollowersList] = useState<User[]>([]);
@@ -1041,11 +1043,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       )}
 
       {/* Profile Tabs Navigation */}
-      <div className="flex items-center justify-center gap-6 sm:gap-12 border-b border-neutral-200 dark:border-neutral-800 text-xs font-semibold tracking-wider uppercase mb-4">
+      <div className="flex items-center justify-start sm:justify-center gap-5 sm:gap-10 border-b border-neutral-200 dark:border-neutral-800 text-xs font-semibold tracking-wider uppercase mb-4 overflow-x-auto no-scrollbar px-2">
         <button
           id="profile-tab-posts"
           onClick={() => setActiveTab('posts')}
-          className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer ${
+          className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer shrink-0 ${
             activeTab === 'posts'
               ? 'border-neutral-900 dark:border-white text-neutral-900 dark:text-white font-bold'
               : 'border-transparent text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200'
@@ -1058,7 +1060,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <button
           id="profile-tab-reels"
           onClick={() => setActiveTab('reels')}
-          className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer ${
+          className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer shrink-0 ${
             activeTab === 'reels'
               ? 'border-rose-500 text-rose-500 dark:text-rose-400 font-bold'
               : 'border-transparent text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200'
@@ -1072,7 +1074,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <button
             id="profile-tab-saved"
             onClick={() => setActiveTab('saved')}
-            className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer ${
+            className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer shrink-0 ${
               activeTab === 'saved'
                 ? 'border-neutral-900 dark:border-white text-neutral-900 dark:text-white font-bold'
                 : 'border-transparent text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200'
@@ -1087,7 +1089,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <button
             id="profile-tab-tagged"
             onClick={() => setActiveTab('tagged')}
-            className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition ${
+            className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition shrink-0 ${
               activeTab === 'tagged'
                 ? 'border-neutral-900 dark:border-white text-neutral-900 dark:text-white'
                 : 'border-transparent text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200'
@@ -1097,10 +1099,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <span>{t.tagged}</span>
           </button>
         )}
+
+        {canManageOwnProfile && (
+          <button
+            id="profile-tab-earn"
+            onClick={() => setActiveTab('earn')}
+            className={`flex items-center gap-1.5 py-3 border-t -mt-[1px] transition cursor-pointer shrink-0 ${
+              activeTab === 'earn'
+                ? 'border-emerald-500 text-emerald-600 dark:text-emerald-400 font-bold'
+                : 'border-transparent text-neutral-400 hover:text-emerald-600 dark:hover:text-emerald-400'
+            }`}
+          >
+            <IndianRupee className="w-4 h-4 text-emerald-500" />
+            <span>Earn</span>
+          </button>
+        )}
       </div>
 
-      {/* Posts Grid */}
-      {(displayPosts || []).length === 0 ? (
+      {/* Monetization / Earn Studio Tab */}
+      {activeTab === 'earn' && canManageOwnProfile ? (
+        <div className="max-w-2xl mx-auto px-1">
+          <CreatorMonetizationView currentUser={user} />
+        </div>
+      ) : /* Posts Grid */
+      (displayPosts || []).length === 0 ? (
         <div className="py-20 text-center text-neutral-500">
           <div className="w-16 h-16 rounded-full border-2 border-dashed border-neutral-300 dark:border-neutral-700 flex items-center justify-center mx-auto mb-3">
             {activeTab === 'saved' ? (

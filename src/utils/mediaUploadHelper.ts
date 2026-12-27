@@ -2,6 +2,7 @@ import { Post } from '../types';
 import {
   MAX_VIDEO_UPLOAD_DURATION_SEC,
   MAX_VIDEO_UPLOAD_SIZE_BYTES,
+  MAX_LONG_VIDEO_UPLOAD_SIZE_BYTES,
   validateVideoDuration,
   validateVideoFileSize,
   formatBytes,
@@ -229,7 +230,9 @@ export interface StepUploadParams {
   isVideo: boolean;
   knownDurationSec?: number;
   skipFirestoreSave?: boolean;
-  uploadFolder?: 'reels' | 'photos' | 'stories';
+  uploadFolder?: 'reels' | 'videos' | 'photos' | 'stories';
+  videoType?: 'short' | 'long';
+  maxFileSizeBytes?: number;
   onProgress: (progress: StepUploadProgress) => void;
   signal?: AbortSignal;
 }
@@ -241,6 +244,8 @@ export async function runStepByStepMediaUpload({
   knownDurationSec,
   skipFirestoreSave = false,
   uploadFolder,
+  videoType = 'short',
+  maxFileSizeBytes,
   onProgress,
   signal,
 }: StepUploadParams): Promise<{
@@ -287,45 +292,60 @@ export async function runStepByStepMediaUpload({
     return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
   }
 
-  // STEP 1: Validating file & 60s duration limit (0% -> 15%)
+  const isLongVideo = isVideo && videoType === 'long';
+  const effectiveMaxBytes =
+    maxFileSizeBytes || (isLongVideo ? MAX_LONG_VIDEO_UPLOAD_SIZE_BYTES : MAX_VIDEO_UPLOAD_SIZE_BYTES);
+  const maxMbLabel = Math.round(effectiveMaxBytes / (1024 * 1024));
+
+  // STEP 1: Validating file & duration/size limits (0% -> 15%)
   emit(
     'validating',
     8,
-    isVideo ? 'Checking video & 60s limit...' : 'Checking photo format...',
-    isVideo ? 'Verifying video codec, size and duration' : 'Verifying image quality'
+    isLongVideo
+      ? 'Checking video format & size...'
+      : isVideo
+      ? 'Checking video & 60s limit...'
+      : 'Checking photo format...',
+    isLongVideo
+      ? `Verifying MP4/MOV/WebM (max ${maxMbLabel} MB)`
+      : isVideo
+      ? 'Verifying video codec, size and duration'
+      : 'Verifying image quality'
   );
 
   if (isVideo && file) {
-    const sizeCheck = validateVideoFileSize(file, MAX_VIDEO_UPLOAD_SIZE_BYTES);
+    const sizeCheck = validateVideoFileSize(file, effectiveMaxBytes);
     if (!sizeCheck.valid) {
       return {
         success: false,
-        error: sizeCheck.error || 'Video file size exceeds 100 MB limit.',
+        errorCode: 'FILE_TOO_LARGE',
+        error: sizeCheck.error || `Video file size exceeds the ${maxMbLabel} MB limit.`,
         mediaUrl: post.mediaUrl,
         downloadURL: post.downloadURL || post.mediaUrl,
       };
     }
 
-    // If duration was not already validated (or came from file), enforce <= 60s check
-    if (knownDurationSec !== undefined && knownDurationSec > MAX_VIDEO_UPLOAD_DURATION_SEC + 0.1) {
-      return {
-        success: false,
-        error: `Video duration (${Math.round(knownDurationSec)}s) exceeds the 60-second limit.`,
-        mediaUrl: post.mediaUrl,
-        downloadURL: post.downloadURL || post.mediaUrl,
-      };
-    }
-
-    if (file instanceof File || knownDurationSec === undefined || knownDurationSec <= 0) {
-      const durCheck = await validateVideoDuration(file, MAX_VIDEO_UPLOAD_DURATION_SEC);
-      // Note: recorded MediaRecorder WebM blobs may have finite elapsed knownDurationSec; only fail if file is File or reason is too_long/empty
-      if (!durCheck.valid && (file instanceof File || durCheck.reason === 'too_long' || durCheck.reason === 'empty')) {
+    // Enforce <= 60s duration cap ONLY for Short Reels (Long Videos have no short-duration cap)
+    if (!isLongVideo) {
+      if (knownDurationSec !== undefined && knownDurationSec > MAX_VIDEO_UPLOAD_DURATION_SEC + 0.1) {
         return {
           success: false,
-          error: durCheck.error || 'Invalid video file or exceeds 60 seconds limit.',
+          error: `Video duration (${Math.round(knownDurationSec)}s) exceeds the 60-second limit.`,
           mediaUrl: post.mediaUrl,
           downloadURL: post.downloadURL || post.mediaUrl,
         };
+      }
+
+      if (file instanceof File || knownDurationSec === undefined || knownDurationSec <= 0) {
+        const durCheck = await validateVideoDuration(file, MAX_VIDEO_UPLOAD_DURATION_SEC);
+        if (!durCheck.valid && (file instanceof File || durCheck.reason === 'too_long' || durCheck.reason === 'empty')) {
+          return {
+            success: false,
+            error: durCheck.error || 'Invalid video file or exceeds 60 seconds limit.',
+            mediaUrl: post.mediaUrl,
+            downloadURL: post.downloadURL || post.mediaUrl,
+          };
+        }
       }
     }
   }
@@ -345,17 +365,20 @@ export async function runStepByStepMediaUpload({
   );
 
   if (file) {
-    registerActiveMediaBlob(post.id, file);
-    if (isVideo) {
-      registerActiveMediaBlob(`reel-${post.id}`, file);
+    // Skip IndexedDB duplicate copy for very large Long Videos (>80 MB) so mobile browsers don't hit quota crashes
+    if (!isLongVideo || file.size <= 80 * 1024 * 1024) {
+      registerActiveMediaBlob(post.id, file);
+      if (isVideo && !isLongVideo) {
+        registerActiveMediaBlob(`reel-${post.id}`, file);
+      }
+      await Promise.all([
+        saveBlobToIndexedDB(post.id, file).catch(() => {}),
+        isVideo && !isLongVideo ? saveBlobToIndexedDB(`reel-${post.id}`, file).catch(() => {}) : Promise.resolve(),
+      ]);
     }
-    await Promise.all([
-      saveBlobToIndexedDB(post.id, file).catch(() => {}),
-      isVideo ? saveBlobToIndexedDB(`reel-${post.id}`, file).catch(() => {}) : Promise.resolve(),
-    ]);
   }
 
-  await wait(420, signal);
+  await wait(isLongVideo ? 160 : 420, signal);
   if (signal?.aborted) {
     return { success: false, cancelled: true, mediaUrl: post.mediaUrl, downloadURL: post.downloadURL || post.mediaUrl };
   }
@@ -375,7 +398,7 @@ export async function runStepByStepMediaUpload({
     post.downloadURL && !post.downloadURL.startsWith('blob:') ? post.downloadURL : finalMediaUrl;
 
   if (file) {
-    const targetFolder = uploadFolder || (isVideo ? 'reels' : 'photos');
+    const targetFolder = uploadFolder || (isLongVideo ? 'videos' : isVideo ? 'reels' : 'photos');
     let maxProgressPct = 36;
     const updateUploadProgress = (pctRaw: number, loaded?: number) => {
       const mapped = 36 + Math.round((Math.max(0, Math.min(100, pctRaw)) / 100) * 48);

@@ -2,6 +2,7 @@ import type { Session, User as SupabaseRawUser } from '@supabase/supabase-js';
 import {
   supabase,
   SUPABASE_URL,
+  SUPABASE_ANON_KEY,
   SUPABASE_STORAGE_BUCKET,
   SUPABASE_PKCE_VERIFIER_KEY,
   isSupabaseConfigured,
@@ -11,6 +12,12 @@ import { Post, User, Comment, Conversation, Message } from '../types';
 import { ADMIN_EMAIL, isSuperAdmin } from '../constants/admin';
 import { normalizePlayableUrl } from '../utils/persistentMediaStore';
 import { moderationService } from './moderationService';
+import {
+  CreatorMonetizationRecord,
+  MONETIZATION_POLICY,
+  PayoutMethodType,
+  createEmptyMonetizationRecord,
+} from './monetizationService';
 import {
   recordDebugError,
   recordDebugLastRedirectTo,
@@ -1126,6 +1133,20 @@ function mapUserRow(row: any): User {
 }
 
 function mapPostRow(row: any): Post {
+  const rawTags: string[] = Array.isArray(row.tags) ? row.tags.map(String) : [];
+  const isLongVideo = rawTags.some((t) => t === '__vtype:long');
+  const durTag = rawTags.find((t) => /^__dur:\d+$/.test(t));
+  const durationSeconds = durTag ? Number(durTag.split(':')[1]) : undefined;
+  const visibleTags = rawTags.filter((t) => !t.startsWith('__vtype:') && !t.startsWith('__dur:'));
+  const rawCaption = String(row.caption || '');
+  let title: string | undefined;
+  let description: string | undefined;
+  if (isLongVideo && rawCaption) {
+    const parts = rawCaption.split(/\n{2,}/);
+    title = parts[0]?.trim() || rawCaption.trim();
+    description = parts.slice(1).join('\n\n').trim() || undefined;
+  }
+
   return {
     id: String(row.id),
     userId: String(row.user_id || ''),
@@ -1142,8 +1163,8 @@ function mapPostRow(row: any): Post {
     mediaUrl: String(row.media_url || ''),
     downloadURL: String(row.download_url || row.media_url || ''),
     thumbnailUrl: String(row.thumbnail_url || ''),
-    caption: String(row.caption || ''),
-    tags: Array.isArray(row.tags) ? row.tags : [],
+    caption: rawCaption,
+    tags: visibleTags,
     category: row.category || undefined,
     likesCount: Number(row.likes_count || 0),
     commentsCount: Number(row.comments_count || 0),
@@ -1163,6 +1184,7 @@ function mapPostRow(row: any): Post {
     createdAt: Number(row.created_at_ms || Date.now()),
     createdAtIso: String(row.created_at_iso || new Date().toISOString()),
     isUserCreated: true,
+    ...(isLongVideo ? { videoType: 'long' as const, title, description, durationSeconds } : {}),
   };
 }
 
@@ -1781,8 +1803,24 @@ export async function savePost(post: Post): Promise<void> {
       media_url: permanentUrl,
       download_url: normDownload && !normDownload.startsWith('blob:') ? normDownload : permanentUrl,
       thumbnail_url: normThumb && !normThumb.startsWith('blob:') ? normThumb : '',
-      caption: String(post.caption || ''),
-      tags: Array.isArray(post.tags) ? post.tags : [],
+      caption:
+        post.videoType === 'long' && post.title
+          ? post.description?.trim()
+            ? `${post.title.trim()}\n\n${post.description.trim()}`
+            : post.title.trim()
+          : String(post.caption || ''),
+      tags: (() => {
+        const baseTags = Array.isArray(post.tags)
+          ? post.tags.filter((t) => !t.startsWith('__vtype:') && !t.startsWith('__dur:'))
+          : [];
+        if (post.videoType === 'long') {
+          baseTags.push('__vtype:long');
+          if (typeof post.durationSeconds === 'number' && post.durationSeconds > 0) {
+            baseTags.push(`__dur:${Math.round(post.durationSeconds)}`);
+          }
+        }
+        return baseTags;
+      })(),
       category: post.category || null,
       likes_count: Number(post.likesCount || 0),
       comments_count: Array.isArray(post.comments) ? post.comments.length : 0,
@@ -2582,11 +2620,12 @@ const UPLOAD_SIZE_LIMITS_BYTES = {
   avatarOrThumbnail: 10 * 1024 * 1024,
   audio: 25 * 1024 * 1024,
   video: 105 * 1024 * 1024,
+  longVideo: 500 * 1024 * 1024,
 };
 
 export async function uploadMediaToSupabaseStorage(
   fileOrBlob: File | Blob,
-  folder: 'reels' | 'photos' | 'thumbnails' | 'stories' | 'avatars' | 'audio' = 'reels',
+  folder: 'reels' | 'videos' | 'photos' | 'thumbnails' | 'stories' | 'avatars' | 'audio' = 'reels',
   onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
   mediaId?: string,
   signal?: AbortSignal
@@ -2644,6 +2683,8 @@ export async function uploadMediaToSupabaseStorage(
 
   const maxLimit = isAudioMime
     ? UPLOAD_SIZE_LIMITS_BYTES.audio
+    : folder === 'videos' && isVideoMime
+    ? UPLOAD_SIZE_LIMITS_BYTES.longVideo
     : isVideoMime
     ? UPLOAD_SIZE_LIMITS_BYTES.video
     : folder === 'avatars' || folder === 'thumbnails'
@@ -2675,6 +2716,81 @@ export async function uploadMediaToSupabaseStorage(
   // 1. Primary: Direct upload to Supabase Storage bucket ("media")
   if (supabase) {
     try {
+      // Use XHR for large videos so users get true 0–100% byte progress & instant Cancel support
+      if (folder === 'videos' && SUPABASE_URL && SUPABASE_ANON_KEY && typeof XMLHttpRequest !== 'undefined') {
+        const accessToken = (await cachedAuthUser?.getIdToken().catch(() => '')) || SUPABASE_ANON_KEY;
+        const xhrResult = await new Promise<{ ok: boolean; status: number; message?: string; aborted?: boolean }>((resolve) => {
+          if (signal?.aborted) {
+            resolve({ ok: false, status: 0, aborted: true, message: 'Upload cancelled.' });
+            return;
+          }
+          const xhr = new XMLHttpRequest();
+          const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/');
+          xhr.open('POST', `${SUPABASE_URL}/storage/v1/object/${SUPABASE_STORAGE_BUCKET}/${encodedPath}`, true);
+          xhr.setRequestHeader('apikey', SUPABASE_ANON_KEY);
+          xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+          xhr.setRequestHeader('Content-Type', contentType);
+          xhr.setRequestHeader('x-upsert', 'true');
+
+          const onAbort = () => {
+            try { xhr.abort(); } catch {}
+            resolve({ ok: false, status: 0, aborted: true, message: 'Upload cancelled.' });
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+
+          xhr.upload.onprogress = (evt) => {
+            if (evt.lengthComputable && evt.total > 0 && onProgress) {
+              const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
+              onProgress(pct, evt.loaded, evt.total);
+            }
+          };
+
+          xhr.onload = () => {
+            signal?.removeEventListener('abort', onAbort);
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve({ ok: true, status: xhr.status });
+            } else {
+              let msg = `Supabase Storage HTTP ${xhr.status}`;
+              try {
+                const body = JSON.parse(xhr.responseText || '{}');
+                msg = body.message || body.error || msg;
+              } catch {}
+              resolve({ ok: false, status: xhr.status, message: msg });
+            }
+          };
+
+          xhr.onerror = () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve({ ok: false, status: 0, message: 'Network error while uploading video.' });
+          };
+
+          xhr.send(fileOrBlob);
+        });
+
+        if (xhrResult.aborted) {
+          return { url: '', errorCode: 'ABORTED', errorMessage: 'Upload cancelled.' };
+        }
+        if (xhrResult.ok) {
+          const { data: pubData } = supabase.storage
+            .from(SUPABASE_STORAGE_BUCKET)
+            .getPublicUrl(storagePath);
+          if (pubData?.publicUrl) {
+            if (onProgress) onProgress(100, fileOrBlob.size, fileOrBlob.size);
+            return { url: pubData.publicUrl, path: storagePath };
+          }
+        } else {
+          const friendly =
+            xhrResult.status === 413 || /maximum allowed size|payload too large|entity too large/i.test(xhrResult.message || '')
+              ? 'File size exceeds the server/bucket limit. Try compressing the video or selecting a smaller file.'
+              : xhrResult.message || 'Video upload failed.';
+          return {
+            url: '',
+            errorCode: xhrResult.status === 413 ? 'FILE_TOO_LARGE' : `HTTP_${xhrResult.status}`,
+            errorMessage: friendly,
+          };
+        }
+      }
+
       if (onProgress) onProgress(15, 0, fileOrBlob.size);
       const { error } = await supabase.storage
         .from(SUPABASE_STORAGE_BUCKET)
@@ -3095,3 +3211,164 @@ export async function submitAccountDeletionRequest(
     return { success: false, ticketId };
   }
 }
+
+// ==============================================================================
+// CREATOR MONETIZATION (YouTube-style Earn / Studio)
+// ==============================================================================
+function mapMonetizationRow(row: any, fallbackUserId: string): CreatorMonetizationRecord {
+  const status =
+    row?.status === 'active' || row?.status === 'in_review' ? row.status : 'not_eligible';
+  return {
+    userId: String(row?.user_id || fallbackUserId),
+    status,
+    watchSeconds: Math.max(0, Number(row?.watch_seconds || 0)),
+    shortsViews: Math.max(0, Number(row?.shorts_views || 0)),
+    estimatedRevenue: Math.max(0, Number(row?.estimated_revenue || 0)),
+    estimatedRevenueWatch: Math.max(0, Number(row?.estimated_revenue_watch || 0)),
+    estimatedRevenueShorts: Math.max(0, Number(row?.estimated_revenue_shorts || 0)),
+    estimatedRevenueTips: Math.max(0, Number(row?.estimated_revenue_tips || 0)),
+    rpmEstimate: MONETIZATION_POLICY.DEFAULT_WATCH_RPM_INR,
+    cpmEstimate: MONETIZATION_POLICY.DEFAULT_WATCH_CPM_INR,
+    payoutMethodType:
+      row?.payout_method_type === 'upi' || row?.payout_method_type === 'bank'
+        ? row.payout_method_type
+        : null,
+    payoutMethodMasked: String(row?.payout_method_masked || ''),
+    taxIdMasked: String(row?.tax_id_masked || ''),
+    strikes: Math.max(0, Number(row?.strikes || 0)),
+    verifiedByServer: Boolean(row?.verified_by_server),
+    appliedAt: row?.applied_at ? String(row.applied_at) : null,
+    updatedAt: row?.updated_at ? String(row.updated_at) : null,
+  };
+}
+
+export async function fetchCreatorMonetization(userId: string): Promise<{
+  record: CreatorMonetizationRecord;
+  tableAvailable: boolean;
+}> {
+  const empty = createEmptyMonetizationRecord(userId);
+  if (!supabase || !userId) {
+    return { record: empty, tableAvailable: false };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('creator_monetization')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      // Gracefully handle environments where supabase/schema.sql hasn't added creator_monetization yet
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        return { record: empty, tableAvailable: false };
+      }
+      logDbFailure('creator_monetization', 'select', error);
+      return { record: empty, tableAvailable: false };
+    }
+
+    if (!data) {
+      return { record: empty, tableAvailable: true };
+    }
+
+    return { record: mapMonetizationRow(data, userId), tableAvailable: true };
+  } catch (err) {
+    logDbFailure('creator_monetization', 'select', err);
+    return { record: empty, tableAvailable: false };
+  }
+}
+
+/**
+ * Save ONLY masked payout display metadata to Supabase.
+ * TODO: Send raw bank/UPI/tax fields directly to a secured backend / Edge Function
+ * backed by your payout provider (e.g. RazorpayX / Stripe Connect) — never store
+ * raw bank account numbers or PAN/tax IDs in client-accessible tables.
+ */
+export async function saveCreatorPayoutDetails(
+  userId: string,
+  details: {
+    payoutMethodType: PayoutMethodType;
+    payoutMethodMasked: string;
+    taxIdMasked: string;
+  }
+): Promise<{ success: boolean; error?: string; persistedRemote?: boolean }> {
+  if (!userId) return { success: false, error: 'Please sign in first.' };
+  if (!supabase) return { success: true, persistedRemote: false };
+
+  try {
+    const { error } = await supabase.from('creator_monetization').upsert(
+      {
+        user_id: userId,
+        payout_method_type: details.payoutMethodType,
+        payout_method_masked: details.payoutMethodMasked,
+        tax_id_masked: details.taxIdMasked,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id' }
+    );
+
+    if (error) {
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        return { success: true, persistedRemote: false };
+      }
+      logDbFailure('creator_monetization', 'upsert:payout', error);
+      return { success: false, error: 'Could not save payout method. Please try again.' };
+    }
+
+    return { success: true, persistedRemote: true };
+  } catch (err) {
+    logDbFailure('creator_monetization', 'upsert:payout', err);
+    return { success: false, error: 'Network error while saving payout method.' };
+  }
+}
+
+/**
+ * Request monetization review ('in_review').
+ * Clients can NEVER set status = 'active' directly (enforced by DB trigger).
+ * TODO: Trigger Supabase Edge Function `verify-creator-monetization` (using service_role)
+ * to independently validate followers, 365d public watch hours, 90d Shorts views,
+ * Google/2-step verification, and copyright/UGC strikes before approving payouts.
+ */
+export async function submitMonetizationApplication(
+  userId: string
+): Promise<{ success: boolean; error?: string; status: 'in_review'; persistedRemote?: boolean }> {
+  if (!userId) {
+    return { success: false, error: 'Sign in with Google required.', status: 'in_review' };
+  }
+  if (!supabase) {
+    return { success: true, status: 'in_review', persistedRemote: false };
+  }
+
+  try {
+    const { error } = await supabase.from('creator_monetization').upsert(
+      {
+        user_id: userId,
+        status: 'in_review',
+        applied_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id' }
+    );
+
+    if (error) {
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        return { success: true, status: 'in_review', persistedRemote: false };
+      }
+      logDbFailure('creator_monetization', 'upsert:apply', error);
+      return {
+        success: false,
+        error: 'Application submit nahi ho payi. Dobara try karein.',
+        status: 'in_review',
+      };
+    }
+
+    return { success: true, status: 'in_review', persistedRemote: true };
+  } catch (err) {
+    logDbFailure('creator_monetization', 'upsert:apply', err);
+    return {
+      success: false,
+      error: 'Network error while submitting application.',
+      status: 'in_review',
+    };
+  }
+}
+

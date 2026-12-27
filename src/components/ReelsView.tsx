@@ -1500,6 +1500,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                 isActive={isCurrent}
                 isMuted={isMuted}
                 onToggleMute={() => setIsMuted((m) => !m)}
+                onSkipAd={() => {
+                  const nextEl = reelItemRefs.current[index + 1];
+                  if (nextEl) {
+                    nextEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }
+                }}
               />
             </div>
           );

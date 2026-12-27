@@ -160,6 +160,10 @@ export interface Post {
   createdAt?: number;
   createdAtIso?: string;
   isUserCreated?: boolean;
+  videoType?: 'short' | 'long';
+  title?: string;
+  description?: string;
+  durationSeconds?: number;
 }
 
 export interface Reel {

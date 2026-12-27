@@ -25,6 +25,7 @@ import {
   Lock,
   Globe,
   Loader2,
+  Film,
 } from 'lucide-react';
 import { Post, User, ContentCategory } from '../types';
 import { SupportedLanguage, translations } from '../translations';
@@ -40,6 +41,7 @@ import {
   generateVideoThumbnail,
 } from '../utils/imageCompressor';
 import { safeSlice, safeEncodeURIComponent } from '../utils/safeEncoding';
+import { formatVideoDurationBadge } from '../utils/videoCompressor';
 import {
   resolvePlayableMediaUrl,
   getBlobFromIndexedDB,
@@ -58,6 +60,7 @@ interface FeedPostCardProps {
   onOpenDetail: (post: Post) => void;
   onOpenFullScreen?: (post: Post) => void;
   onOpenReel?: (post: Post) => void;
+  onOpenLongVideo?: (post: Post) => void;
   onOpenComments?: (post: Post) => void;
   onViewUser: (username: string, userObj?: User) => void;
   onNotInterested?: (postId: string, category?: ContentCategory) => void;
@@ -81,6 +84,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   onOpenDetail,
   onOpenFullScreen,
   onOpenReel,
+  onOpenLongVideo,
   onOpenComments,
   onViewUser,
   onNotInterested,
@@ -93,6 +97,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   onToggleFollow,
   currentLanguage = 'en',
 }) => {
+  const isLongVideo = post.mediaType === 'video' && post.videoType === 'long';
   const [commentText, setCommentText] = useState('');
   const [showFullCaption, setShowFullCaption] = useState(false);
   const [showHeartBurst, setShowHeartBurst] = useState(false);
@@ -138,7 +143,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   };
 
   const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>(() =>
-    post.mediaType === 'video' ? computeInitialVideoUrl(post) : ''
+    post.mediaType === 'video' && !isLongVideo ? computeInitialVideoUrl(post) : ''
   );
   const resolvedVideoSrcRef = useRef<string>(resolvedVideoSrc);
   resolvedVideoSrcRef.current = resolvedVideoSrc;
@@ -146,12 +151,12 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   const checkedIdbRef = useRef<boolean>(false);
 
   useEffect(() => {
-    if (post.mediaType !== 'video') return;
+    if (post.mediaType !== 'video' || isLongVideo) return;
     errorRetryStageRef.current = 0;
     checkedIdbRef.current = false;
     setVideoError(false);
     setResolvedVideoSrc(computeInitialVideoUrl(post));
-  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType]);
+  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType, isLongVideo]);
 
   // Effective poster thumbnail state to guarantee zero black screens
   const [posterThumbnail, setPosterThumbnail] = useState<string>(() => {
@@ -177,6 +182,11 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       return;
     }
 
+    if (isLongVideo) {
+      setPosterThumbnail(createVideoFallbackDataUrl(post.title || post.caption || 'Long Video'));
+      return;
+    }
+
     let isMounted = true;
     const candidateSource = computeInitialVideoUrl(post);
     if (candidateSource) {
@@ -198,7 +208,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [post.id, post.mediaType, post.thumbnailUrl, post.mediaUrl, post.downloadURL, post.caption]);
+  }, [post.id, post.mediaType, post.thumbnailUrl, post.mediaUrl, post.downloadURL, post.caption, post.title, isLongVideo]);
 
   // Immediately open video in fullscreen Reels viewer starting from that specific reel
   const handleTriggerOpenReel = (e?: React.MouseEvent) => {
@@ -216,6 +226,15 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       } catch {}
     }
     setIsPlaying(false);
+
+    if (isLongVideo) {
+      if (onOpenLongVideo) {
+        onOpenLongVideo(post);
+      } else {
+        onOpenDetail(post);
+      }
+      return;
+    }
 
     if (onOpenReel) {
       onOpenReel(post);
@@ -245,7 +264,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   }, [isMuted]);
 
   useEffect(() => {
-    if (post.mediaType !== 'video') return;
+    if (post.mediaType !== 'video' || isLongVideo) return;
     const handlePauseAll = (evt: Event) => {
       const detail = (evt as CustomEvent<{ excludeElement?: HTMLMediaElement | null }>).detail;
       if (detail?.excludeElement && detail.excludeElement === videoRef.current) {
@@ -260,10 +279,10 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     };
     window.addEventListener('app:pause-all-media', handlePauseAll);
     return () => window.removeEventListener('app:pause-all-media', handlePauseAll);
-  }, [post.mediaType]);
+  }, [post.mediaType, isLongVideo]);
 
   useEffect(() => {
-    if (post.mediaType !== 'video') return;
+    if (post.mediaType !== 'video' || isLongVideo) return;
 
     const currentMediaContainer = mediaContainerRef.current;
     if (!currentMediaContainer) return;
@@ -313,11 +332,11 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     return () => {
       observer.disconnect();
     };
-  }, [post.mediaType]);
+  }, [post.mediaType, isLongVideo]);
 
   // Check and restore playable URL from IndexedDB or server route ONLY when the normalized URL genuinely changes
   useEffect(() => {
-    if (post.mediaType !== 'video') return;
+    if (post.mediaType !== 'video' || isLongVideo) return;
     let isMounted = true;
     errorRetryStageRef.current = 0;
     isUserPausedRef.current = false;
@@ -346,7 +365,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType]);
+  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType, isLongVideo]);
 
   // Track video watch time continuously for personalization & automatic Home Feed sorting
   const watchStartTimeRef = useRef<number | null>(null);
@@ -540,7 +559,10 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     setCommentText('');
   };
 
-  const isLongCaption = (post.caption || '').length > 90;
+  const displayCaption = isLongVideo
+    ? (post.description || (post.title && post.caption === post.title ? '' : (post.caption || '')))
+    : (post.caption || '');
+  const isLongCaption = displayCaption.length > 90;
 
   const handleReportPostAction = () => {
     setShowOptionsMenu(false);
@@ -695,13 +717,55 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         </div>
       </div>
 
-      {/* Post Media Container (Locked Instagram ratio: object-cover, w-full, max-h-[520px]) */}
+      {/* Post Media Container (16:9 YouTube-style thumbnail for Long Videos; Locked square ratio for Shorts/Photos) */}
       <div
         ref={mediaContainerRef}
         onClick={handleMediaClick}
-        className="relative w-full aspect-square max-h-[520px] bg-neutral-950 flex items-center justify-center cursor-pointer select-none overflow-hidden"
+        className={`relative w-full ${
+          isLongVideo ? 'aspect-video' : 'aspect-square max-h-[520px]'
+        } bg-neutral-950 flex items-center justify-center cursor-pointer select-none overflow-hidden`}
       >
-        {post.mediaType === 'video' ? (
+        {isLongVideo ? (
+          <div className="relative w-full h-full bg-neutral-950 overflow-hidden group">
+            <img
+              src={
+                posterThumbnail ||
+                (isImageUrl(post.thumbnailUrl)
+                  ? post.thumbnailUrl!
+                  : createVideoFallbackDataUrl(post.title || post.caption || 'Long Video'))
+              }
+              alt={post.title || post.caption || 'Video thumbnail'}
+              loading="lazy"
+              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
+              onError={(e) => {
+                e.currentTarget.src = createVideoFallbackDataUrl(
+                  post.title || post.caption || 'Long Video'
+                );
+              }}
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-black/10 to-black/25 pointer-events-none" />
+
+            {/* Top-left subtle badge */}
+            <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md text-white text-[11px] font-semibold border border-white/15">
+              <Film className="w-3.5 h-3.5 text-sky-400" />
+              <span>Long Video</span>
+            </div>
+
+            {/* Center Play Button */}
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
+              <div className="w-14 h-14 rounded-full bg-black/65 group-hover:bg-black/85 backdrop-blur-md flex items-center justify-center text-white border border-white/25 shadow-2xl transition-all group-hover:scale-110">
+                <Play className="w-7 h-7 fill-white ml-1 text-white" />
+              </div>
+            </div>
+
+            {/* Duration Badge (Bottom Right, YouTube-style) */}
+            {Boolean(post.durationSeconds && post.durationSeconds > 0) && (
+              <div className="absolute bottom-2.5 right-2.5 z-20 px-2 py-0.5 rounded-md bg-black/85 text-white text-[11px] font-bold tracking-wide tabular-nums border border-white/10">
+                {formatVideoDurationBadge(post.durationSeconds)}
+              </div>
+            )}
+          </div>
+        ) : post.mediaType === 'video' ? (
           videoError && !resolvedVideoSrc && !post.mediaUrl && !post.downloadURL ? (
             <div className="w-full h-full relative flex items-center justify-center bg-neutral-900">
               <img
@@ -1039,29 +1103,31 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
           </div>
         )}
 
-        {/* Fullscreen Expand Button Overlay */}
-        <button
-          id={`feed-fullscreen-btn-${post.id}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (post.mediaType === 'video') {
-              handleTriggerOpenReel(e);
-            } else if (onOpenFullScreen) {
-              onOpenFullScreen({
-                ...post,
-                mediaUrl: post.mediaUrl,
-              });
-            } else {
-              onOpenDetail(post);
-            }
-          }}
-          aria-label="Open full-screen viewer"
-          title={post.mediaType === 'video' ? 'Watch Reel' : 'Open immersive full-screen viewer'}
-          className="absolute bottom-3 left-3 z-30 px-2.5 py-1 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md text-white transition active:scale-95 flex items-center gap-1.5 border border-white/15 text-[11px] font-medium shadow-md group cursor-pointer"
-        >
-          <Maximize2 className="w-3.5 h-3.5 text-amber-300 group-hover:scale-110 transition" />
-          <span className="hidden sm:inline">{post.mediaType === 'video' ? 'Reels' : 'Full Screen'}</span>
-        </button>
+        {/* Fullscreen Expand Button Overlay (Hidden on Long Video cards so duration badge stays clean) */}
+        {!isLongVideo && (
+          <button
+            id={`feed-fullscreen-btn-${post.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (post.mediaType === 'video') {
+                handleTriggerOpenReel(e);
+              } else if (onOpenFullScreen) {
+                onOpenFullScreen({
+                  ...post,
+                  mediaUrl: post.mediaUrl,
+                });
+              } else {
+                onOpenDetail(post);
+              }
+            }}
+            aria-label="Open full-screen viewer"
+            title={post.mediaType === 'video' ? 'Watch Reel' : 'Open immersive full-screen viewer'}
+            className="absolute bottom-3 left-3 z-30 px-2.5 py-1 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md text-white transition active:scale-95 flex items-center gap-1.5 border border-white/15 text-[11px] font-medium shadow-md group cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5 text-amber-300 group-hover:scale-110 transition" />
+            <span className="hidden sm:inline">{post.mediaType === 'video' ? 'Reels' : 'Full Screen'}</span>
+          </button>
+        )}
       </div>
 
       {/* Action Buttons Row */}
@@ -1156,29 +1222,49 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
           {(post.likesCount ?? 0).toLocaleString()} {(post.likesCount ?? 0) === 1 ? t.like : t.like}s
         </div>
 
-        {/* Caption */}
-        <div className="text-sm text-neutral-900 dark:text-neutral-100">
+        {/* Bold Video Title (for Long Videos) */}
+        {isLongVideo && post.title && (
           <button
-            onClick={handleCreatorClick}
-            className="font-semibold mr-1.5 hover:underline cursor-pointer"
-            title={`View @${post.username || 'creator'}'s profile`}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onOpenLongVideo) {
+                onOpenLongVideo(post);
+              } else {
+                onOpenDetail(post);
+              }
+            }}
+            className="block text-left font-bold text-sm sm:text-[15px] text-neutral-900 dark:text-white leading-snug mb-1 hover:text-sky-600 dark:hover:text-sky-400 transition cursor-pointer"
           >
-            {post.username || 'creator'}
+            {post.title}
           </button>
-          <span>
-            {showFullCaption || !isLongCaption
-              ? (post.caption || '')
-              : `${safeSlice(post.caption || '', 90)}...`}
-          </span>
-          {isLongCaption && (
+        )}
+
+        {/* Caption */}
+        {displayCaption && (
+          <div className="text-sm text-neutral-900 dark:text-neutral-100">
             <button
-              onClick={() => setShowFullCaption((prev) => !prev)}
-              className="text-neutral-500 dark:text-neutral-400 text-xs ml-1 hover:underline font-medium"
+              onClick={handleCreatorClick}
+              className="font-semibold mr-1.5 hover:underline cursor-pointer"
+              title={`View @${post.username || 'creator'}'s profile`}
             >
-              {showFullCaption ? t.less : t.moreCaption}
+              {post.username || 'creator'}
             </button>
-          )}
-        </div>
+            <span>
+              {showFullCaption || !isLongCaption
+                ? displayCaption
+                : `${safeSlice(displayCaption, 90)}...`}
+            </span>
+            {isLongCaption && (
+              <button
+                onClick={() => setShowFullCaption((prev) => !prev)}
+                className="text-neutral-500 dark:text-neutral-400 text-xs ml-1 hover:underline font-medium"
+              >
+                {showFullCaption ? t.less : t.moreCaption}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Tags */}
         {Array.isArray(post.tags) && post.tags.length > 0 && (

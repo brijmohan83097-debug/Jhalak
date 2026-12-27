@@ -21,6 +21,7 @@ interface AdMobNativeReelAdProps {
   isMuted: boolean;
   onToggleMute: () => void;
   onAdClick?: (ad: AdMobNativeAd) => void;
+  onSkipAd?: () => void;
 }
 
 export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
@@ -29,7 +30,21 @@ export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
   isMuted,
   onToggleMute,
   onAdClick,
+  onSkipAd,
 }) => {
+  const [skipSecondsLeft, setSkipSecondsLeft] = useState(3);
+
+  useEffect(() => {
+    if (!isActive) {
+      setSkipSecondsLeft(3);
+      return;
+    }
+    setSkipSecondsLeft(3);
+    const timer = window.setInterval(() => {
+      setSkipSecondsLeft((s) => (s <= 1 ? 0 : s - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isActive, ad.id]);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [isLiked, setIsLiked] = useState(ad.isLiked || false);
@@ -119,13 +134,21 @@ export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
     }
   };
 
+  const safeDestinationUrl = /^https:\/\//i.test(ad.destinationUrl || '')
+    ? ad.destinationUrl
+    : 'https://policies.google.com/technologies/ads';
+
   const handleCtaClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (onAdClick) {
       onAdClick(ad);
-    } else {
-      window.open(ad.destinationUrl, '_blank', 'noopener,noreferrer');
+      return;
     }
+    const anchor = document.createElement('a');
+    anchor.href = safeDestinationUrl;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.click();
   };
 
   return (
@@ -188,15 +211,32 @@ export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
         </div>
       )}
 
-      {/* Top Header: Sponsored Pill & AdChoices */}
+      {/* Top Header: Sponsored Pill, Skippable Control & AdChoices */}
       <div className="absolute top-4 inset-x-4 flex items-center justify-between z-30 text-white">
         <div className="flex items-center gap-2">
           <span className="bg-amber-400 text-black text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-xs uppercase tracking-tight">
             Ad
           </span>
           <span className="text-xs font-bold text-white tracking-wide drop-shadow-md">
-            Sponsored Reel
+            Sponsored
           </span>
+          {onSkipAd && (
+            <button
+              type="button"
+              disabled={skipSecondsLeft > 0}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSkipAd();
+              }}
+              className={`ml-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border transition ${
+                skipSecondsLeft > 0
+                  ? 'bg-black/50 text-white/75 border-white/20 cursor-default'
+                  : 'bg-white text-black border-white hover:bg-neutral-200 cursor-pointer'
+              }`}
+            >
+              {skipSecondsLeft > 0 ? `Skip in ${skipSecondsLeft}s` : 'Skip Ad'}
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2">

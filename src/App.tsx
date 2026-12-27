@@ -12,6 +12,9 @@ import { adMobService, ADMOB_CONFIG } from './services/adMobService';
 import { StoryViewerModal } from './components/StoryViewerModal';
 import { StoriesBar } from './components/StoriesBar';
 import { CameraModal } from './components/CameraModal';
+import { DualUploadPickerModal } from './components/DualUploadPickerModal';
+import { LongVideoUploadModal } from './components/LongVideoUploadModal';
+import { LongVideoWatchModal } from './components/LongVideoWatchModal';
 import { PhotoToReelModal } from './components/PhotoToReelModal';
 import { ExploreView } from './components/ExploreView';
 import { ProfileView } from './components/ProfileView';
@@ -409,6 +412,9 @@ export default function App() {
   // Modals & Overlays state
   const [activeStoryIndex, setActiveStoryIndex] = useState<number | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [isUploadPickerOpen, setIsUploadPickerOpen] = useState(false);
+  const [isLongVideoUploadOpen, setIsLongVideoUploadOpen] = useState(false);
+  const [activeLongVideoPost, setActiveLongVideoPost] = useState<Post | null>(null);
   const [createInitialAudio, setCreateInitialAudio] = useState<
     string | { title: string; artist?: string; audioUrl?: string; coverUrl?: string } | undefined
   >(undefined);
@@ -1979,9 +1985,13 @@ export default function App() {
     });
   };
 
-  // Immediately redirect to full-screen ReelsView for video post
+  // Immediately redirect to full-screen ReelsView for short video post (or Watch Player for Long Video)
   const handleOpenReelFromPost = (post: Post) => {
     pauseAllMedia();
+    if (post.videoType === 'long') {
+      setActiveLongVideoPost(post);
+      return;
+    }
     const cleanPostId = getCanonicalMediaId(post.id) || post.id;
     const rawDownload = String(post.downloadURL || '').trim();
     const rawMedia = String(post.mediaUrl || '').trim();
@@ -3246,10 +3256,10 @@ export default function App() {
     setCurrentTab(tab);
   };
 
-  // Open Full-Screen Instagram Camera Modal directly in REEL mode
+  // Open Dual Upload Picker (Short Reel 9:16 vs Long Video 16:9)
   const handleOpenCreateModal = () => {
     pauseAllMedia();
-    setIsCreateModalOpen(true);
+    setIsUploadPickerOpen(true);
   };
 
   // Handle "Use Audio" action from Reels - directly opens full-screen camera in REEL mode with audio pre-selected
@@ -3399,10 +3409,10 @@ export default function App() {
     // Update currentUser state
     setCurrentUser(updatedUser);
 
-    // Ensure video posts appear simultaneously in Reels Feed
+    // Ensure short video posts appear simultaneously in Reels Feed (Long Videos stay in Home feed Watch Player)
     const effectiveReel: Reel | undefined =
       newReel ||
-      (stampedPost.mediaType === 'video'
+      (stampedPost.mediaType === 'video' && stampedPost.videoType !== 'long'
         ? {
             id: stampedPost.id,
             userId: currentUser.id,
@@ -4750,6 +4760,11 @@ export default function App() {
                           }}
                           onOpenDetail={(p) => {
                             if (p.mediaType === 'video') {
+                              if (p.videoType === 'long') {
+                                pauseAllMedia();
+                                setActiveLongVideoPost(p);
+                                return;
+                              }
                               handleOpenReelFromPost(p);
                               return;
                             }
@@ -4757,8 +4772,17 @@ export default function App() {
                             setSelectedPostDetail(p);
                           }}
                           onOpenReel={handleOpenReelFromPost}
+                          onOpenLongVideo={(p) => {
+                            pauseAllMedia();
+                            setActiveLongVideoPost(p);
+                          }}
                           onOpenFullScreen={(p) => {
                             if (p.mediaType === 'video') {
+                              if (p.videoType === 'long') {
+                                pauseAllMedia();
+                                setActiveLongVideoPost(p);
+                                return;
+                              }
                               handleOpenReelFromPost(p);
                               return;
                             }
@@ -4999,6 +5023,50 @@ export default function App() {
           onMarkSeen={handleMarkStorySeen}
         />
       )}
+
+      {/* MODAL 1B: Dual Upload Picker (Short Reel 9:16 vs Long Video 16:9) */}
+      <DualUploadPickerModal
+        isOpen={isUploadPickerOpen}
+        onClose={() => setIsUploadPickerOpen(false)}
+        onSelectShortReel={() => {
+          setIsUploadPickerOpen(false);
+          setIsCreateModalOpen(true);
+        }}
+        onSelectLongVideo={() => {
+          setIsUploadPickerOpen(false);
+          setIsLongVideoUploadOpen(true);
+        }}
+      />
+
+      {/* MODAL 1C: YouTube-style Long Video Uploader */}
+      <LongVideoUploadModal
+        isOpen={isLongVideoUploadOpen}
+        currentUser={currentUser}
+        onClose={() => setIsLongVideoUploadOpen(false)}
+        onPostCreated={(newPost) => {
+          handlePostCreated(newPost);
+          setIsLongVideoUploadOpen(false);
+          setCurrentTab('home');
+        }}
+        onShowToast={showToast}
+      />
+
+      {/* MODAL 1D: YouTube-style Long Video Watch Player */}
+      <LongVideoWatchModal
+        post={
+          activeLongVideoPost
+            ? posts.find((p) => p.id === activeLongVideoPost.id) || activeLongVideoPost
+            : null
+        }
+        onClose={() => setActiveLongVideoPost(null)}
+        onToggleLike={handleToggleLike}
+        onToggleSave={handleToggleSave}
+        onShare={(p) => setSharePost(p)}
+        onViewUser={(username) => {
+          setActiveLongVideoPost(null);
+          handleViewUser(username);
+        }}
+      />
 
       {/* MODAL 2: Full-Screen Instagram Camera (directly in REEL mode, no white modal dialog) */}
       {isCreateModalOpen && (

@@ -11,6 +11,8 @@
 export const MAX_VIDEO_UPLOAD_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MAX_VIDEO_UPLOAD_SIZE_MB = 100;
 export const MAX_VIDEO_UPLOAD_DURATION_SEC = 60; // 60 seconds
+export const MAX_LONG_VIDEO_UPLOAD_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB
+export const MAX_LONG_VIDEO_UPLOAD_SIZE_MB = 500;
 
 export interface VideoCompressionOptions {
   /** Maximum dimension for the short edge (default: 720 for 720p) */
@@ -100,6 +102,19 @@ export function formatDurationLabel(totalSeconds: number): string {
   const mins = Math.floor(rounded / 60);
   const secs = rounded % 60;
   return secs > 0 ? `${mins}m ${secs}s (${rounded}s)` : `${mins}m (${rounded}s)`;
+}
+
+/**
+ * Formats seconds into compact YouTube-style duration badge (e.g. 0:45, 12:40, 1:04:22).
+ */
+export function formatVideoDurationBadge(totalSeconds?: number): string {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hrs > 0) return `${hrs}:${pad(mins)}:${pad(secs)}`;
+  return `${mins}:${pad(secs)}`;
 }
 
 /**
