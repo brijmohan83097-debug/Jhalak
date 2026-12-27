@@ -87,6 +87,7 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
   const [isApplying, setIsApplying] = useState(false);
   const [isSavingPayout, setIsSavingPayout] = useState(false);
   const [tableAvailable, setTableAvailable] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error' | 'info';
     text: string;
@@ -123,10 +124,11 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
     let active = true;
     setIsLoading(true);
     fetchCreatorMonetization(currentUser.id)
-      .then(({ record: fetched, tableAvailable: exists }) => {
+      .then(({ record: fetched, tableAvailable: exists, syncError: errMsg }) => {
         if (!active) return;
         setRecord(fetched);
         setTableAvailable(exists);
+        setSyncError(errMsg || null);
         if (fetched.payoutMethodType) {
           setMethodType(fetched.payoutMethodType);
         }
@@ -412,12 +414,22 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
         </div>
       )}
 
-      {!tableAvailable && !isLoading && (
+      {syncError && !isLoading && (
+        <div
+          id="monetization-sync-error-banner"
+          className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] flex items-start gap-2"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{syncError}</span>
+        </div>
+      )}
+
+      {!tableAvailable && !syncError && !isLoading && (
         <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] flex items-start gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            Supabase <code>creator_monetization</code> table abhi run nahi hui hai — local preview
-            dikh raha hai. Production sync ke liye <code>supabase/schema.sql</code> run karein.
+            Supabase <code>creator_monetization</code> table abhi available nahi hai. Production
+            sync ke liye <code>supabase/schema.sql</code> run karein.
           </span>
         </div>
       )}

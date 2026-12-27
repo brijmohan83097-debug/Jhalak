@@ -3242,13 +3242,69 @@ function mapMonetizationRow(row: any, fallbackUserId: string): CreatorMonetizati
   };
 }
 
+function isMissingMonetizationTableError(error: any): boolean {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    (msg.includes('creator_monetization') && msg.includes('does not exist'))
+  );
+}
+
+async function ensureCreatorMonetizationRow(userId: string): Promise<{
+  ok: boolean;
+  tableAvailable: boolean;
+  syncError: string | null;
+}> {
+  if (!supabase || !userId) {
+    return { ok: false, tableAvailable: false, syncError: null };
+  }
+
+  // Only attempt auto-create when authenticated Supabase session matches userId (satisfies RLS)
+  const { data: sessionData } = await supabase.auth.getSession();
+  const sessionUid = sessionData?.session?.user?.id || '';
+  if (!sessionUid || sessionUid !== userId) {
+    return {
+      ok: false,
+      tableAvailable: true,
+      syncError: null,
+    };
+  }
+
+  const { error: insertError } = await supabase
+    .from('creator_monetization')
+    .upsert(
+      {
+        user_id: userId,
+        status: 'not_eligible',
+      },
+      { onConflict: 'user_id', ignoreDuplicates: true }
+    );
+
+  if (insertError) {
+    if (isMissingMonetizationTableError(insertError)) {
+      return { ok: false, tableAvailable: false, syncError: null };
+    }
+    logDbFailure('creator_monetization', 'insert:auto_create', insertError);
+    return {
+      ok: false,
+      tableAvailable: true,
+      syncError: insertError.message || 'Permission denied while initializing monetization record.',
+    };
+  }
+
+  return { ok: true, tableAvailable: true, syncError: null };
+}
+
 export async function fetchCreatorMonetization(userId: string): Promise<{
   record: CreatorMonetizationRecord;
   tableAvailable: boolean;
+  syncError: string | null;
 }> {
   const empty = createEmptyMonetizationRecord(userId);
   if (!supabase || !userId) {
-    return { record: empty, tableAvailable: false };
+    return { record: empty, tableAvailable: false, syncError: null };
   }
   try {
     const { data, error } = await supabase
@@ -3258,27 +3314,67 @@ export async function fetchCreatorMonetization(userId: string): Promise<{
       .maybeSingle();
 
     if (error) {
-      // Gracefully handle environments where supabase/schema.sql hasn't added creator_monetization yet
-      if (error.code === '42P01' || error.code === 'PGRST205') {
-        return { record: empty, tableAvailable: false };
+      if (isMissingMonetizationTableError(error)) {
+        return { record: empty, tableAvailable: false, syncError: null };
       }
       logDbFailure('creator_monetization', 'select', error);
-      return { record: empty, tableAvailable: false };
+      return {
+        record: empty,
+        tableAvailable: true,
+        syncError: error.message || 'Failed to load monetization status from Supabase.',
+      };
     }
 
-    if (!data) {
-      return { record: empty, tableAvailable: true };
+    if (data) {
+      return {
+        record: mapMonetizationRow(data, userId),
+        tableAvailable: true,
+        syncError: null,
+      };
     }
 
-    return { record: mapMonetizationRow(data, userId), tableAvailable: true };
-  } catch (err) {
+    // Row missing: auto-create with status = 'not_eligible' (never overwrites existing rows)
+    const ensured = await ensureCreatorMonetizationRow(userId);
+    if (!ensured.tableAvailable) {
+      return { record: empty, tableAvailable: false, syncError: null };
+    }
+    if (!ensured.ok) {
+      return { record: empty, tableAvailable: true, syncError: ensured.syncError };
+    }
+
+    const { data: created, error: refetchErr } = await supabase
+      .from('creator_monetization')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (refetchErr) {
+      logDbFailure('creator_monetization', 'select:after_create', refetchErr);
+      return {
+        record: empty,
+        tableAvailable: true,
+        syncError: refetchErr.message || 'Failed to read newly created monetization record.',
+      };
+    }
+
+    return {
+      record: created ? mapMonetizationRow(created, userId) : empty,
+      tableAvailable: true,
+      syncError: null,
+    };
+  } catch (err: any) {
     logDbFailure('creator_monetization', 'select', err);
-    return { record: empty, tableAvailable: false };
+    return {
+      record: empty,
+      tableAvailable: true,
+      syncError: err?.message || 'Network error while syncing monetization status.',
+    };
   }
 }
 
 /**
  * Save ONLY masked payout display metadata to Supabase.
+ * NEVER overwrites status, estimated_revenue*, watch_seconds, shorts_views, or strikes.
  * TODO: Send raw bank/UPI/tax fields directly to a secured backend / Edge Function
  * backed by your payout provider (e.g. RazorpayX / Stripe Connect) — never store
  * raw bank account numbers or PAN/tax IDs in client-accessible tables.
@@ -3295,29 +3391,66 @@ export async function saveCreatorPayoutDetails(
   if (!supabase) return { success: true, persistedRemote: false };
 
   try {
-    const { error } = await supabase.from('creator_monetization').upsert(
-      {
-        user_id: userId,
+    // 1. Ensure row exists without overwriting any existing columns
+    const { data: existing, error: selectErr } = await supabase
+      .from('creator_monetization')
+      .select('user_id')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (selectErr) {
+      if (isMissingMonetizationTableError(selectErr)) {
+        return { success: true, persistedRemote: false };
+      }
+      logDbFailure('creator_monetization', 'select:payout', selectErr);
+      return {
+        success: false,
+        error: selectErr.message || 'Could not verify monetization record.',
+      };
+    }
+
+    if (!existing) {
+      const ensured = await ensureCreatorMonetizationRow(userId);
+      if (!ensured.tableAvailable) {
+        return { success: true, persistedRemote: false };
+      }
+      if (!ensured.ok) {
+        return {
+          success: false,
+          error: ensured.syncError || 'Please sign in with Google to save payout details.',
+        };
+      }
+    }
+
+    // 2. Partial update ONLY payout display columns (never touches status/revenue/watch/views/strikes)
+    const { error: updateErr } = await supabase
+      .from('creator_monetization')
+      .update({
         payout_method_type: details.payoutMethodType,
         payout_method_masked: details.payoutMethodMasked,
         tax_id_masked: details.taxIdMasked,
         updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id' }
-    );
+      })
+      .eq('user_id', userId);
 
-    if (error) {
-      if (error.code === '42P01' || error.code === 'PGRST205') {
+    if (updateErr) {
+      if (isMissingMonetizationTableError(updateErr)) {
         return { success: true, persistedRemote: false };
       }
-      logDbFailure('creator_monetization', 'upsert:payout', error);
-      return { success: false, error: 'Could not save payout method. Please try again.' };
+      logDbFailure('creator_monetization', 'update:payout', updateErr);
+      return {
+        success: false,
+        error: updateErr.message || 'Could not save payout method. Please try again.',
+      };
     }
 
     return { success: true, persistedRemote: true };
-  } catch (err) {
-    logDbFailure('creator_monetization', 'upsert:payout', err);
-    return { success: false, error: 'Network error while saving payout method.' };
+  } catch (err: any) {
+    logDbFailure('creator_monetization', 'update:payout', err);
+    return {
+      success: false,
+      error: err?.message || 'Network error while saving payout method.',
+    };
   }
 }
 
@@ -3339,34 +3472,65 @@ export async function submitMonetizationApplication(
   }
 
   try {
-    const { error } = await supabase.from('creator_monetization').upsert(
-      {
-        user_id: userId,
+    const { data: existing, error: selectErr } = await supabase
+      .from('creator_monetization')
+      .select('user_id')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (selectErr) {
+      if (isMissingMonetizationTableError(selectErr)) {
+        return { success: true, status: 'in_review', persistedRemote: false };
+      }
+      logDbFailure('creator_monetization', 'select:apply', selectErr);
+      return {
+        success: false,
+        error: selectErr.message || 'Could not check monetization status.',
+        status: 'in_review',
+      };
+    }
+
+    if (!existing) {
+      const ensured = await ensureCreatorMonetizationRow(userId);
+      if (!ensured.tableAvailable) {
+        return { success: true, status: 'in_review', persistedRemote: false };
+      }
+      if (!ensured.ok) {
+        return {
+          success: false,
+          error: ensured.syncError || 'Please sign in with Google to apply.',
+          status: 'in_review',
+        };
+      }
+    }
+
+    const { error: updateErr } = await supabase
+      .from('creator_monetization')
+      .update({
         status: 'in_review',
         applied_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id' }
-    );
+      })
+      .eq('user_id', userId);
 
-    if (error) {
-      if (error.code === '42P01' || error.code === 'PGRST205') {
+    if (updateErr) {
+      if (isMissingMonetizationTableError(updateErr)) {
         return { success: true, status: 'in_review', persistedRemote: false };
       }
-      logDbFailure('creator_monetization', 'upsert:apply', error);
+      logDbFailure('creator_monetization', 'update:apply', updateErr);
       return {
         success: false,
-        error: 'Application submit nahi ho payi. Dobara try karein.',
+        error: updateErr.message || 'Application submit nahi ho payi. Dobara try karein.',
         status: 'in_review',
       };
     }
 
     return { success: true, status: 'in_review', persistedRemote: true };
-  } catch (err) {
-    logDbFailure('creator_monetization', 'upsert:apply', err);
+  } catch (err: any) {
+    logDbFailure('creator_monetization', 'update:apply', err);
     return {
       success: false,
-      error: 'Network error while submitting application.',
+      error: err?.message || 'Network error while submitting application.',
       status: 'in_review',
     };
   }
