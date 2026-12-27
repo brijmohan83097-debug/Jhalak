@@ -4,12 +4,14 @@ import bhojpuriFolkCover from '../assets/images/bhojpuri_folk_cover_179749717085
 import bhojpuriDjCover from '../assets/images/bhojpuri_dj_cover_1797497171708.jpg';
 
 export type TrackLanguage = 'Hindi' | 'Bhojpuri';
+export type TrackMood = 'Romantic' | 'Bhakti' | 'Dance' | 'Folk' | 'Lofi' | 'Comedy';
 
 export interface SampleAudioTrack {
   id: string;
   title: string;
   artist: string;
   language: TrackLanguage;
+  mood?: TrackMood;
   audioUrl: string;
   coverUrl: string;
   duration: string;
@@ -27,12 +29,27 @@ export const SAMPLE_COVER_ASSETS = {
 };
 
 export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
+  {
+    id: 'mvm-dil-ka-sagar',
+    title: 'Dil Ka Sagar (Love Theme)',
+    artist: 'Mohan Vishwas music',
+    language: 'Hindi',
+    mood: 'Romantic',
+    audioUrl: 'https://cdn.pixabay.com/download/audio/2022/03/10/audio_c35043a9d9.mp3?filename=happy-day-113985.mp3',
+    coverUrl: hindiRomanticCover,
+    duration: '0:30',
+    category: 'Romantic',
+    tags: ['mohanvishwas', 'hindi', 'bhojpuri', 'romantic', 'love', 'reels'],
+    notes: [392, 440, 493, 523, 587, 523, 493, 440, 392],
+    tempo: 102,
+  },
   // Hindi Sample Tracks
   {
     id: 'hi-kesariya-acoustic',
     title: 'Kesariya Acoustic Vibe',
     artist: 'Arijit & Pritam Studio',
     language: 'Hindi',
+    mood: 'Romantic',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/03/10/audio_c35043a9d9.mp3?filename=happy-day-113985.mp3',
     coverUrl: hindiRomanticCover,
     duration: '0:30',
@@ -46,19 +63,49 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Raat Ki Dhun (Lofi)',
     artist: 'Mumbai Lofi Collective',
     language: 'Hindi',
+    mood: 'Romantic',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/05/27/audio_1808fbf07a.mp3?filename=lofi-study-112191.mp3',
     coverUrl: hindiRomanticCover,
     duration: '0:30',
     category: 'Hindi',
-    tags: ['hindi', 'lofi', 'chill', 'night', 'relax'],
+    tags: ['hindi', 'lofi', 'romantic', 'chill', 'night', 'relax'],
     notes: [330, 392, 440, 493, 523, 493, 440, 392, 330],
     tempo: 92,
+  },
+  {
+    id: 'hi-shiv-tandav-bhakti',
+    title: 'Har Har Mahadev Dhun',
+    artist: 'Kashi Bhakti Studio',
+    language: 'Hindi',
+    mood: 'Bhakti',
+    audioUrl: 'https://cdn.pixabay.com/download/audio/2021/08/04/audio_12b0c7443c.mp3?filename=meditation-flute-relax-6047.mp3',
+    coverUrl: bhojpuriFolkCover,
+    duration: '0:30',
+    category: 'Bhakti',
+    tags: ['bhakti', 'mahadev', 'hindi', 'devotional', 'aarti', 'flute'],
+    notes: [330, 392, 440, 523, 440, 392, 330, 293, 330],
+    tempo: 90,
+  },
+  {
+    id: 'hi-radhe-krishna-bansuri',
+    title: 'Radhe Krishna Bansuri',
+    artist: 'Vrindavan Bhakti Lab',
+    language: 'Hindi',
+    mood: 'Bhakti',
+    audioUrl: 'https://cdn.pixabay.com/download/audio/2021/08/04/audio_12b0c7443c.mp3?filename=meditation-flute-relax-6047.mp3',
+    coverUrl: bhojpuriFolkCover,
+    duration: '0:30',
+    category: 'Bhakti',
+    tags: ['bhakti', 'krishna', 'radhe', 'bansuri', 'hindi', 'peaceful'],
+    notes: [392, 440, 493, 523, 493, 440, 392, 330],
+    tempo: 88,
   },
   {
     id: 'hi-dil-se-beat',
     title: 'Dil Se Bollywood Beat',
     artist: 'Anirudh & Desi Bass',
     language: 'Hindi',
+    mood: 'Dance',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/01/18/audio_d0a13f69d2.mp3?filename=electronic-future-beats-117997.mp3',
     coverUrl: hindiDanceCover,
     duration: '0:30',
@@ -72,11 +119,12 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Bansuri & Sitar Dawn',
     artist: 'Kashi Classical Ensemble',
     language: 'Hindi',
+    mood: 'Bhakti',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2021/08/04/audio_12b0c7443c.mp3?filename=meditation-flute-relax-6047.mp3',
     coverUrl: bhojpuriFolkCover,
     duration: '0:30',
     category: 'Hindi',
-    tags: ['hindi', 'flute', 'sitar', 'classical', 'peaceful'],
+    tags: ['hindi', 'bhakti', 'flute', 'sitar', 'classical', 'peaceful'],
     notes: [330, 392, 440, 523, 659, 587, 523, 440, 392, 330],
     tempo: 96,
   },
@@ -85,6 +133,7 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Safar Cinematic Horizon',
     artist: 'Himalaya Strings Lab',
     language: 'Hindi',
+    mood: 'Lofi',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/08/02/audio_884fe92c21.mp3?filename=cinematic-time-lapse-115672.mp3',
     coverUrl: hindiDanceCover,
     duration: '0:30',
@@ -96,10 +145,25 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
 
   // Bhojpuri Sample Tracks
   {
+    id: 'bh-chhath-maiya-geet',
+    title: 'Chhath Maiya Aarti Dhun',
+    artist: 'Purvanchal Bhakti Group',
+    language: 'Bhojpuri',
+    mood: 'Bhakti',
+    audioUrl: 'https://cdn.pixabay.com/download/audio/2021/08/04/audio_12b0c7443c.mp3?filename=meditation-flute-relax-6047.mp3',
+    coverUrl: bhojpuriFolkCover,
+    duration: '0:30',
+    category: 'Bhakti',
+    tags: ['bhojpuri', 'bhakti', 'chhath', 'aarti', 'devotional'],
+    notes: [330, 392, 440, 523, 493, 440, 392, 330],
+    tempo: 94,
+  },
+  {
     id: 'bh-lollypop-dj',
     title: 'Lollypop Lagelu (DJ Beat)',
     artist: 'Pawan Singh • Purvanchal Mix',
     language: 'Bhojpuri',
+    mood: 'Dance',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/03/15/audio_c8c8a73467.mp3?filename=indian-tabla-groove-21849.mp3',
     coverUrl: bhojpuriDjCover,
     duration: '0:30',
@@ -113,6 +177,7 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Nathuniya Stage Groove',
     artist: 'Khesari Lal Yadav & Priyanka Singh',
     language: 'Bhojpuri',
+    mood: 'Dance',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/03/15/audio_c8c8a73467.mp3?filename=indian-tabla-groove-21849.mp3',
     coverUrl: bhojpuriFolkCover,
     duration: '0:30',
@@ -126,11 +191,12 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Raja Ji Ke Dilwa',
     artist: 'Shilpi Raj',
     language: 'Bhojpuri',
+    mood: 'Romantic',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/03/10/audio_c35043a9d9.mp3?filename=happy-day-113985.mp3',
     coverUrl: bhojpuriFolkCover,
     duration: '0:30',
     category: 'Bhojpuri',
-    tags: ['bhojpuri', 'shilpiraj', 'melody', 'viral', 'reels'],
+    tags: ['bhojpuri', 'shilpiraj', 'romantic', 'melody', 'viral', 'reels'],
     notes: [523, 587, 659, 698, 659, 587, 523, 440, 493, 523],
     tempo: 122,
   },
@@ -139,6 +205,7 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Pudina Ae Hasina',
     artist: 'Pawan Singh & Anupama Yadav',
     language: 'Bhojpuri',
+    mood: 'Comedy',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/01/18/audio_d0a13f69d2.mp3?filename=electronic-future-beats-117997.mp3',
     coverUrl: bhojpuriDjCover,
     duration: '0:30',
@@ -152,6 +219,7 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Ara Jila Dholak Mix',
     artist: 'Purabiya Folk & Dholak Studio',
     language: 'Bhojpuri',
+    mood: 'Folk',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2021/08/04/audio_12b0c7443c.mp3?filename=meditation-flute-relax-6047.mp3',
     coverUrl: bhojpuriFolkCover,
     duration: '0:30',
@@ -165,11 +233,12 @@ export const HINDI_BHOJPURI_SAMPLE_TRACKS: SampleAudioTrack[] = [
     title: 'Hari Hari Odhani',
     artist: 'Pawan Singh & Anupama Yadav',
     language: 'Bhojpuri',
+    mood: 'Romantic',
     audioUrl: 'https://cdn.pixabay.com/download/audio/2022/05/27/audio_1808fbf07a.mp3?filename=lofi-study-112191.mp3',
     coverUrl: bhojpuriDjCover,
     duration: '0:30',
     category: 'Bhojpuri',
-    tags: ['bhojpuri', 'odhani', 'pawansingh', 'trending', 'reels'],
+    tags: ['bhojpuri', 'odhani', 'romantic', 'pawansingh', 'trending', 'reels'],
     notes: [440, 493, 523, 587, 523, 493, 440, 392, 330, 392, 440],
     tempo: 132,
   },

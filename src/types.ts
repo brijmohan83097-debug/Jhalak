@@ -164,6 +164,7 @@ export interface Post {
   title?: string;
   description?: string;
   durationSeconds?: number;
+  premiereAt?: number;
 }
 
 export interface Reel {

@@ -111,7 +111,9 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
   const [previewDuration, setPreviewDuration] = useState(30);
   const [coverImgFailed, setCoverImgFailed] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-  const [languageFilter, setLanguageFilter] = useState<'All' | 'Hindi' | 'Bhojpuri'>('All');
+  const [languageFilter, setLanguageFilter] = useState<
+    'All' | 'Hindi' | 'Bhojpuri' | 'Bhakti' | 'Romantic'
+  >('All');
   const [playingSampleTrackId, setPlayingSampleTrackId] = useState<string | null>(null);
   const [isSavedAudio, setIsSavedAudio] = useState<boolean>(() => {
     try {
@@ -152,9 +154,18 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
     };
   }, [isOpen]);
 
-  // Filtered Hindi & Bhojpuri sample tracks
+  // Filtered Hindi, Bhojpuri, Bhakti & Romantic audio shelf tracks
   const filteredSampleTracks = useMemo(() => {
     if (languageFilter === 'All') return HINDI_BHOJPURI_SAMPLE_TRACKS;
+    if (languageFilter === 'Bhakti' || languageFilter === 'Romantic') {
+      const target = languageFilter.toLowerCase();
+      return HINDI_BHOJPURI_SAMPLE_TRACKS.filter(
+        (t) =>
+          t.mood === languageFilter ||
+          t.category.toLowerCase() === target ||
+          t.tags.some((tag) => tag.toLowerCase() === target)
+      );
+    }
     return HINDI_BHOJPURI_SAMPLE_TRACKS.filter((t) => t.language === languageFilter);
   }, [languageFilter]);
 
@@ -657,7 +668,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
               className="w-full min-h-[48px] py-3 px-6 rounded-2xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-[0.99] font-bold text-sm sm:text-base text-white shadow-lg shadow-rose-950/40 flex items-center justify-center gap-2.5 transition cursor-pointer"
             >
               <Clapperboard className="w-5 h-5 text-white" />
-              <span>Mix</span>
+              <span>Create Reel with Sound</span>
             </button>
           </div>
 
@@ -771,32 +782,32 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
 
           {/* Hindi & Bhojpuri Sample Tracks List (Tap song to play/pause, Use audio to open Camera) */}
           <section id="hindi-bhojpuri-tracks-section" className="space-y-3 pt-2 border-t border-white/10">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-col gap-2.5">
               <div>
                 <h2 className="text-sm sm:text-base font-bold text-white">
-                  Hindi & Bhojpuri Tracks
+                  Hindi, Bhojpuri, Bhakti &amp; Romantic Shelf
                 </h2>
                 <p className="text-xs text-neutral-400">
-                  Tap song to play/pause • Tap Mix to record Reel
+                  Tap song to play/pause • Tap Use Audio / Remix to pre-fill Create flow
                 </p>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                {(['All', 'Hindi', 'Bhojpuri'] as const).map((lang) => {
-                  const active = languageFilter === lang;
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {(['All', 'Hindi', 'Bhojpuri', 'Bhakti', 'Romantic'] as const).map((filterKey) => {
+                  const active = languageFilter === filterKey;
                   return (
                     <button
-                      key={lang}
+                      key={filterKey}
                       type="button"
-                      id={`audio-page-filter-${lang.toLowerCase()}`}
-                      onClick={() => setLanguageFilter(lang)}
-                      className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                      id={`audio-page-filter-${filterKey.toLowerCase()}`}
+                      onClick={() => setLanguageFilter(filterKey)}
+                      className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-semibold transition cursor-pointer shrink-0 ${
                         active
                           ? 'bg-rose-500 text-white shadow-xs'
                           : 'bg-white/10 text-neutral-300 hover:bg-white/20'
                       }`}
                     >
-                      {lang}
+                      {filterKey}
                     </button>
                   );
                 })}
@@ -868,7 +879,7 @@ export const AudioDetailSheet: React.FC<AudioDetailSheetProps> = ({
                       className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 active:scale-95 text-xs font-bold text-white flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer transition"
                     >
                       <Clapperboard className="w-3.5 h-3.5" />
-                      <span>Mix</span>
+                      <span>Use Audio</span>
                     </button>
                   </div>
                 );

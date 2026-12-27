@@ -12,12 +12,17 @@ import {
   Send,
   BadgeCheck,
   Gauge,
+  Gift,
+  Music,
+  Clock,
 } from 'lucide-react';
 import { Post } from '../types';
 import { formatVideoDurationBadge } from '../utils/videoCompressor';
+import { formatPremiereCountdown } from '../utils/premiere';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 import { ADMOB_CONFIG, adMobService } from '../services/adMobService';
 import { recordLocalLongWatchSeconds } from '../services/monetizationService';
+import { UpiShagunSheet } from './UpiShagunSheet';
 
 interface LongVideoWatchModalProps {
   post: Post | null;
@@ -26,6 +31,7 @@ interface LongVideoWatchModalProps {
   onToggleSave?: (postId: string) => void;
   onShare?: (post: Post) => void;
   onViewUser?: (username: string) => void;
+  onOpenAudio?: (post: Post) => void;
 }
 
 const SPEED_OPTIONS = [1, 1.25, 1.5, 1.75, 2];
@@ -37,6 +43,7 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
   onToggleSave,
   onShare,
   onViewUser,
+  onOpenAudio,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -51,6 +58,7 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [expandDescription, setExpandDescription] = useState(false);
+  const [showShagunSheet, setShowShagunSheet] = useState(false);
 
   // Non-intrusive Pre-roll / Mid-roll Ad Slot state
   const [activeAdSlot, setActiveAdSlot] = useState<{
@@ -512,7 +520,43 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
                     <span>{formatVideoDurationBadge(safeDuration)}</span>
                   </>
                 )}
+                {(() => {
+                  const prem = formatPremiereCountdown(post.premiereAt);
+                  if (!prem) return null;
+                  return (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        prem.isUpcoming
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                      }`}
+                    >
+                      <Clock className="w-3 h-3" />
+                      <span>{prem.label}</span>
+                    </span>
+                  );
+                })()}
               </div>
+              {onOpenAudio && (
+                <button
+                  type="button"
+                  id="long-video-audio-pill"
+                  onClick={() => {
+                    onClose();
+                    onOpenAudio(post);
+                  }}
+                  className="mt-2.5 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 text-xs text-white transition cursor-pointer max-w-full"
+                >
+                  <Music className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span className="truncate font-semibold">
+                    {post.audioTitle || 'Original Audio'}
+                    {post.audioArtist ? ` · ${post.audioArtist}` : ''}
+                  </span>
+                  <span className="text-[10px] font-bold text-amber-300 shrink-0">
+                    Use Audio / Remix
+                  </span>
+                </button>
+              )}
             </div>
 
             {/* Creator + Action Buttons */}
@@ -578,6 +622,15 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
                     <span>Share</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  id="long-video-shagun-btn"
+                  onClick={() => setShowShagunSheet(true)}
+                  className="px-3.5 py-2 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Gift className="w-4 h-4" />
+                  <span>Shagun</span>
+                </button>
               </div>
             </div>
 
@@ -601,6 +654,17 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Shagun / QR Tips Sheet */}
+      <UpiShagunSheet
+        isOpen={showShagunSheet}
+        onClose={() => setShowShagunSheet(false)}
+        creator={{
+          username: post.username,
+          name: post.username,
+          avatar: post.userAvatar,
+        }}
+      />
     </div>
   );
 };

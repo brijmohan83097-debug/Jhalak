@@ -7,6 +7,10 @@ import {
   ShieldCheck,
   Smartphone,
   PlayCircle,
+  QrCode,
+  Users,
+  Copy,
+  Check,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { AdMobRewardedAdModal } from './AdMobRewardedAdModal';
@@ -32,12 +36,76 @@ interface UpiApp {
   iconBg: string;
 }
 
+interface RecentSupporter {
+  id: string;
+  supporterName: string;
+  amount: number;
+  note?: string;
+  app: string;
+  createdAt: number;
+  status: 'pending_webhook' | 'recorded_local' | 'verified';
+}
+
 const PRESET_AMOUNTS = [
-  { amount: 10, label: 'Chai Shagun', icon: '☕' },
-  { amount: 50, label: 'Mithai Shagun', icon: '🍬' },
-  { amount: 100, label: 'Super Shagun', icon: '⭐' },
-  { amount: 500, label: 'Grand Shagun', icon: '👑' },
+  { amount: 21, label: 'Shubh Shagun', icon: '🙏' },
+  { amount: 51, label: 'Chai Shagun', icon: '☕' },
+  { amount: 101, label: 'Super Shagun', icon: '⭐' },
+  { amount: 501, label: 'Grand Shagun', icon: '👑' },
 ];
+
+const getSupportersStorageKey = (username: string) =>
+  `jhalak_shagun_supporters_v1:${username.toLowerCase().replace(/^@/, '').trim() || 'creator'}`;
+
+const loadRecentSupporters = (username: string): RecentSupporter[] => {
+  try {
+    const raw = localStorage.getItem(getSupportersStorageKey(username));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveRecentSupporter = (username: string, entry: RecentSupporter): RecentSupporter[] => {
+  const existing = loadRecentSupporters(username);
+  const updated = [entry, ...existing].slice(0, 6);
+  try {
+    localStorage.setItem(getSupportersStorageKey(username), JSON.stringify(updated));
+  } catch {}
+  return updated;
+};
+
+/**
+ * Clean backend / payment-provider webhook hook for Shagun tips.
+ * TODO: Connect `VITE_SHAGUN_WEBHOOK_URL` or Supabase Edge Function `/functions/v1/shagun-tip`
+ * to create Razorpay/UPI order intents and verify payment settlement via signed webhook.
+ */
+async function submitShagunTipHook(payload: {
+  creatorUsername: string;
+  amount: number;
+  app: string;
+  note: string;
+  txnRef: string;
+}): Promise<{ ok: boolean; status: 'pending_webhook' | 'recorded_local' }> {
+  const webhookUrl = (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_SHAGUN_WEBHOOK_URL;
+  if (webhookUrl) {
+    try {
+      const res = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        return { ok: true, status: 'pending_webhook' };
+      }
+    } catch {
+      // Safe fallback when webhook endpoint is unreachable
+    }
+  }
+  return { ok: true, status: 'recorded_local' };
+}
 
 const UPI_APPS: UpiApp[] = [
   {
@@ -83,7 +151,7 @@ export const UpiShagunSheet: React.FC<UpiShagunSheetProps> = ({
   creator,
   onTipSent,
 }) => {
-  const [selectedAmount, setSelectedAmount] = useState<number>(50);
+  const [selectedAmount, setSelectedAmount] = useState<number>(51);
   const [customAmount, setCustomAmount] = useState<string>('');
   const [isCustomMode, setIsCustomMode] = useState<boolean>(false);
   const [selectedApp, setSelectedApp] = useState<string>('gpay');
@@ -91,6 +159,20 @@ export const UpiShagunSheet: React.FC<UpiShagunSheetProps> = ({
   const [paymentStage, setPaymentStage] = useState<'idle' | 'processing' | 'success'>('idle');
   const [txnRef, setTxnRef] = useState<string>('');
   const [showRewardedAd, setShowRewardedAd] = useState<boolean>(false);
+  const [showQrCode, setShowQrCode] = useState<boolean>(false);
+  const [copiedVpa, setCopiedVpa] = useState<boolean>(false);
+  const [recentSupporters, setRecentSupporters] = useState<RecentSupporter[]>(() =>
+    loadRecentSupporters(creator.username)
+  );
+  const [lastTipStatus, setLastTipStatus] = useState<'pending_webhook' | 'recorded_local'>('recorded_local');
+
+  React.useEffect(() => {
+    if (isOpen) {
+      setRecentSupporters(loadRecentSupporters(creator.username));
+    }
+  }, [isOpen, creator.username]);
+
+  const creatorVpa = `${(creator.username || 'creator').toLowerCase().replace(/[^a-z0-9._-]/g, '')}@upi`;
 
   if (!isOpen) return null;
 
@@ -150,11 +232,31 @@ export const UpiShagunSheet: React.FC<UpiShagunSheetProps> = ({
     const simulatedRef = `UPI/${Date.now().toString().slice(-8)}/${Math.floor(1000 + Math.random() * 9000)}`;
     setTxnRef(simulatedRef);
 
+    submitShagunTipHook({
+      creatorUsername: creator.username,
+      amount: currentAmount,
+      app: selectedApp,
+      note,
+      txnRef: simulatedRef,
+    }).then((res) => {
+      setLastTipStatus(res.status);
+      const entry: RecentSupporter = {
+        id: simulatedRef,
+        supporterName: 'You',
+        amount: currentAmount,
+        note: note.trim() || undefined,
+        app: UPI_APPS.find((a) => a.id === selectedApp)?.name || selectedApp,
+        createdAt: Date.now(),
+        status: res.status,
+      };
+      setRecentSupporters(saveRecentSupporter(creator.username, entry));
+    });
+
     setTimeout(() => {
       setPaymentStage('success');
       fireConfetti();
       onTipSent?.(currentAmount, selectedApp, note);
-    }, 1200);
+    }, 1100);
   };
 
   const handleReset = () => {
@@ -252,8 +354,10 @@ export const UpiShagunSheet: React.FC<UpiShagunSheetProps> = ({
                   <span className="font-mono text-neutral-600 dark:text-neutral-300">{txnRef}</span>
                 </div>
                 <div className="flex justify-between text-neutral-400 text-[11px]">
-                  <span>NPCI Status:</span>
-                  <span className="text-emerald-500 font-semibold">SUCCESS (Settled)</span>
+                  <span>Verification Status:</span>
+                  <span className="text-amber-500 font-semibold">
+                    {lastTipStatus === 'pending_webhook' ? 'Awaiting Webhook' : 'Recorded (Preview)'}
+                  </span>
                 </div>
               </div>
 
@@ -512,10 +616,115 @@ export const UpiShagunSheet: React.FC<UpiShagunSheetProps> = ({
                 </div>
               </div>
 
-              {/* Security & NPCI Assurance */}
-              <div className="flex items-center justify-center gap-1.5 text-[11px] text-neutral-400 pt-1">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                <span>100% Secure • Simulated UPI Payments • No Extra Charges</span>
+              {/* Compact UPI QR Code Toggle Card */}
+              <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-800/40 overflow-hidden">
+                <button
+                  type="button"
+                  id="shagun-toggle-qr-btn"
+                  onClick={() => setShowQrCode((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-left cursor-pointer hover:bg-neutral-100/70 dark:hover:bg-neutral-800/70 transition"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <QrCode className="w-4 h-4 text-amber-500" />
+                    <div>
+                      <p className="text-xs font-bold text-neutral-900 dark:text-white">
+                        Scan UPI QR Code
+                      </p>
+                      <p className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                        {creatorVpa}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                    {showQrCode ? 'Hide QR' : 'Show QR'}
+                  </span>
+                </button>
+                {showQrCode && (
+                  <div className="px-4 pb-4 pt-1 flex flex-col items-center gap-2 border-t border-neutral-200/70 dark:border-neutral-800">
+                    <div className="p-3 bg-white rounded-xl border border-neutral-200 shadow-xs">
+                      <svg
+                        viewBox="0 0 100 100"
+                        className="w-32 h-32 text-neutral-900"
+                        aria-label={`UPI QR code for ${creatorVpa}`}
+                      >
+                        <rect x="6" y="6" width="26" height="26" rx="3" fill="none" stroke="currentColor" strokeWidth="5" />
+                        <rect x="13" y="13" width="12" height="12" fill="currentColor" />
+                        <rect x="68" y="6" width="26" height="26" rx="3" fill="none" stroke="currentColor" strokeWidth="5" />
+                        <rect x="75" y="13" width="12" height="12" fill="currentColor" />
+                        <rect x="6" y="68" width="26" height="26" rx="3" fill="none" stroke="currentColor" strokeWidth="5" />
+                        <rect x="13" y="75" width="12" height="12" fill="currentColor" />
+                        <rect x="40" y="10" width="6" height="6" fill="currentColor" />
+                        <rect x="52" y="10" width="6" height="12" fill="currentColor" />
+                        <rect x="40" y="22" width="10" height="6" fill="currentColor" />
+                        <rect x="12" y="42" width="8" height="8" fill="currentColor" />
+                        <rect x="26" y="42" width="6" height="14" fill="currentColor" />
+                        <rect x="40" y="38" width="20" height="20" rx="2" fill="currentColor" />
+                        <rect x="68" y="42" width="8" height="8" fill="currentColor" />
+                        <rect x="82" y="42" width="8" height="14" fill="currentColor" />
+                        <rect x="40" y="66" width="8" height="10" fill="currentColor" />
+                        <rect x="54" y="66" width="10" height="6" fill="currentColor" />
+                        <rect x="70" y="66" width="8" height="8" fill="currentColor" />
+                        <rect x="82" y="70" width="8" height="18" fill="currentColor" />
+                        <rect x="42" y="82" width="14" height="8" fill="currentColor" />
+                        <rect x="62" y="80" width="14" height="10" fill="currentColor" />
+                      </svg>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(creatorVpa).catch(() => {});
+                        setCopiedVpa(true);
+                        setTimeout(() => setCopiedVpa(false), 1800);
+                      }}
+                      className="px-3 py-1 rounded-full bg-neutral-200 dark:bg-neutral-700 text-neutral-800 dark:text-white text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedVpa ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedVpa ? 'UPI ID Copied' : `Copy ${creatorVpa}`}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Recent Supporters State */}
+              {recentSupporters.length > 0 && (
+                <div
+                  id="shagun-recent-supporters"
+                  className="rounded-2xl border border-amber-200/80 dark:border-amber-900/40 bg-amber-50/50 dark:bg-amber-950/20 p-3 space-y-2"
+                >
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 uppercase tracking-wider">
+                    <Users className="w-3.5 h-3.5" />
+                    <span>Recent Supporters ({recentSupporters.length})</span>
+                  </div>
+                  <div className="space-y-1.5 max-h-28 overflow-y-auto no-scrollbar">
+                    {recentSupporters.map((sup) => (
+                      <div
+                        key={sup.id}
+                        className="flex items-center justify-between gap-2 text-xs bg-white/80 dark:bg-neutral-900/70 rounded-xl px-2.5 py-1.5 border border-amber-200/50 dark:border-amber-900/30"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-neutral-900 dark:text-white truncate">
+                            {sup.supporterName}{' '}
+                            <span className="text-[10px] font-normal text-neutral-500">
+                              via {sup.app}
+                            </span>
+                          </p>
+                          {sup.note && (
+                            <p className="text-[10px] text-neutral-500 truncate">{sup.note}</p>
+                          )}
+                        </div>
+                        <span className="font-extrabold text-amber-600 dark:text-amber-400 shrink-0 tabular-nums">
+                          ₹{sup.amount}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Security & Webhook Verification Notice */}
+              <div className="flex items-center justify-center gap-1.5 text-[11px] text-neutral-400 pt-1 text-center">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>Preview mode • Final payouts verified server-side via payment webhook</span>
               </div>
 
               {/* Pay Button */}

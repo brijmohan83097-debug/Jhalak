@@ -1137,7 +1137,11 @@ function mapPostRow(row: any): Post {
   const isLongVideo = rawTags.some((t) => t === '__vtype:long');
   const durTag = rawTags.find((t) => /^__dur:\d+$/.test(t));
   const durationSeconds = durTag ? Number(durTag.split(':')[1]) : undefined;
-  const visibleTags = rawTags.filter((t) => !t.startsWith('__vtype:') && !t.startsWith('__dur:'));
+  const premTag = rawTags.find((t) => /^__prem:\d+$/.test(t));
+  const premiereAt = premTag ? Number(premTag.split(':')[1]) : undefined;
+  const visibleTags = rawTags.filter(
+    (t) => !t.startsWith('__vtype:') && !t.startsWith('__dur:') && !t.startsWith('__prem:')
+  );
   const rawCaption = String(row.caption || '');
   let title: string | undefined;
   let description: string | undefined;
@@ -1185,6 +1189,7 @@ function mapPostRow(row: any): Post {
     createdAtIso: String(row.created_at_iso || new Date().toISOString()),
     isUserCreated: true,
     ...(isLongVideo ? { videoType: 'long' as const, title, description, durationSeconds } : {}),
+    ...(premiereAt && premiereAt > 0 ? { premiereAt } : {}),
   };
 }
 
@@ -1811,13 +1816,18 @@ export async function savePost(post: Post): Promise<void> {
           : String(post.caption || ''),
       tags: (() => {
         const baseTags = Array.isArray(post.tags)
-          ? post.tags.filter((t) => !t.startsWith('__vtype:') && !t.startsWith('__dur:'))
+          ? post.tags.filter(
+              (t) => !t.startsWith('__vtype:') && !t.startsWith('__dur:') && !t.startsWith('__prem:')
+            )
           : [];
         if (post.videoType === 'long') {
           baseTags.push('__vtype:long');
           if (typeof post.durationSeconds === 'number' && post.durationSeconds > 0) {
             baseTags.push(`__dur:${Math.round(post.durationSeconds)}`);
           }
+        }
+        if (typeof post.premiereAt === 'number' && post.premiereAt > 0) {
+          baseTags.push(`__prem:${Math.round(post.premiereAt)}`);
         }
         return baseTags;
       })(),

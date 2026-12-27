@@ -19,6 +19,15 @@ import {
   Loader2,
 } from 'lucide-react';
 import { AdMobNativeAd, ADMOB_CONFIG } from '../services/adMobService';
+import {
+  pauseAllMedia,
+  registerFeedVideoCandidate,
+  reportFeedVideoVisibility,
+  isActiveFeedVideo,
+  setManualActiveFeedVideo,
+  FEED_AUTOPLAY_MIN_RATIO,
+  FEED_AUTOPLAY_THRESHOLDS,
+} from '../utils/mediaCoordinator';
 
 interface AdMobNativeFeedAdProps {
   ad: AdMobNativeAd;
@@ -53,58 +62,139 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
     ? ad.mediaUrl
     : 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4';
 
+  const isMutedRef = useRef(isMuted);
+  const isIntersectingRef = useRef(false);
+  const isUserPausedRef = useRef(false);
+  const adVideoId = `ad:${ad.id}`;
+
   // Ensure muted property is synced to DOM element
   useEffect(() => {
+    isMutedRef.current = isMuted;
     if (videoRef.current) {
       videoRef.current.defaultMuted = isMuted;
       videoRef.current.muted = isMuted;
     }
   }, [isMuted]);
 
-  // Auto-play when scrolled into view using IntersectionObserver
+  // Listen for global pause-all-media events (opening Watch Player, Reels, Camera, modals, or playing another card)
+  useEffect(() => {
+    const handlePauseAll = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ excludeElement?: HTMLMediaElement | null }>).detail;
+      if (detail?.excludeElement && detail.excludeElement === videoRef.current) {
+        return;
+      }
+      if (videoRef.current) {
+        try {
+          if (!videoRef.current.paused) {
+            videoRef.current.pause();
+          }
+          videoRef.current.muted = true;
+        } catch {}
+      }
+      setIsPlaying(false);
+      setIsBuffering(false);
+    };
+    window.addEventListener('app:pause-all-media', handlePauseAll);
+    return () => window.removeEventListener('app:pause-all-media', handlePauseAll);
+  }, []);
+
+  // Strict single-active-video autoplay when scrolled into view using IntersectionObserver + arbiter
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
+    const stopVideoImmediately = () => {
+      const video = videoRef.current;
+      if (video) {
+        try {
+          if (!video.paused) {
+            video.pause();
+          }
+          video.muted = true;
+        } catch {}
+      }
+      setIsPlaying(false);
+      setIsBuffering(false);
+    };
+
+    const attemptPlayVideo = () => {
+      const video = videoRef.current;
+      if (!video || isUserPausedRef.current || !isActiveFeedVideo(adVideoId)) return;
+      if (!video.paused) return;
+
+      video.defaultMuted = isMutedRef.current;
+      video.muted = isMutedRef.current;
+      const playPromise = video.play();
+      if (playPromise !== undefined) {
+        playPromise
+          .then(() => {
+            if (!isActiveFeedVideo(adVideoId)) {
+              stopVideoImmediately();
+              return;
+            }
+            setIsPlaying(true);
+            setIsBuffering(false);
+          })
+          .catch(() => {
+            if (!isActiveFeedVideo(adVideoId)) {
+              stopVideoImmediately();
+              return;
+            }
+            // Fallback to muted autoplay to comply with browser autoplay restrictions
+            video.muted = true;
+            setIsMuted(true);
+            video
+              .play()
+              .then(() => {
+                if (!isActiveFeedVideo(adVideoId)) {
+                  stopVideoImmediately();
+                  return;
+                }
+                setIsPlaying(true);
+                setIsBuffering(false);
+              })
+              .catch(() => setIsPlaying(false));
+          });
+      }
+    };
+
+    const unregister = registerFeedVideoCandidate(adVideoId, {
+      onPlay: () => {
+        if (isIntersectingRef.current && !isUserPausedRef.current) {
+          attemptPlayVideo();
+        }
+      },
+      onPause: () => {
+        stopVideoImmediately();
+      },
+    });
+
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
-          const video = videoRef.current;
-          if (!video) return;
+          const ratio = entry.isIntersecting ? entry.intersectionRatio : 0;
+          isIntersectingRef.current = entry.isIntersecting && ratio >= FEED_AUTOPLAY_MIN_RATIO;
 
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.25) {
-            video.muted = isMuted;
-            const playPromise = video.play();
-            if (playPromise !== undefined) {
-              playPromise
-                .then(() => {
-                  setIsPlaying(true);
-                  setIsBuffering(false);
-                })
-                .catch(() => {
-                  // Fallback to muted autoplay to comply with browser autoplay restrictions
-                  video.muted = true;
-                  setIsMuted(true);
-                  video
-                    .play()
-                    .then(() => setIsPlaying(true))
-                    .catch(() => setIsPlaying(false));
-                });
-            }
-          } else {
-            video.pause();
-            setIsPlaying(false);
+          if (!entry.isIntersecting || ratio < FEED_AUTOPLAY_MIN_RATIO) {
+            stopVideoImmediately();
           }
+
+          reportFeedVideoVisibility(adVideoId, ratio);
         });
       },
       {
-        threshold: [0, 0.25, 0.6],
+        threshold: FEED_AUTOPLAY_THRESHOLDS,
       }
     );
 
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [isMuted]);
+    return () => {
+      observer.disconnect();
+      reportFeedVideoVisibility(adVideoId, 0);
+      unregister();
+      stopVideoImmediately();
+    };
+  }, [adVideoId]);
 
   useEffect(() => {
     try {
@@ -146,8 +236,14 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
     if (!video) return;
 
     if (video.paused) {
+      isUserPausedRef.current = false;
+      setManualActiveFeedVideo(adVideoId);
+      pauseAllMedia(video);
+      video.defaultMuted = isMutedRef.current;
+      video.muted = isMutedRef.current;
       video.play().then(() => setIsPlaying(true)).catch(() => {});
     } else {
+      isUserPausedRef.current = true;
       video.pause();
       setIsPlaying(false);
     }
@@ -275,19 +371,40 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
           ref={videoRef}
           src={videoSource}
           poster={ad.posterUrl}
-          autoPlay
           loop
           playsInline
           webkit-playsinline="true"
           muted={isMuted}
-          preload="auto"
+          preload="metadata"
           onCanPlay={(e) => {
             const vid = e.currentTarget;
-            if (vid.paused) {
-              vid.play().then(() => setIsPlaying(true)).catch(() => {});
+            if (
+              vid.paused &&
+              isIntersectingRef.current &&
+              !isUserPausedRef.current &&
+              isActiveFeedVideo(adVideoId)
+            ) {
+              vid.defaultMuted = isMutedRef.current;
+              vid.muted = isMutedRef.current;
+              vid
+                .play()
+                .then(() => {
+                  if (!isActiveFeedVideo(adVideoId)) {
+                    vid.pause();
+                    vid.muted = true;
+                    setIsPlaying(false);
+                    return;
+                  }
+                  setIsPlaying(true);
+                })
+                .catch(() => {});
             }
           }}
-          onWaiting={() => setIsBuffering(true)}
+          onWaiting={() => {
+            if (isIntersectingRef.current && !isUserPausedRef.current && isActiveFeedVideo(adVideoId)) {
+              setIsBuffering(true);
+            }
+          }}
           onPlaying={() => {
             setIsPlaying(true);
             setIsBuffering(false);
@@ -299,7 +416,13 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
             if (!vid.src.includes('sample/ForBiggerBlazes')) {
               vid.src = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4';
               vid.load();
-              vid.play().then(() => setIsPlaying(true)).catch(() => setVideoError(true));
+              if (
+                isIntersectingRef.current &&
+                !isUserPausedRef.current &&
+                isActiveFeedVideo(adVideoId)
+              ) {
+                vid.play().then(() => setIsPlaying(true)).catch(() => setVideoError(true));
+              }
             } else {
               setVideoError(true);
             }
@@ -336,7 +459,9 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
               setIsMuted(nextMuted);
               if (videoRef.current) {
                 videoRef.current.muted = nextMuted;
-                if (videoRef.current.paused) {
+                if (videoRef.current.paused && !isUserPausedRef.current) {
+                  setManualActiveFeedVideo(adVideoId);
+                  pauseAllMedia(videoRef.current);
                   videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
                 }
               }

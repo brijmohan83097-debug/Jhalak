@@ -15,6 +15,8 @@ import { CameraModal } from './components/CameraModal';
 import { DualUploadPickerModal } from './components/DualUploadPickerModal';
 import { LongVideoUploadModal } from './components/LongVideoUploadModal';
 import { LongVideoWatchModal } from './components/LongVideoWatchModal';
+import { AudioDetailSheet } from './components/AudioDetailSheet';
+import { HomeDiscoveryCards } from './components/HomeDiscoveryCards';
 import { PhotoToReelModal } from './components/PhotoToReelModal';
 import { ExploreView } from './components/ExploreView';
 import { ProfileView } from './components/ProfileView';
@@ -555,6 +557,16 @@ export default function App() {
 
   // Home Feed Filter: 'all' (Personalized / For You) vs 'following' (Posts from followed friends)
   const [homeFeedFilter, setHomeFeedFilter] = useState<'all' | 'following'>('all');
+  const [homeMoodChip, setHomeMoodChip] = useState<
+    'All' | 'Bhojpuri' | 'Hindi' | 'Romantic' | 'Bhakti' | 'Comedy'
+  >('All');
+  const [activeAudioSheet, setActiveAudioSheet] = useState<{
+    audioTitle: string;
+    audioArtist?: string;
+    audioUrl?: string;
+    audioCoverUrl?: string;
+    reelId?: string;
+  } | null>(null);
 
   // Top Notification Alerts Unread Count (real unread count from Firestore)
   const [unreadAlertsCount, setUnreadAlertsCount] = useState<number>(() => {
@@ -2475,8 +2487,66 @@ export default function App() {
 
     // 2. "For You" (all) feed: strictly newest-first (latest timestamp at the very top)
     const recSorted = recommendationEngine.sortPosts(cleanPosts, currentLanguage);
-    return Array.from(new Map(recSorted.map((p) => [p.id, p])).values());
-  }, [posts, currentUser, blockedVersion, currentLanguage, recsVersion, homeFeedFilter, isUserFollowed]);
+    const deduped = Array.from(new Map(recSorted.map((p) => [p.id, p])).values());
+
+    if (homeMoodChip === 'All') {
+      return deduped;
+    }
+
+    const chipKeywords: Record<Exclude<typeof homeMoodChip, 'All'>, string[]> = {
+      Bhojpuri: ['bhojpuri'],
+      Hindi: ['hindi'],
+      Romantic: ['romantic', 'love', 'pyar', 'dil', 'ishq', 'mohabbat'],
+      Bhakti: ['bhakti', 'devotional', 'aarti', 'bhajan', 'mahadev', 'shiv', 'ram', 'krishna', 'radhe', 'chhath', 'durga', 'hanuman'],
+      Comedy: ['comedy', 'funny', 'joke', 'hasina', 'masti', 'skit', 'laugh'],
+    };
+    const needles = chipKeywords[homeMoodChip];
+
+    return deduped.filter((p) => {
+      const hay = [
+        p.language,
+        p.category,
+        p.title,
+        p.caption,
+        p.description,
+        p.audioTitle,
+        p.audioArtist,
+        ...(Array.isArray(p.tags) ? p.tags : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return needles.some((k) => hay.includes(k));
+    });
+  }, [posts, currentUser, blockedVersion, currentLanguage, recsVersion, homeFeedFilter, homeMoodChip, isUserFollowed]);
+
+  // Trending posts for low-follower "Trending in Your Language" discovery card
+  const trendingLanguagePosts = useMemo(() => {
+    const publicPosts = posts.filter(
+      (p) =>
+        !(p.privacy === 'private' || p.isPrivate) &&
+        !moderationService.isUserBlocked(p.username) &&
+        !moderationService.isItemReported(p.id)
+    );
+    const target = homeMoodChip !== 'All' ? homeMoodChip.toLowerCase() : (currentLanguage || '').toLowerCase();
+    const matched = target
+      ? publicPosts.filter((p) =>
+          [p.language, p.category, p.title, p.caption, p.audioTitle, ...(p.tags || [])]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase()
+            .includes(target)
+        )
+      : [];
+    const pool = matched.length > 0 ? matched : publicPosts;
+    return [...pool]
+      .sort((a, b) => (b.viewsCount || 0) + (b.likesCount || 0) * 5 - ((a.viewsCount || 0) + (a.likesCount || 0) * 5))
+      .slice(0, 6);
+  }, [posts, homeMoodChip, currentLanguage, blockedVersion]);
+
+  const showLowFollowerDiscovery =
+    (currentUser?.followersCount ?? 0) < 500 ||
+    Object.values(followedUsers).filter(Boolean).length < 5;
 
   // Interleave Google AdMob / AdSense Native Video Ads between feed posts (rotating every 3-4 posts)
   const feedItemsWithAds = useMemo(() => {
@@ -4705,6 +4775,63 @@ export default function App() {
                   onAddStory={handleAddStory}
                 />
 
+                {/* Language-First & Mood Filter Chips (compact row cleanly below Stories strip) */}
+                <div
+                  id="home-mood-chips-bar"
+                  role="tablist"
+                  aria-label="Feed language and mood filters"
+                  className="w-full flex items-center gap-1.5 overflow-x-auto no-scrollbar px-3 py-2 bg-white dark:bg-neutral-950 border-b border-neutral-200/80 dark:border-neutral-800/80"
+                >
+                  {(['All', 'Bhojpuri', 'Hindi', 'Romantic', 'Bhakti', 'Comedy'] as const).map(
+                    (chip) => {
+                      const active = homeMoodChip === chip;
+                      return (
+                        <button
+                          key={chip}
+                          id={`home-mood-chip-${chip.toLowerCase()}`}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setHomeMoodChip(chip)}
+                          className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer active:scale-95 border ${
+                            active
+                              ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 border-neutral-900 dark:border-white shadow-xs'
+                              : 'bg-neutral-100 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200/80 dark:border-neutral-800 hover:bg-neutral-200/70 dark:hover:bg-neutral-800'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      );
+                    }
+                  )}
+                </div>
+
+                {/* Discovery Cards for Low-Follower Users */}
+                {showLowFollowerDiscovery && (
+                  <HomeDiscoveryCards
+                    activeMood={homeMoodChip}
+                    preferredLanguage={currentLanguage}
+                    trendingPosts={trendingLanguagePosts}
+                    newCreators={suggestedCreators}
+                    followedUsers={followedUsers}
+                    onOpenPost={(p) => {
+                      if (p.mediaType === 'video') {
+                        if (p.videoType === 'long') {
+                          pauseAllMedia();
+                          setActiveLongVideoPost(p);
+                          return;
+                        }
+                        handleOpenReelFromPost(p);
+                        return;
+                      }
+                      pauseAllMedia();
+                      setSelectedPostDetail(p);
+                    }}
+                    onViewUser={handleViewUser}
+                    onToggleFollow={handleToggleFollow}
+                  />
+                )}
+
                 {/* Posts Feed */}
                 <div className="space-y-2">
                   {sortedFeedPosts.length === 0 ? (
@@ -4716,19 +4843,34 @@ export default function App() {
                         <Sparkles className="w-8 h-8 stroke-[1.8]" />
                       </div>
                       <h3 className="text-base font-bold text-neutral-900 dark:text-white mb-1.5">
-                        Abhi koi reel ya post nahi hai. Pehli post karein!
+                        {homeMoodChip !== 'All'
+                          ? `Abhi "${homeMoodChip}" category mein koi post nahi hai.`
+                          : 'Abhi koi reel ya post nahi hai. Pehli post karein!'}
                       </h3>
                       <p className="text-xs text-neutral-500 dark:text-neutral-400 max-w-xs mb-5 leading-relaxed">
-                        Niche diye gaye button par click karke apni pehli photo ya video upload karein!
+                        {homeMoodChip !== 'All'
+                          ? 'Sabhi posts dekhne ke liye "All" chip chunein ya nayi post upload karein!'
+                          : 'Niche diye gaye button par click karke apni pehli photo ya video upload karein!'}
                       </p>
-                      <button
-                        id="empty-feed-create-post-btn"
-                        onClick={handleOpenCreateModal}
-                        className="px-6 py-3 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 text-white text-xs font-bold shadow-md transition active:scale-95 flex items-center gap-2 cursor-pointer"
-                      >
-                        <Plus className="w-4 h-4 stroke-[3]" />
-                        <span>Upload First Post</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {homeMoodChip !== 'All' && (
+                          <button
+                            type="button"
+                            onClick={() => setHomeMoodChip('All')}
+                            className="px-5 py-3 rounded-xl bg-neutral-200 dark:bg-neutral-800 text-neutral-900 dark:text-white text-xs font-bold transition active:scale-95 cursor-pointer"
+                          >
+                            Show All Posts
+                          </button>
+                        )}
+                        <button
+                          id="empty-feed-create-post-btn"
+                          onClick={handleOpenCreateModal}
+                          className="px-6 py-3 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-fuchsia-600 hover:opacity-95 text-white text-xs font-bold shadow-md transition active:scale-95 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4 stroke-[3]" />
+                          <span>Upload First Post</span>
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     feedItemsWithAds.map((item, idx) => {
@@ -4779,6 +4921,16 @@ export default function App() {
                           onOpenLongVideo={(p) => {
                             pauseAllMedia();
                             setActiveLongVideoPost(p);
+                          }}
+                          onOpenAudio={(p) => {
+                            pauseAllMedia();
+                            setActiveAudioSheet({
+                              audioTitle: p.audioTitle || p.title || 'Original Audio',
+                              audioArtist: p.audioArtist || p.username,
+                              audioUrl: p.audioUrl,
+                              audioCoverUrl: p.audioCover || p.thumbnailUrl || p.userAvatar,
+                              reelId: p.id,
+                            });
                           }}
                           onOpenFullScreen={(p) => {
                             if (p.mediaType === 'video') {
@@ -5071,7 +5223,44 @@ export default function App() {
           setActiveLongVideoPost(null);
           handleViewUser(username);
         }}
+        onOpenAudio={(p) => {
+          pauseAllMedia();
+          setActiveAudioSheet({
+            audioTitle: p.audioTitle || p.title || 'Original Audio',
+            audioArtist: p.audioArtist || p.username,
+            audioUrl: p.audioUrl,
+            audioCoverUrl: p.audioCover || p.thumbnailUrl || p.userAvatar,
+            reelId: p.id,
+          });
+        }}
       />
+
+      {/* MODAL 1E: Shared Audio & Remix Hub Sheet (opened from Feed Cards or Long Video Watch Player) */}
+      {activeAudioSheet && (
+        <AudioDetailSheet
+          isOpen={Boolean(activeAudioSheet)}
+          onClose={() => setActiveAudioSheet(null)}
+          audioTitle={activeAudioSheet.audioTitle}
+          audioArtist={activeAudioSheet.audioArtist}
+          audioUrl={activeAudioSheet.audioUrl}
+          audioCoverUrl={activeAudioSheet.audioCoverUrl}
+          currentReelId={activeAudioSheet.reelId}
+          allReels={reels}
+          onUseAudio={(audioTitle, audioArtist, audioUrl, audioCover) => {
+            setActiveAudioSheet(null);
+            handleUseAudio(audioTitle, audioArtist, audioUrl, audioCover);
+          }}
+          onSelectReel={(reelId) => {
+            setActiveAudioSheet(null);
+            const found =
+              posts.find((p) => p.id === reelId || p.id === `reel-${reelId}`) ||
+              reels.find((r) => r.id === reelId || r.id === `reel-${reelId}`);
+            if (found) {
+              handleOpenReelFromPost(found as any);
+            }
+          }}
+        />
+      )}
 
       {/* MODAL 2: Full-Screen Instagram Camera (directly in REEL mode, no white modal dialog) */}
       {isCreateModalOpen && (

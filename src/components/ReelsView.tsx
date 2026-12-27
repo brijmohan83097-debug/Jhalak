@@ -2079,6 +2079,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     );
                   })()}
                 </div>
+                <span className="text-[10px] font-bold text-amber-300 border-l border-white/20 pl-1.5 shrink-0 whitespace-nowrap">
+                  Use Audio / Remix
+                </span>
               </button>
             </div>
 

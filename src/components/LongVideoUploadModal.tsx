@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Loader2,
   Ban,
+  Clock,
 } from 'lucide-react';
 import { ContentCategory, Post, User } from '../types';
 import {
@@ -63,6 +64,8 @@ export const LongVideoUploadModal: React.FC<LongVideoUploadModalProps> = ({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<LongVideoCategoryOption['id']>('Hindi');
+  const [premiereEnabled, setPremiereEnabled] = useState(false);
+  const [premiereDateTime, setPremiereDateTime] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<StepUploadProgress | null>(null);
@@ -279,6 +282,11 @@ export const LongVideoUploadModal: React.FC<LongVideoUploadModalProps> = ({
         description: cleanDesc || undefined,
         durationSeconds: durationSeconds > 0 ? durationSeconds : undefined,
         videoType: 'long',
+        premiereAt: (() => {
+          if (!premiereEnabled || !premiereDateTime) return undefined;
+          const ms = new Date(premiereDateTime).getTime();
+          return Number.isFinite(ms) && ms > Date.now() ? ms : undefined;
+        })(),
         tags: [selectedCategory.toLowerCase()],
         category: catOption.contentCategory,
         language: catOption.language,
@@ -576,6 +584,65 @@ export const LongVideoUploadModal: React.FC<LongVideoUploadModalProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Optional Premiere / Countdown Scheduling */}
+          <div className="p-3 rounded-xl bg-neutral-50 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <Clock className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-neutral-900 dark:text-white truncate">
+                    Premiere / Countdown
+                  </p>
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                    Optional release badge on Long Video card
+                  </p>
+                </div>
+              </div>
+              <button
+                id="long-video-premiere-toggle"
+                type="button"
+                disabled={isUploading}
+                onClick={() => {
+                  setPremiereEnabled((prev) => {
+                    const next = !prev;
+                    if (next && !premiereDateTime) {
+                      const d = new Date(Date.now() + 2 * 60 * 60 * 1000);
+                      const pad = (n: number) => String(n).padStart(2, '0');
+                      setPremiereDateTime(
+                        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+                          d.getHours()
+                        )}:${pad(d.getMinutes())}`
+                      );
+                    }
+                    return next;
+                  });
+                }}
+                aria-pressed={premiereEnabled}
+                className={`w-11 h-6 rounded-full transition p-0.5 cursor-pointer shrink-0 ${
+                  premiereEnabled ? 'bg-amber-500' : 'bg-neutral-300 dark:bg-neutral-700'
+                }`}
+              >
+                <span
+                  className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                    premiereEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+            {premiereEnabled && (
+              <input
+                id="long-video-premiere-datetime"
+                type="datetime-local"
+                disabled={isUploading}
+                value={premiereDateTime}
+                onChange={(e) => setPremiereDateTime(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 text-xs text-neutral-900 dark:text-white focus:outline-hidden focus:border-amber-500"
+              />
+            )}
           </div>
 
           {/* 0–100% Live Upload Progress Bar */}

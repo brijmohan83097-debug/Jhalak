@@ -26,6 +26,7 @@ import {
   Globe,
   Loader2,
   Film,
+  Clock,
 } from 'lucide-react';
 import { Post, User, ContentCategory } from '../types';
 import { SupportedLanguage, translations } from '../translations';
@@ -42,13 +43,23 @@ import {
 } from '../utils/imageCompressor';
 import { safeSlice, safeEncodeURIComponent } from '../utils/safeEncoding';
 import { formatVideoDurationBadge } from '../utils/videoCompressor';
+import { formatPremiereCountdown } from '../utils/premiere';
 import {
   resolvePlayableMediaUrl,
   getBlobFromIndexedDB,
   getActiveMediaBlobUrl,
   getVideoPlaybackCandidates,
 } from '../utils/persistentMediaStore';
-import { pauseAllMedia } from '../utils/mediaCoordinator';
+import {
+  pauseAllMedia,
+  clearActiveFeedVideo,
+  registerFeedVideoCandidate,
+  reportFeedVideoVisibility,
+  isActiveFeedVideo,
+  setManualActiveFeedVideo,
+  FEED_AUTOPLAY_MIN_RATIO,
+  FEED_AUTOPLAY_THRESHOLDS,
+} from '../utils/mediaCoordinator';
 
 interface FeedPostCardProps {
   post: Post;
@@ -61,6 +72,7 @@ interface FeedPostCardProps {
   onOpenFullScreen?: (post: Post) => void;
   onOpenReel?: (post: Post) => void;
   onOpenLongVideo?: (post: Post) => void;
+  onOpenAudio?: (post: Post) => void;
   onOpenComments?: (post: Post) => void;
   onViewUser: (username: string, userObj?: User) => void;
   onNotInterested?: (postId: string, category?: ContentCategory) => void;
@@ -85,6 +97,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   onOpenFullScreen,
   onOpenReel,
   onOpenLongVideo,
+  onOpenAudio,
   onOpenComments,
   onViewUser,
   onNotInterested,
@@ -223,9 +236,12 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     if (videoRef.current) {
       try {
         videoRef.current.pause();
+        videoRef.current.muted = true;
       } catch {}
     }
     setIsPlaying(false);
+    clearActiveFeedVideo();
+    pauseAllMedia();
 
     if (isLongVideo) {
       if (onOpenLongVideo) {
@@ -281,58 +297,104 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     return () => window.removeEventListener('app:pause-all-media', handlePauseAll);
   }, [post.mediaType, isLongVideo]);
 
+  const feedVideoId = `post:${post.id}`;
+
   useEffect(() => {
     if (post.mediaType !== 'video' || isLongVideo) return;
 
     const currentMediaContainer = mediaContainerRef.current;
     if (!currentMediaContainer) return;
 
+    const stopVideoImmediately = () => {
+      const vid = videoRef.current;
+      if (vid) {
+        try {
+          if (!vid.paused) {
+            vid.pause();
+          }
+          vid.muted = true;
+        } catch {}
+      }
+      setIsPlaying(false);
+      setIsBuffering(false);
+    };
+
+    const attemptPlayVideo = () => {
+      const vid = videoRef.current;
+      if (!vid || isUserPausedRef.current || !isActiveFeedVideo(feedVideoId)) return;
+      if (!vid.paused) return;
+
+      vid.defaultMuted = isMutedRef.current;
+      vid.muted = isMutedRef.current;
+      const playPromise = vid.play();
+      if (playPromise !== undefined) {
+        playPromise
+          .then(() => {
+            if (!isActiveFeedVideo(feedVideoId)) {
+              stopVideoImmediately();
+              return;
+            }
+            setIsPlaying(true);
+            setIsBuffering(false);
+          })
+          .catch(() => {
+            if (!isActiveFeedVideo(feedVideoId)) {
+              stopVideoImmediately();
+              return;
+            }
+            // Autoplay blocked by browser policy without user gesture -> play muted reliably
+            vid.muted = true;
+            vid
+              .play()
+              .then(() => {
+                if (!isActiveFeedVideo(feedVideoId)) {
+                  stopVideoImmediately();
+                  return;
+                }
+                setIsPlaying(true);
+                setIsBuffering(false);
+              })
+              .catch(() => setIsPlaying(false));
+          });
+      }
+    };
+
+    const unregister = registerFeedVideoCandidate(feedVideoId, {
+      onPlay: () => {
+        if (isIntersectingRef.current && !isUserPausedRef.current) {
+          attemptPlayVideo();
+        }
+      },
+      onPause: () => {
+        stopVideoImmediately();
+      },
+    });
+
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
-          const vid = videoRef.current;
-          if (!vid) return;
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.25) {
-            isIntersectingRef.current = true;
-            // Smooth autoplay when scrolled into view (unless user explicitly paused it)
-            if (!isUserPausedRef.current && vid.paused) {
-              vid.defaultMuted = isMutedRef.current;
-              vid.muted = isMutedRef.current;
-              const playPromise = vid.play();
-              if (playPromise !== undefined) {
-                playPromise
-                  .then(() => {
-                    setIsPlaying(true);
-                    setIsBuffering(false);
-                  })
-                  .catch(() => {
-                    // Autoplay blocked by browser policy without user gesture -> play muted reliably
-                    vid.muted = true;
-                    vid.play().then(() => {
-                      setIsPlaying(true);
-                      setIsBuffering(false);
-                    }).catch(() => setIsPlaying(false));
-                  });
-              }
-            }
-          } else if (!entry.isIntersecting || entry.intersectionRatio < 0.15) {
-            isIntersectingRef.current = false;
-            if (!vid.paused) {
-              vid.pause();
-            }
-            setIsPlaying(false);
+          const ratio = entry.isIntersecting ? entry.intersectionRatio : 0;
+          isIntersectingRef.current = entry.isIntersecting && ratio >= FEED_AUTOPLAY_MIN_RATIO;
+
+          if (!entry.isIntersecting || ratio < FEED_AUTOPLAY_MIN_RATIO) {
+            stopVideoImmediately();
           }
+
+          reportFeedVideoVisibility(feedVideoId, ratio);
         });
       },
-      { threshold: [0.15, 0.25, 0.5] }
+      { threshold: FEED_AUTOPLAY_THRESHOLDS }
     );
 
     observer.observe(currentMediaContainer);
 
     return () => {
       observer.disconnect();
+      reportFeedVideoVisibility(feedVideoId, 0);
+      unregister();
+      stopVideoImmediately();
     };
-  }, [post.mediaType, isLongVideo]);
+  }, [post.mediaType, isLongVideo, feedVideoId]);
 
   // Check and restore playable URL from IndexedDB or server route ONLY when the normalized URL genuinely changes
   useEffect(() => {
@@ -449,6 +511,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
 
     if (vid.paused) {
       isUserPausedRef.current = false;
+      setManualActiveFeedVideo(feedVideoId);
       pauseAllMedia(vid);
 
       // Ensure video has a healthy, loadable source before calling play()
@@ -700,11 +763,23 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               <span>{post.category}</span>
             </span>
           )}
-          {post.audioTitle && (
-            <div className="hidden sm:flex items-center gap-1 text-[11px] text-neutral-500 bg-neutral-100 dark:bg-neutral-800/80 px-2 py-0.5 rounded-full">
-              <Music className="w-3 h-3 text-rose-500 animate-spin" style={{ animationDuration: '4s' }} />
-              <span className="truncate max-w-[110px]">{post.audioTitle}</span>
-            </div>
+          {(post.audioTitle || post.mediaType === 'video') && (
+            <button
+              type="button"
+              id={`post-audio-pill-${post.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenAudio?.(post);
+              }}
+              title="Open Audio & Remix Hub"
+              className="hidden sm:flex items-center gap-1 text-[11px] text-neutral-700 dark:text-neutral-200 bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800/80 dark:hover:bg-neutral-700/90 px-2 py-0.5 rounded-full border border-neutral-200/80 dark:border-neutral-700/70 transition cursor-pointer active:scale-95"
+            >
+              <Music className="w-3 h-3 text-rose-500 shrink-0" />
+              <span className="truncate max-w-[100px]">
+                {post.audioTitle || 'Original Audio'}
+              </span>
+              <span className="text-[10px] font-bold text-rose-500 shrink-0">· Remix</span>
+            </button>
           )}
           <button
             id={`post-more-btn-${post.id}`}
@@ -750,6 +825,25 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               <Film className="w-3.5 h-3.5 text-sky-400" />
               <span>Long Video</span>
             </div>
+
+            {/* Optional Premiere / Countdown badge (Top Right) */}
+            {(() => {
+              const prem = formatPremiereCountdown(post.premiereAt);
+              if (!prem) return null;
+              return (
+                <div
+                  id={`long-video-premiere-badge-${post.id}`}
+                  className={`absolute top-3 right-3 z-20 flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold backdrop-blur-md border shadow-sm ${
+                    prem.isUpcoming
+                      ? 'bg-amber-500/90 text-black border-amber-300/60'
+                      : 'bg-rose-600/90 text-white border-rose-400/50'
+                  }`}
+                >
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span>{prem.label}</span>
+                </div>
+              );
+            })()}
 
             {/* Center Play Button */}
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
@@ -828,48 +922,98 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                   className={`w-full h-full max-h-[520px] object-cover z-10 cursor-pointer ${post.filter ? post.filter : ''}`}
                   onLoadedMetadata={(e) => {
                     const vid = e.currentTarget;
-                    if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
+                    if (
+                      isIntersectingRef.current &&
+                      !isUserPausedRef.current &&
+                      isActiveFeedVideo(feedVideoId) &&
+                      vid.paused
+                    ) {
                       vid.defaultMuted = isMutedRef.current;
                       vid.muted = isMutedRef.current;
-                      vid.play().then(() => {
-                        setIsPlaying(true);
-                        setIsBuffering(false);
-                      }).catch(() => {
-                        vid.muted = true;
-                        vid.play().catch(() => {});
-                      });
+                      vid
+                        .play()
+                        .then(() => {
+                          if (!isActiveFeedVideo(feedVideoId)) {
+                            vid.pause();
+                            vid.muted = true;
+                            setIsPlaying(false);
+                            return;
+                          }
+                          setIsPlaying(true);
+                          setIsBuffering(false);
+                        })
+                        .catch(() => {
+                          if (!isActiveFeedVideo(feedVideoId)) return;
+                          vid.muted = true;
+                          vid.play().catch(() => {});
+                        });
                     }
                   }}
                   onCanPlay={(e) => {
                     const vid = e.currentTarget;
-                    if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
+                    if (
+                      isIntersectingRef.current &&
+                      !isUserPausedRef.current &&
+                      isActiveFeedVideo(feedVideoId) &&
+                      vid.paused
+                    ) {
                       vid.defaultMuted = isMutedRef.current;
                       vid.muted = isMutedRef.current;
-                      vid.play().then(() => {
-                        setIsPlaying(true);
-                        setIsBuffering(false);
-                      }).catch(() => {
-                        vid.muted = true;
-                        vid.play().catch(() => {});
-                      });
+                      vid
+                        .play()
+                        .then(() => {
+                          if (!isActiveFeedVideo(feedVideoId)) {
+                            vid.pause();
+                            vid.muted = true;
+                            setIsPlaying(false);
+                            return;
+                          }
+                          setIsPlaying(true);
+                          setIsBuffering(false);
+                        })
+                        .catch(() => {
+                          if (!isActiveFeedVideo(feedVideoId)) return;
+                          vid.muted = true;
+                          vid.play().catch(() => {});
+                        });
                     }
                   }}
                   onLoadedData={(e) => {
                     const vid = e.currentTarget;
-                    if (isIntersectingRef.current && !isUserPausedRef.current && vid.paused) {
+                    if (
+                      isIntersectingRef.current &&
+                      !isUserPausedRef.current &&
+                      isActiveFeedVideo(feedVideoId) &&
+                      vid.paused
+                    ) {
                       vid.defaultMuted = isMutedRef.current;
                       vid.muted = isMutedRef.current;
-                      vid.play().then(() => {
-                        setIsPlaying(true);
-                        setIsBuffering(false);
-                      }).catch(() => {
-                        vid.muted = true;
-                        vid.play().catch(() => {});
-                      });
+                      vid
+                        .play()
+                        .then(() => {
+                          if (!isActiveFeedVideo(feedVideoId)) {
+                            vid.pause();
+                            vid.muted = true;
+                            setIsPlaying(false);
+                            return;
+                          }
+                          setIsPlaying(true);
+                          setIsBuffering(false);
+                        })
+                        .catch(() => {
+                          if (!isActiveFeedVideo(feedVideoId)) return;
+                          vid.muted = true;
+                          vid.play().catch(() => {});
+                        });
                     }
                   }}
                   onWaiting={() => {
-                    if (isIntersectingRef.current && !isUserPausedRef.current && !videoError) {
+                    if (
+                      isIntersectingRef.current &&
+                      !isUserPausedRef.current &&
+                      isActiveFeedVideo(feedVideoId) &&
+                      !videoError
+                    ) {
                       setIsBuffering(true);
                     }
                   }}
@@ -931,7 +1075,11 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                       if (videoRef.current) {
                         videoRef.current.src = nextUrl;
                         videoRef.current.load();
-                        if (isIntersectingRef.current && !isUserPausedRef.current) {
+                        if (
+                          isIntersectingRef.current &&
+                          !isUserPausedRef.current &&
+                          isActiveFeedVideo(feedVideoId)
+                        ) {
                           videoRef.current.play().catch(() => {});
                         }
                       }
@@ -1221,6 +1369,28 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
         <div className="font-semibold text-sm text-neutral-900 dark:text-white mb-1">
           {(post.likesCount ?? 0).toLocaleString()} {(post.likesCount ?? 0) === 1 ? t.like : t.like}s
         </div>
+
+        {/* Clickable Audio & Remix Pill (always accessible on mobile & video/song cards) */}
+        {(post.audioTitle || post.mediaType === 'video') && (
+          <button
+            type="button"
+            id={`post-audio-mobile-pill-${post.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenAudio?.(post);
+            }}
+            className="sm:hidden mb-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700/80 text-[11px] text-neutral-800 dark:text-neutral-200 transition active:scale-95 max-w-full cursor-pointer"
+          >
+            <Music className="w-3 h-3 text-rose-500 shrink-0" />
+            <span className="font-semibold truncate">
+              {post.audioTitle || 'Original Audio'}
+              {post.audioArtist ? ` · ${post.audioArtist}` : ''}
+            </span>
+            <span className="text-[10px] font-bold text-rose-500 shrink-0">
+              Use Audio / Remix
+            </span>
+          </button>
+        )}
 
         {/* Bold Video Title (for Long Videos) */}
         {isLongVideo && post.title && (
