@@ -182,10 +182,7 @@ export default function App() {
     return saved !== null ? saved === 'true' : false;
   });
 
-  const [isGuestMode, setIsGuestMode] = useState<boolean>(() => {
-    // Guest Mode is enabled by default so users can open the app and watch Reels immediately without logging in
-    return true;
-  });
+  const [isGuestMode, setIsGuestMode] = useState<boolean>(false);
 
   const [isGoogleAuthModalOpen, setIsGoogleAuthModalOpen] = useState(false);
   const [isGoogleAuthLoading, setIsGoogleAuthLoading] = useState(false);
@@ -990,7 +987,7 @@ export default function App() {
           return;
         }
 
-        setIsGuestMode(true);
+        setIsGuestMode(false);
         if (shouldReplaceToRoot) {
           replaceToAppRootAfterOAuth(false);
         }
@@ -3179,9 +3176,9 @@ export default function App() {
     setStories(purgedStories);
     setConversations(purgedConversations);
 
-    // Log out user & redirect to home feed in guest mode
+    // Log out user & return to Google Sign-In screen
     setIsAuthenticated(false);
-    setIsGuestMode(true);
+    setIsGuestMode(false);
     setCurrentTab('home');
 
     // Close any open modals
@@ -3972,7 +3969,7 @@ export default function App() {
       setGoogleAuthError(null);
       setIsGoogleAuthModalOpen(false);
       setIsAuthHydrating(false);
-      setIsGuestMode(true);
+      setIsGuestMode(false);
     } finally {
       if (!redirectedToGoogle) {
         setIsGoogleAuthLoading(false);
@@ -3983,7 +3980,7 @@ export default function App() {
 
   const handleLogout = () => {
     setIsAuthenticated(false);
-    setIsGuestMode(true);
+    setIsGuestMode(false);
     setIsSettingsModalOpen(false);
     logOutSupabase().catch(() => {});
     try {
@@ -3991,7 +3988,7 @@ export default function App() {
       localStorage.removeItem('ig_current_user');
       localStorage.removeItem('ig_followed_users');
       safeSetItem('jhalak_auth_state', 'false');
-      safeSetItem('jhalak_guest_mode', 'true');
+      safeSetItem('jhalak_guest_mode', 'false');
     } catch {
       // quota handled
     }
@@ -4457,8 +4454,8 @@ export default function App() {
     );
   }
 
-  // If not logged in and not in guest mode, show the realistic Google Welcome & Sign-In Screen
-  if (!isAuthenticated && !isGuestMode) {
+  // Show the Google Welcome & Sign-In Screen first until Supabase Google OAuth login succeeds
+  if (!isAuthenticated) {
     return (
       <div className={`min-h-screen ${darkMode ? 'dark bg-black text-white' : 'bg-neutral-50 text-neutral-900'}`}>
         {showSplash && <SplashScreen onFinished={() => setShowSplash(false)} />}

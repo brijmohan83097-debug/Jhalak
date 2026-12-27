@@ -1,5 +1,5 @@
-import React, { useMemo } from 'react';
-import { Clapperboard, Compass, Heart, ArrowRight, Shield, Loader2, AlertCircle, ExternalLink } from 'lucide-react';
+import React from 'react';
+import { Clapperboard, Compass, Heart, Shield, Loader2, AlertCircle, ExternalLink } from 'lucide-react';
 import { GoogleAccount } from './GoogleAuthModal';
 import { JhalakLogo } from './JhalakLogo';
 import { isEmbeddedPreview, getOpenInNewTabUrl } from '../services/supabaseService';
@@ -7,7 +7,7 @@ import { isEmbeddedPreview, getOpenInNewTabUrl } from '../services/supabaseServi
 interface GoogleWelcomeScreenProps {
   onContinueWithGoogle: () => void;
   onExploreAsGuest: () => void;
-  onQuickLogin: (account: GoogleAccount) => void;
+  onQuickLogin?: (account: GoogleAccount) => void;
   onOpenLegalPolicy?: (tab: 'privacy' | 'terms' | 'ugc' | 'data-safety') => void;
   isLoading?: boolean;
 }
@@ -15,46 +15,11 @@ interface GoogleWelcomeScreenProps {
 export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
   onContinueWithGoogle,
   onExploreAsGuest,
-  onQuickLogin,
   onOpenLegalPolicy,
   isLoading = false,
 }) => {
   const inEmbeddedPreview = isEmbeddedPreview();
   const newTabUrl = getOpenInNewTabUrl();
-  // Check if saved accounts from previous genuine Google logins exist
-  const savedAccounts = useMemo<GoogleAccount[]>(() => {
-    try {
-      const raw = localStorage.getItem('ig_saved_accounts');
-      if (raw) {
-        const list = JSON.parse(raw);
-        if (Array.isArray(list) && list.length > 0) {
-          const filtered = list.filter((a: any) => {
-            if (!a || !a.email || !a.email.includes('@')) return false;
-            const emailLower = String(a.email).toLowerCase();
-            const unameLower = String(a.username || '').toLowerCase();
-            const uidLower = String(a.supabaseUid || a.id || '').toLowerCase();
-            return !(
-              emailLower.includes('guest') ||
-              emailLower.includes('dummy') ||
-              emailLower.includes('mock') ||
-              emailLower.includes('example.com') ||
-              unameLower.startsWith('guest') ||
-              unameLower.startsWith('dummy') ||
-              unameLower.startsWith('mock') ||
-              unameLower.startsWith('demo') ||
-              unameLower.startsWith('creator_') ||
-              uidLower.startsWith('guest') ||
-              uidLower.startsWith('user_creator_')
-            );
-          });
-          if (filtered.length > 0) return filtered;
-        }
-      }
-    } catch {
-      // safe fallback
-    }
-    return [];
-  }, []);
 
   return (
     <div
@@ -66,7 +31,7 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
       <div className="absolute bottom-[-15%] right-[-10%] w-[500px] h-[500px] rounded-full bg-amber-500/15 blur-[140px] pointer-events-none" />
 
       {/* Top Bar */}
-      <header className="px-6 py-6 flex items-center justify-between relative z-10 max-w-6xl mx-auto w-full">
+      <header className="px-6 py-6 flex items-center justify-center relative z-10 max-w-6xl mx-auto w-full">
         <div className="flex items-center gap-3">
           <JhalakLogo size={38} showGlow={false} animate={true} />
           <div className="flex flex-col text-left">
@@ -78,12 +43,6 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
             </span>
           </div>
         </div>
-        <button
-          onClick={onExploreAsGuest}
-          className="text-xs font-semibold text-neutral-400 hover:text-white px-3.5 py-1.5 rounded-full border border-neutral-800 hover:border-neutral-700 transition cursor-pointer"
-        >
-          Watch Reels as Guest →
-        </button>
       </header>
 
       {/* Main Center Content */}
@@ -91,18 +50,18 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
         <div className="w-full max-w-md bg-neutral-900/90 backdrop-blur-xl border border-neutral-800/90 rounded-3xl p-6 sm:p-8 shadow-2xl flex flex-col items-center text-center">
           {/* Square Tiranga 'J' Badge Logo */}
           <div className="mb-4 flex flex-col items-center">
-            <JhalakLogo size={76} showGlow={true} animate={true} />
+            <JhalakLogo size={80} showGlow={true} animate={true} />
           </div>
 
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white mb-2">
             <span className="text-amber-400">Jhalak Reels:</span> Made in India
           </h1>
           <p className="text-sm text-neutral-400 mb-6 max-w-xs leading-relaxed">
-            Discover vibrant Indian reels, creators, and Bhojpuri culture.
+            Sign in with your Google account to watch, like, and create reels.
           </p>
 
-          {/* Feature Highlights Pills */}
-          <div className="grid grid-cols-3 gap-2 w-full mb-6">
+          {/* Feature Highlights */}
+          <div className="grid grid-cols-3 gap-2 w-full mb-7">
             <div className="flex flex-col items-center p-2.5 rounded-xl bg-neutral-800/50 border border-neutral-800">
               <Clapperboard className="w-4 h-4 text-amber-400 mb-1" />
               <span className="text-[11px] font-medium text-neutral-300">Indian Reels</span>
@@ -117,44 +76,11 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
             </div>
           </div>
 
-          {/* Saved Accounts with Email IDs (if available) */}
-          {savedAccounts.length > 0 && (
-            <div className="w-full mb-4 text-left">
-              <p className="text-xs font-semibold text-neutral-400 mb-2 px-1">
-                Choose a Google Account:
-              </p>
-              <div className="space-y-2">
-                {savedAccounts.slice(0, 3).map((acc) => (
-                  <div
-                    key={acc.email}
-                    onClick={() => onQuickLogin(acc)}
-                    className="w-full p-3 rounded-2xl bg-neutral-800/70 border border-neutral-700/80 hover:border-neutral-500 transition cursor-pointer flex items-center justify-between gap-3 group"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <img
-                        src={acc.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'}
-                        alt={acc.name}
-                        className="w-10 h-10 rounded-full object-cover border border-neutral-600"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-white truncate">{acc.name}</p>
-                        <p className="text-[11px] text-neutral-400 truncate">
-                          @{acc.username || 'creator'}
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowRight className="w-4 h-4 text-neutral-500 group-hover:text-white group-hover:translate-x-0.5 transition" />
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {inEmbeddedPreview ? (
             <div
               id="welcome-iframe-notice"
               role="status"
-              className="w-full p-4 rounded-2xl bg-amber-950/35 border border-amber-600/50 text-left space-y-3 mb-3"
+              className="w-full p-4 rounded-2xl bg-amber-950/35 border border-amber-600/50 text-left space-y-3 mb-2"
             >
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
@@ -163,7 +89,7 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
                     Google Sign-In requires a new browser tab
                   </p>
                   <p className="text-[11px] text-amber-100/85 leading-relaxed">
-                    Google blocks sign-in inside embedded preview frames (403). Open Jhalak Reels in a new tab to sign in, or continue as Guest below.
+                    Google blocks sign-in inside embedded preview frames (403). Open Jhalak Reels in a new tab to sign in with Google.
                   </p>
                 </div>
               </div>
@@ -179,12 +105,13 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
               </a>
             </div>
           ) : (
-            /* Standard One-Tap 'Sign in with Google' Button */
+            /* Direct 'Sign in with Google' Button (Supabase OAuth prompt: 'select_account') */
             <button
               id="welcome-continue-google-btn"
+              type="button"
               onClick={onContinueWithGoogle}
               disabled={isLoading}
-              className="w-full py-3.5 px-4 bg-white hover:bg-neutral-100 text-neutral-900 rounded-2xl font-bold text-sm shadow-lg transition flex items-center justify-center gap-3 cursor-pointer active:scale-98 mb-3 disabled:opacity-60"
+              className="w-full py-3.5 px-4 bg-white hover:bg-neutral-100 text-neutral-900 rounded-2xl font-bold text-sm shadow-lg transition flex items-center justify-center gap-3 cursor-pointer active:scale-98 mb-2 disabled:opacity-60"
             >
               {isLoading ? (
                 <>
@@ -211,24 +138,15 @@ export const GoogleWelcomeScreen: React.FC<GoogleWelcomeScreenProps> = ({
                       d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                     />
                   </svg>
-                  <span>Sign in with Google</span>
+                  <span>Continue with Google</span>
                 </>
               )}
             </button>
           )}
 
-          {/* Fast Guest Mode Button */}
-          <button
-            id="welcome-guest-btn"
-            onClick={onExploreAsGuest}
-            className="w-full py-3 px-4 bg-neutral-800/80 hover:bg-neutral-800 text-neutral-300 hover:text-white rounded-2xl font-semibold text-xs transition border border-neutral-700/80 cursor-pointer"
-          >
-            Watch Reels immediately without login →
-          </button>
-
           {/* Legal Policy Consent Notice (Google Play Policy Compliance) */}
           <div className="mt-4 text-center text-[11px] text-neutral-400 max-w-xs leading-relaxed">
-            <span>By signing in or continuing, you agree to our </span>
+            <span>By signing in, you agree to our </span>
             <button
               type="button"
               id="welcome-terms-link"

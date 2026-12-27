@@ -350,89 +350,91 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
   return (
     <nav
       id="mobile-bottom-navbar"
-      className={`${isMobileLayout ? 'flex' : 'flex lg:hidden'} fixed bottom-0 left-0 right-0 z-40 w-full max-w-[100vw] h-14 min-h-[56px] max-h-[56px] shrink-0 box-border bg-white dark:bg-black border-t border-neutral-200 dark:border-neutral-800 px-3 items-center justify-around overflow-hidden transition-colors select-none`}
+      className={`${isMobileLayout ? 'flex' : 'flex lg:hidden'} fixed bottom-0 left-0 right-0 z-40 w-full max-w-[100vw] h-14 min-h-[56px] max-h-[56px] shrink-0 box-border bg-white/95 dark:bg-black/95 backdrop-blur-md border-t border-neutral-200 dark:border-neutral-800 px-2 items-center justify-around overflow-hidden transition-colors select-none`}
     >
+      {/* 1. Home */}
       <button
         id="mobile-nav-home"
+        type="button"
         onClick={() => onTabChange('home')}
         aria-label={t.home}
-        className={`w-10 h-10 shrink-0 flex items-center justify-center transition ${
+        className={`flex-1 h-12 flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
           currentTab === 'home'
             ? 'text-neutral-900 dark:text-white'
             : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
-        <Home className={`w-6 h-6 shrink-0 ${currentTab === 'home' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+        <Home className={`w-5 h-5 shrink-0 ${currentTab === 'home' ? 'stroke-[2.5]' : 'stroke-[1.9]'}`} />
+        <span className={`text-[10px] leading-none ${currentTab === 'home' ? 'font-bold' : 'font-medium'}`}>
+          {t.home}
+        </span>
       </button>
 
-      {/* Dedicated Reels Tab (2nd position next to Home) */}
+      {/* 2. Trending / Explore */}
+      <button
+        id="mobile-nav-explore"
+        type="button"
+        onClick={() => onTabChange('explore')}
+        aria-label={t.explore}
+        className={`flex-1 h-12 flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+          currentTab === 'explore'
+            ? 'text-neutral-900 dark:text-white'
+            : 'text-neutral-500 dark:text-neutral-400'
+        }`}
+      >
+        <Compass className={`w-5 h-5 shrink-0 ${currentTab === 'explore' ? 'stroke-[2.5]' : 'stroke-[1.9]'}`} />
+        <span className={`text-[10px] leading-none ${currentTab === 'explore' ? 'font-bold' : 'font-medium'}`}>
+          {t.explore}
+        </span>
+      </button>
+
+      {/* 3. Create (+) */}
+      <button
+        id="mobile-nav-create"
+        type="button"
+        onClick={onOpenCreateModal}
+        aria-label={t.create}
+        className="flex-1 h-12 flex items-center justify-center text-neutral-900 dark:text-white transition active:scale-90 cursor-pointer"
+      >
+        <div className="w-10 h-9 rounded-xl bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 flex items-center justify-center">
+          <PlusSquare className="w-5 h-5 shrink-0 stroke-[2]" />
+        </div>
+      </button>
+
+      {/* 4. Reels */}
       <button
         id="mobile-nav-reels"
+        type="button"
         onClick={() => onTabChange('reels')}
         aria-label={t.reels}
-        className={`w-10 h-10 shrink-0 flex items-center justify-center transition relative ${
+        className={`flex-1 h-12 flex flex-col items-center justify-center gap-0.5 transition relative cursor-pointer ${
           currentTab === 'reels'
             ? 'text-rose-500 dark:text-rose-400'
             : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
         <Clapperboard
-          className={`w-6 h-6 shrink-0 ${currentTab === 'reels' ? 'stroke-[2.5] scale-105' : 'stroke-[1.8]'}`}
+          className={`w-5 h-5 shrink-0 ${currentTab === 'reels' ? 'stroke-[2.5]' : 'stroke-[1.9]'}`}
         />
-        {currentTab === 'reels' && (
-          <span className="absolute bottom-1 left-1/2 -translate-x-1/2 w-1 h-1 bg-rose-500 rounded-full" />
-        )}
+        <span className={`text-[10px] leading-none ${currentTab === 'reels' ? 'font-bold' : 'font-medium'}`}>
+          {t.reels}
+        </span>
       </button>
 
-      <button
-        id="mobile-nav-explore"
-        onClick={() => onTabChange('explore')}
-        aria-label={t.explore}
-        className={`w-10 h-10 shrink-0 flex items-center justify-center transition ${
-          currentTab === 'explore'
-            ? 'text-neutral-900 dark:text-white'
-            : 'text-neutral-500 dark:text-neutral-400'
-        }`}
-      >
-        <Compass className={`w-6 h-6 shrink-0 ${currentTab === 'explore' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
-      </button>
-
-      {/* Create Button */}
-      <button
-        id="mobile-nav-create"
-        onClick={onOpenCreateModal}
-        aria-label={t.create}
-        className="w-10 h-10 shrink-0 flex items-center justify-center text-neutral-900 dark:text-white transition active:scale-90"
-      >
-        <PlusSquare className="w-6 h-6 shrink-0 stroke-[1.8]" />
-      </button>
-
-      <button
-        id="mobile-nav-messages"
-        onClick={() => onTabChange('messages')}
-        aria-label={t.messages}
-        className={`relative w-10 h-10 shrink-0 flex items-center justify-center transition ${
-          currentTab === 'messages'
-            ? 'text-neutral-900 dark:text-white'
-            : 'text-neutral-500 dark:text-neutral-400'
-        }`}
-      >
-        <Send className={`w-6 h-6 shrink-0 ${currentTab === 'messages' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
-        {unreadMessagesCount > 0 && (
-          <span className="absolute top-1 right-1 bg-rose-500 text-white text-[9px] font-bold w-3.5 h-3.5 rounded-full flex items-center justify-center">
-            {unreadMessagesCount}
-          </span>
-        )}
-      </button>
-
+      {/* 5. Profile (real avatar when signed in, clean UserIcon when logged out) */}
       <button
         id="mobile-nav-profile"
+        type="button"
         onClick={() => onTabChange('profile')}
         aria-label={t.profile}
-        className="w-10 h-10 min-w-[40px] max-w-[40px] shrink-0 flex items-center justify-center p-0 transition cursor-pointer"
+        className={`flex-1 h-12 flex flex-col items-center justify-center gap-0.5 p-0 transition cursor-pointer ${
+          currentTab === 'profile'
+            ? 'text-neutral-900 dark:text-white'
+            : 'text-neutral-500 dark:text-neutral-400'
+        }`}
       >
         <div
-          className={`w-7 h-7 min-w-[28px] max-w-[28px] min-h-[28px] max-h-[28px] shrink-0 rounded-full box-border flex items-center justify-center overflow-hidden bg-neutral-200 dark:bg-neutral-800 ${
+          className={`w-6 h-6 min-w-[24px] max-w-[24px] min-h-[24px] max-h-[24px] shrink-0 rounded-full box-border flex items-center justify-center overflow-hidden bg-neutral-200 dark:bg-neutral-800 ${
             currentTab === 'profile'
               ? 'border-2 border-neutral-900 dark:border-white'
               : 'border border-transparent'
@@ -442,18 +444,21 @@ export const MobileBottomNav: React.FC<MobileNavProps> = ({
           currentUser.id.toLowerCase().startsWith('guest') ||
           currentUser.username?.toLowerCase() === 'guest' ||
           (!currentUser.email && !currentUser.isGoogleAuth) ? (
-            <UserIcon className="w-4 h-4 shrink-0 text-neutral-700 dark:text-neutral-200" />
+            <UserIcon className="w-3.5 h-3.5 shrink-0 text-neutral-700 dark:text-neutral-200" />
           ) : (
             <img
               src={currentUser.avatar}
               alt=""
-              className="w-6 h-6 min-w-[24px] max-w-[24px] min-h-[24px] max-h-[24px] rounded-full object-cover block"
+              className="w-5 h-5 min-w-[20px] max-w-[20px] min-h-[20px] max-h-[20px] rounded-full object-cover block"
               onError={(e) => {
                 e.currentTarget.style.display = 'none';
               }}
             />
           )}
         </div>
+        <span className={`text-[10px] leading-none ${currentTab === 'profile' ? 'font-bold' : 'font-medium'}`}>
+          {t.profile}
+        </span>
       </button>
     </nav>
   );
