@@ -22,6 +22,7 @@ import { formatPremiereCountdown } from '../utils/premiere';
 import { pauseAllMedia } from '../utils/mediaCoordinator';
 import { ADMOB_CONFIG, adMobService } from '../services/adMobService';
 import { recordLocalLongWatchSeconds } from '../services/monetizationService';
+import { auth, recordCreatorCoinEvent } from '../services/supabaseService';
 import { UpiShagunSheet } from './UpiShagunSheet';
 
 interface LongVideoWatchModalProps {
@@ -74,6 +75,7 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
   const midrollCountRef = useRef(0);
   const lastMidrollAtRef = useRef(0);
   const lastWatchTickRef = useRef<number | null>(null);
+  const coinWatchCreditedRef = useRef(false);
 
   useEffect(() => {
     if (!post) return;
@@ -88,6 +90,7 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
     midrollCountRef.current = 0;
     lastMidrollAtRef.current = 0;
     lastWatchTickRef.current = null;
+    coinWatchCreditedRef.current = false;
 
     if (ADMOB_CONFIG.LONG_VIDEO_PREROLL_ENABLED) {
       const slot = adMobService.getWatchPlayerAdSlot('preroll');
@@ -308,6 +311,26 @@ export const LongVideoWatchModal: React.FC<LongVideoWatchModalProps> = ({
                   }
                 } else {
                   lastWatchTickRef.current = nowMs;
+                }
+
+                // Idempotent creator coin credit after >= 10s real playback
+                if (!coinWatchCreditedRef.current && !activeAdSlot && t >= 10 && post.userId) {
+                  coinWatchCreditedRef.current = true;
+                  const viewerUid = auth.currentUser?.uid || '';
+                  if (!viewerUid || viewerUid !== post.userId) {
+                    const cleanPostId = String(post.id || '').replace(/^(?:reel|post)-/i, '').trim();
+                    const dayBucket = new Date().toISOString().slice(0, 10);
+                    recordCreatorCoinEvent({
+                      creatorUserId: post.userId,
+                      actorUserId: viewerUid || undefined,
+                      postId: cleanPostId || post.id,
+                      eventType: 'watch',
+                      videoType: 'video',
+                      videoTitle: (post.title || post.caption || '').slice(0, 120),
+                      thumbnailUrl: post.thumbnailUrl,
+                      idempotencyKey: `watch:${viewerUid || 'viewer'}:${cleanPostId || post.id}:${dayBucket}`,
+                    }).catch(() => {});
+                  }
                 }
 
                 // Frequency-capped mid-roll slot ONLY for long videos >= 8 min

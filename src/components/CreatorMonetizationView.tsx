@@ -120,9 +120,24 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
     return [];
   });
 
+  const [blueTickRequested, setBlueTickRequested] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(`jhalak_blue_tick_claim_${currentUser.id}`);
+      return Boolean(raw);
+    } catch {
+      return false;
+    }
+  });
+
   useEffect(() => {
     let active = true;
     setIsLoading(true);
+    try {
+      setBlueTickRequested(Boolean(localStorage.getItem(`jhalak_blue_tick_claim_${currentUser.id}`)));
+    } catch {
+      setBlueTickRequested(false);
+    }
+
     fetchCreatorMonetization(currentUser.id)
       .then(({ record: fetched, tableAvailable: exists, syncError: errMsg }) => {
         if (!active) return;
@@ -136,8 +151,30 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
       .finally(() => {
         if (active) setIsLoading(false);
       });
+
+    const handleMonetizationUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ userId?: string; status?: MonetizationStatus; blueTickRequested?: boolean }>).detail;
+      if (detail?.userId && detail.userId !== currentUser.id) return;
+      if (detail?.status) {
+        setRecord((prev) => ({
+          ...prev,
+          status: detail.status!,
+          appliedAt: prev.appliedAt || new Date().toISOString(),
+        }));
+      }
+      if (detail?.blueTickRequested) {
+        setBlueTickRequested(true);
+        setStatusMessage({
+          type: 'success',
+          text: 'Blue Tick & Monetization review request submitted! Status: In Review.',
+        });
+      }
+    };
+    window.addEventListener('jhalak:monetization-updated', handleMonetizationUpdated);
+
     return () => {
       active = false;
+      window.removeEventListener('jhalak:monetization-updated', handleMonetizationUpdated);
     };
   }, [currentUser.id]);
 
@@ -421,6 +458,19 @@ export const CreatorMonetizationView: React.FC<CreatorMonetizationViewProps> = (
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>{syncError}</span>
+        </div>
+      )}
+
+      {blueTickRequested && (
+        <div
+          id="blue-tick-review-banner"
+          className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 text-sky-700 dark:text-sky-300 text-xs flex items-start gap-2"
+        >
+          <BadgeCheck className="w-4 h-4 shrink-0 mt-0.5 text-sky-500" />
+          <span>
+            Blue Tick claim submitted via ₹100 coin milestone. Status:{' '}
+            <strong>{effectiveStatus === 'active' ? 'Approved' : 'In Review'}</strong>.
+          </span>
         </div>
       )}
 

@@ -563,13 +563,191 @@ grant select, insert, update on public.creator_monetization to authenticated;
 grant all on public.creator_monetization to service_role;
 
 -- ==============================================================================
+-- 9. CREATOR COINS & IDEMPOTENT LEDGER (100 coins = ₹1.00)
+-- ==============================================================================
+create table if not exists public.creator_coin_balances (
+  user_id text primary key references public.users(id) on delete cascade,
+  coins_balance bigint not null default 0 check (coins_balance >= 0),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.creator_coin_events (
+  id uuid default gen_random_uuid() primary key,
+  idempotency_key text not null unique,
+  creator_user_id text not null references public.users(id) on delete cascade,
+  actor_user_id text,
+  post_id text,
+  video_title text not null default '',
+  video_type text not null default 'reel' check (video_type in ('reel', 'video', 'post')),
+  thumbnail_url text not null default '',
+  event_type text not null check (event_type in ('watch', 'like', 'comment', 'share', 'shagun')),
+  coins integer not null check (coins > 0 and coins <= 1000),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_coin_events_creator_created
+  on public.creator_coin_events (creator_user_id, created_at desc);
+
+alter table public.creator_coin_balances enable row level security;
+alter table public.creator_coin_events enable row level security;
+
+drop policy if exists "coin_balances_select_own" on public.creator_coin_balances;
+create policy "coin_balances_select_own" on public.creator_coin_balances
+  for select using (
+    auth.role() = 'authenticated' and auth.uid()::text = user_id
+  );
+
+drop policy if exists "coin_events_select_own" on public.creator_coin_events;
+create policy "coin_events_select_own" on public.creator_coin_events
+  for select using (
+    auth.role() = 'authenticated' and auth.uid()::text = creator_user_id
+  );
+
+grant select on public.creator_coin_balances to authenticated;
+grant select on public.creator_coin_events to authenticated;
+grant all on public.creator_coin_balances to service_role;
+grant all on public.creator_coin_events to service_role;
+
+-- Server-authoritative idempotent coin crediting RPC.
+-- Clients NEVER choose the coin amount or self-farm their own videos.
+create or replace function public.record_creator_coin_event(
+  p_idempotency_key text,
+  p_creator_user_id text,
+  p_post_id text default null,
+  p_event_type text default 'watch',
+  p_video_title text default '',
+  p_video_type text default 'reel',
+  p_thumbnail_url text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor_id text := auth.uid()::text;
+  v_clean_key text := left(trim(coalesce(p_idempotency_key, '')), 200);
+  v_creator_id text := trim(coalesce(p_creator_user_id, ''));
+  v_event text := lower(trim(coalesce(p_event_type, 'watch')));
+  v_vtype text := lower(trim(coalesce(p_video_type, 'reel')));
+  v_coins integer := 0;
+  v_inserted_id uuid;
+  v_balance bigint := 0;
+begin
+  if v_actor_id is null or v_actor_id = '' then
+    raise exception 'Authentication required to record coin events' using errcode = '42501';
+  end if;
+
+  if v_clean_key = '' or v_creator_id = '' then
+    raise exception 'idempotency_key and creator_user_id are required' using errcode = '22023';
+  end if;
+
+  if v_event not in ('watch', 'like', 'comment', 'share', 'shagun') then
+    raise exception 'Unsupported coin event type: %', v_event using errcode = '22023';
+  end if;
+
+  if v_vtype not in ('reel', 'video', 'post') then
+    v_vtype := 'reel';
+  end if;
+
+  -- Block self-farming
+  if v_actor_id = v_creator_id then
+    select coalesce(coins_balance, 0) into v_balance
+    from public.creator_coin_balances
+    where user_id = v_creator_id;
+    return jsonb_build_object(
+      'credited', false,
+      'reason', 'self_action',
+      'coins_added', 0,
+      'coins_balance', coalesce(v_balance, 0)
+    );
+  end if;
+
+  -- Server-defined coin reward schedule
+  v_coins := case
+    when v_event = 'watch' and v_vtype = 'video' then 5
+    when v_event = 'watch' then 2
+    when v_event = 'like' then 5
+    when v_event = 'comment' then 10
+    when v_event = 'share' then 15
+    when v_event = 'shagun' then 25
+    else 2
+  end;
+
+  insert into public.creator_coin_events (
+    idempotency_key,
+    creator_user_id,
+    actor_user_id,
+    post_id,
+    video_title,
+    video_type,
+    thumbnail_url,
+    event_type,
+    coins
+  ) values (
+    v_clean_key,
+    v_creator_id,
+    v_actor_id,
+    nullif(trim(coalesce(p_post_id, '')), ''),
+    left(trim(coalesce(p_video_title, '')), 160),
+    v_vtype,
+    left(trim(coalesce(p_thumbnail_url, '')), 500),
+    v_event,
+    v_coins
+  )
+  on conflict (idempotency_key) do nothing
+  returning id into v_inserted_id;
+
+  if v_inserted_id is null then
+    select coalesce(coins_balance, 0) into v_balance
+    from public.creator_coin_balances
+    where user_id = v_creator_id;
+    return jsonb_build_object(
+      'credited', false,
+      'duplicate', true,
+      'coins_added', 0,
+      'coins_balance', coalesce(v_balance, 0)
+    );
+  end if;
+
+  insert into public.creator_coin_balances (user_id, coins_balance, updated_at)
+  values (v_creator_id, v_coins, now())
+  on conflict (user_id) do update
+  set coins_balance = public.creator_coin_balances.coins_balance + excluded.coins_balance,
+      updated_at = now()
+  returning coins_balance into v_balance;
+
+  return jsonb_build_object(
+    'credited', true,
+    'duplicate', false,
+    'coins_added', v_coins,
+    'coins_balance', v_balance
+  );
+end;
+$$;
+
+revoke all on function public.record_creator_coin_event(text, text, text, text, text, text, text) from public;
+grant execute on function public.record_creator_coin_event(text, text, text, text, text, text, text) to authenticated;
+grant execute on function public.record_creator_coin_event(text, text, text, text, text, text, text) to service_role;
+
+-- ==============================================================================
 -- REALTIME & SCHEMA CACHE RELOAD
 -- ==============================================================================
 do $$
 declare
   tbl text;
 begin
-  foreach tbl in array array['users', 'follows', 'posts', 'conversations', 'notifications', 'audio_tracks', 'creator_monetization']
+  foreach tbl in array array[
+    'users',
+    'follows',
+    'posts',
+    'conversations',
+    'notifications',
+    'audio_tracks',
+    'creator_monetization',
+    'creator_coin_balances',
+    'creator_coin_events'
+  ]
   loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', tbl);

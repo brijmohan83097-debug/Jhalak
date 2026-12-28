@@ -5,15 +5,12 @@ import {
   Heart,
   MessageCircle,
   Film,
-  MapPin,
   RotateCcw,
   User as UserIcon,
-  Hash,
   Music,
   Play,
   Pause,
   BadgeCheck,
-  TrendingUp,
   Clock,
   Sparkles,
   ArrowLeft,
@@ -46,17 +43,13 @@ interface ExploreViewProps {
   onToggleFollow?: (username: string, userId?: string) => void;
 }
 
-const cityFilters = ['All Regions', 'Patna', 'Varanasi', 'Ara / Bhojpur', 'Gorakhpur'] as const;
-type CityFilter = (typeof cityFilters)[number];
-
 const exploreCategories = [
   'All',
   'Bhojpuri',
+  'Hindi',
   'Comedy',
   'Music',
   'Dance',
-  'Food',
-  'Folk',
 ];
 
 type SearchTab = 'all' | 'reels' | 'creators' | 'tags' | 'audio';
@@ -98,7 +91,6 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   const [searchQuery, setSearchQuery] = useState(initialQuery);
   const [activeSearchTab, setActiveSearchTab] = useState<SearchTab>('all');
   const [selectedCategory, setSelectedCategory] = useState('All');
-  const [selectedCity, setSelectedCity] = useState<CityFilter>('All Regions');
   const [previewingAudioId, setPreviewingAudioId] = useState<string | null>(null);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => {
     try {
@@ -284,53 +276,18 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         (post.audioTitle && post.audioTitle.toLowerCase().includes(q)) ||
         (post.location && post.location.toLowerCase().includes(q));
 
+      const catLower = selectedCategory.toLowerCase();
       const matchesCategory =
         selectedCategory === 'All' ||
-        post.category?.toLowerCase() === selectedCategory.toLowerCase() ||
-        (post.tags && post.tags.some((tag) => tag.toLowerCase().includes(selectedCategory.toLowerCase()))) ||
-        (post.caption && post.caption.toLowerCase().includes(selectedCategory.toLowerCase()));
+        post.category?.toLowerCase() === catLower ||
+        post.language?.toLowerCase() === catLower ||
+        (post.tags && post.tags.some((tag) => tag.toLowerCase().includes(catLower))) ||
+        (post.caption && post.caption.toLowerCase().includes(catLower)) ||
+        (post.audioTitle && post.audioTitle.toLowerCase().includes(catLower));
 
-      const loc = (post.location || '').toLowerCase();
-      const caption = (post.caption || '').toLowerCase();
-      const tags = (post.tags || []).map((tg) => tg.toLowerCase());
-
-      let matchesCity = true;
-      if (selectedCity === 'Patna') {
-        matchesCity =
-          loc.includes('patna') ||
-          loc.includes('bihar') ||
-          tags.includes('patna') ||
-          caption.includes('patna') ||
-          caption.includes('पटना');
-      } else if (selectedCity === 'Varanasi') {
-        matchesCity =
-          loc.includes('varanasi') ||
-          loc.includes('kashi') ||
-          loc.includes('banaras') ||
-          tags.includes('varanasi') ||
-          caption.includes('varanasi') ||
-          caption.includes('बनारस');
-      } else if (selectedCity === 'Ara / Bhojpur') {
-        matchesCity =
-          loc.includes('ara') ||
-          loc.includes('bhojpur') ||
-          tags.includes('arajila') ||
-          tags.includes('arah') ||
-          caption.includes('ara') ||
-          caption.includes('आरा') ||
-          caption.includes('भोजपुर');
-      } else if (selectedCity === 'Gorakhpur') {
-        matchesCity =
-          loc.includes('gorakhpur') ||
-          loc.includes('purvanchal') ||
-          tags.includes('gorakhpur') ||
-          caption.includes('gorakhpur') ||
-          caption.includes('गोरखपुर');
-      }
-
-      return matchesSearch && matchesCategory && matchesCity;
+      return matchesSearch && matchesCategory;
     });
-  }, [posts, searchQuery, selectedCategory, selectedCity]);
+  }, [posts, searchQuery, selectedCategory]);
 
   // Filtered Creators
   const filteredCreators = useMemo(() => {
@@ -399,7 +356,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   return (
     <div id="explore-view" className="w-full max-w-4xl mx-auto px-2 md:px-4 py-3">
       {/* Search Header Bar with Real-Time Clear and Suggestion Access */}
-      <div className="relative mb-3">
+      <div className="relative mb-2">
         <div className="flex items-center bg-neutral-100 dark:bg-neutral-800/95 rounded-2xl px-3 py-2 sm:px-3.5 sm:py-2.5 border border-neutral-200/80 dark:border-neutral-700/80 shadow-xs focus-within:ring-2 focus-within:ring-rose-500/40 focus-within:border-rose-500 transition">
           {onClose && (
             <button
@@ -441,77 +398,30 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         </div>
       </div>
 
-      {/* Real-time Search Category Filter Tabs (Instagram Style: All, Reels, Creators, Tags, Audio) */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-2.5 mb-2 border-b border-neutral-200/60 dark:border-neutral-800/60">
-        <button
-          id="search-tab-all"
-          onClick={() => setActiveSearchTab('all')}
-          className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
-            activeSearchTab === 'all'
-              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
-              : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700'
-          }`}
-        >
-          <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-          <span>Top & All</span>
-        </button>
-
-        <button
-          id="search-tab-reels"
-          onClick={() => setActiveSearchTab('reels')}
-          className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
-            activeSearchTab === 'reels'
-              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
-              : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700'
-          }`}
-        >
-          <Film className="w-3.5 h-3.5 text-rose-500" />
-          <span>Reels ({filteredPosts.length})</span>
-        </button>
-
-        <button
-          id="search-tab-creators"
-          onClick={() => setActiveSearchTab('creators')}
-          className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
-            activeSearchTab === 'creators'
-              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
-              : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700'
-          }`}
-        >
-          <UserIcon className="w-3.5 h-3.5 text-sky-500" />
-          <span>Creators ({filteredCreators.length})</span>
-        </button>
-
-        <button
-          id="search-tab-tags"
-          onClick={() => setActiveSearchTab('tags')}
-          className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
-            activeSearchTab === 'tags'
-              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
-              : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700'
-          }`}
-        >
-          <Hash className="w-3.5 h-3.5 text-emerald-500" />
-          <span>Hashtags</span>
-        </button>
-
-        <button
-          id="search-tab-audio"
-          onClick={() => setActiveSearchTab('audio')}
-          className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
-            activeSearchTab === 'audio'
-              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
-              : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700'
-          }`}
-        >
-          <Music className="w-3.5 h-3.5 text-fuchsia-500" />
-          <span>Bhojpuri Audio ({filteredTracks.length})</span>
-        </button>
+      {/* Compact Single Category / Language Chip Row */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-2 mb-2">
+        {exploreCategories.map((cat) => (
+          <button
+            key={cat}
+            id={`explore-cat-${cat.toLowerCase().replace(/\s+/g, '-')}`}
+            onClick={() => {
+              setActiveSearchTab('all');
+              setSelectedCategory(cat);
+            }}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+              selectedCategory === cat
+                ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
+                : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700'
+            }`}
+          >
+            {cat === 'All' ? (t.allCategories || t.allCategory || 'All') : cat}
+          </button>
+        ))}
       </div>
 
-      {/* Recent & Trending Searches Bar when search is empty or focused */}
+      {/* Recent Searches Bar when search is empty and user has history */}
       {!isSearching && recentSearches.length > 0 && (
-        <div className="mb-3 px-1">
+        <div className="mb-2 px-1">
           <div className="flex items-center justify-between text-xs font-semibold text-neutral-500 dark:text-neutral-400 mb-1.5">
             <span className="flex items-center gap-1">
               <Clock className="w-3.5 h-3.5 text-neutral-400" /> Recent Searches:
@@ -536,54 +446,6 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           </div>
         </div>
       )}
-
-      {/* City Filters Bar */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-2.5 mb-1.5 pt-0.5">
-        <div className="flex items-center gap-1 text-xs font-semibold text-neutral-500 dark:text-neutral-400 pl-0.5 pr-1 flex-shrink-0">
-          <MapPin className="w-3.5 h-3.5 text-rose-500" />
-          <span>Cities:</span>
-        </div>
-        {cityFilters.map((city) => {
-          const isSelected = selectedCity === city;
-          return (
-            <button
-              key={city}
-              id={`explore-city-${city.toLowerCase().replace(/\s+/g, '-')}`}
-              onClick={() => setSelectedCity(city)}
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 cursor-pointer shadow-xs ${
-                isSelected
-                  ? 'bg-gradient-to-r from-rose-500 to-pink-500 text-white shadow-xs ring-2 ring-rose-500/20'
-                  : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/70 dark:border-neutral-700/70'
-              }`}
-            >
-              {city === 'All Regions' && <span className="text-[13px]">🇮🇳</span>}
-              {city === 'Patna' && <span className="text-[13px]">🌅</span>}
-              {city === 'Varanasi' && <span className="text-[13px]">🪔</span>}
-              {city === 'Ara / Bhojpur' && <span className="text-[13px]">🎭</span>}
-              {city === 'Gorakhpur' && <span className="text-[13px]">🌾</span>}
-              <span>{city}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Categories Bar */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-3 mb-2">
-        {exploreCategories.map((cat) => (
-          <button
-            key={cat}
-            id={`explore-cat-${cat.toLowerCase().replace(/\s+/g, '-')}`}
-            onClick={() => setSelectedCategory(cat)}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-              selectedCategory === cat
-                ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900 shadow-xs'
-                : 'bg-neutral-100 dark:bg-neutral-800/80 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700'
-            }`}
-          >
-            {cat === 'All' ? (t.allCategories || t.allCategory || 'All') : cat}
-          </button>
-        ))}
-      </div>
 
       {/* ============ TAB VIEW 1: CREATORS SEARCH RESULTS ============ */}
       {activeSearchTab === 'creators' && (
@@ -895,27 +757,26 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           {filteredPosts.length === 0 ? (
             <div className="py-20 text-center text-neutral-500">
               <p className="text-base font-semibold text-neutral-800 dark:text-neutral-200">
-                {selectedCity !== 'All Regions'
-                  ? `No reels found for ${selectedCity}`
+                {selectedCategory !== 'All'
+                  ? `No reels found for ${selectedCategory}`
                   : (t.noResultsFound || 'No results found')}
               </p>
               <p className="text-xs text-neutral-400 mt-1">
-                {selectedCity !== 'All Regions' || selectedCategory !== 'All' || searchQuery
-                  ? 'Try switching regions, resetting category, or searching a different keyword.'
+                {selectedCategory !== 'All' || searchQuery
+                  ? 'Try switching category or searching a different keyword.'
                   : (t.trySearching || 'Try searching for something else')}
               </p>
-              {(selectedCity !== 'All Regions' || selectedCategory !== 'All' || searchQuery) && (
+              {(selectedCategory !== 'All' || searchQuery) && (
                 <button
                   id="reset-explore-filters-btn"
                   onClick={() => {
-                    setSelectedCity('All Regions');
                     setSelectedCategory('All');
                     setSearchQuery('');
                   }}
                   className="mt-4 px-4 py-1.5 rounded-full text-xs font-semibold bg-rose-500 text-white hover:bg-rose-600 transition inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset to All Regions</span>
+                  <span>Reset filters</span>
                 </button>
               )}
             </div>

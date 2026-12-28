@@ -21,6 +21,7 @@ import {
   IndianRupee,
   Image as ImageIcon,
   Upload,
+  Coins,
 } from 'lucide-react';
 import { User, Post } from '../types';
 import { SupportedLanguage, translations, SUPPORTED_LANGUAGES } from '../translations';
@@ -36,6 +37,7 @@ import {
   uploadMediaToSupabaseStorage,
   getUserProfile,
   updateUserBanner,
+  fetchCreatorCoinBalance,
 } from '../services/supabaseService';
 import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
 import {
@@ -48,6 +50,7 @@ import {
 } from '../utils/persistentMediaStore';
 import { JhalakLogo } from './JhalakLogo';
 import { CreatorMonetizationView } from './CreatorMonetizationView';
+import { CoinHistoryModal } from './CoinHistoryModal';
 
 interface ProfileViewProps {
   user: User;
@@ -109,6 +112,74 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [isUploadingBanner, setIsUploadingBanner] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
+  const [showCoinHistoryModal, setShowCoinHistoryModal] = useState(false);
+  const [coinBalance, setCoinBalance] = useState<number>(() => {
+    if (typeof user?.coinsBalance === 'number' && Number.isFinite(user.coinsBalance)) {
+      return Math.max(0, Math.floor(user.coinsBalance));
+    }
+    const uid = (user?.id || '').trim();
+    if (!uid) return 0;
+    try {
+      const raw = localStorage.getItem(`jhalak_coins_${uid}`);
+      const parsed = raw !== null ? Number(raw) : NaN;
+      return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+    } catch {
+      return 0;
+    }
+  });
+
+  useEffect(() => {
+    const uid = (user?.id || '').trim();
+    const readBalance = () => {
+      if (typeof user?.coinsBalance === 'number' && Number.isFinite(user.coinsBalance)) {
+        setCoinBalance(Math.max(0, Math.floor(user.coinsBalance)));
+        return;
+      }
+      if (!uid) {
+        setCoinBalance(0);
+        return;
+      }
+      try {
+        const raw = localStorage.getItem(`jhalak_coins_${uid}`);
+        const parsed = raw !== null ? Number(raw) : NaN;
+        setCoinBalance(Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0);
+      } catch {
+        setCoinBalance(0);
+      }
+    };
+    readBalance();
+
+    let active = true;
+    if (uid) {
+      fetchCreatorCoinBalance(uid)
+        .then(({ coinsBalance: remoteBal, tableAvailable }) => {
+          if (!active) return;
+          if (tableAvailable) {
+            setCoinBalance(remoteBal);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const handleStorage = (evt: StorageEvent) => {
+      if (!uid || evt.key === `jhalak_coins_${uid}`) readBalance();
+    };
+    const handleCustom = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ userId?: string }>).detail;
+      if (!detail?.userId || detail.userId === uid) readBalance();
+    };
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('jhalak:coins-updated', handleCustom);
+    return () => {
+      active = false;
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('jhalak:coins-updated', handleCustom);
+    };
+  }, [user?.id, user?.coinsBalance]);
+
+  useEffect(() => {
+    setShowCoinHistoryModal(false);
+  }, [user?.id]);
 
   useEffect(() => {
     const uid = (user?.id || '').trim();
@@ -185,35 +256,42 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setIsUploadingBanner(true);
 
     try {
-      // Gently resize wide poster up to 1500px wide for crisp, fast loading
-      const dataUrl = await new Promise<string>((resolve, reject) => {
+      // Resize and compress wide poster so both cloud upload & per-user local fallback stay fast and within quota
+      const { uploadDataUrl, localDataUrl } = await new Promise<{
+        uploadDataUrl: string;
+        localDataUrl: string;
+      }>((resolve, reject) => {
         const reader = new FileReader();
         reader.onerror = () => reject(new Error('Could not read image.'));
         reader.onload = () => {
           const img = new window.Image();
           img.onerror = () => reject(new Error('Invalid image file.'));
           img.onload = () => {
-            const maxW = 1500;
-            const scale = img.width > maxW ? maxW / img.width : 1;
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(img.width * scale));
-            canvas.height = Math.max(1, Math.round(img.height * scale));
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-              resolve(String(reader.result || ''));
-              return;
-            }
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            resolve(canvas.toDataURL('image/jpeg', 0.86));
+            const encode = (maxW: number, quality: number) => {
+              const scale = img.width > maxW ? maxW / img.width : 1;
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, Math.round(img.width * scale));
+              canvas.height = Math.max(1, Math.round(img.height * scale));
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return String(reader.result || '');
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              return canvas.toDataURL('image/jpeg', quality);
+            };
+            const highQuality = encode(1280, 0.8);
+            let compact = highQuality;
+            if (compact.length > 180000) compact = encode(960, 0.65);
+            if (compact.length > 180000) compact = encode(760, 0.52);
+            resolve({ uploadDataUrl: highQuality, localDataUrl: compact });
           };
           img.src = String(reader.result || '');
         };
         reader.readAsDataURL(file);
       });
 
-      let finalUrl = dataUrl;
+      let finalUrl = localDataUrl;
+      let uploadedToCloud = false;
       try {
-        const blob = await (await fetch(dataUrl)).blob();
+        const blob = await (await fetch(uploadDataUrl)).blob();
         const uploaded = await uploadMediaToSupabaseStorage(
           blob,
           'photos',
@@ -222,16 +300,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         );
         if (uploaded?.url) {
           finalUrl = uploaded.url;
+          uploadedToCloud = true;
         }
       } catch {
-        // Keep compressed dataUrl fallback if storage upload is temporarily unavailable
+        // Keep compact dataUrl fallback if storage upload is temporarily unavailable
       }
 
       setBannerUrl(finalUrl);
-      safeSetItem(`jhalak_profile_banner_${user.id}`, finalUrl);
+      safeSetItem(`jhalak_profile_banner_${user.id}`, uploadedToCloud ? finalUrl : localDataUrl);
 
       const dbRes = await updateUserBanner(user.id, finalUrl);
-      if (!dbRes.ok && dbRes.error && !dbRes.error.toLowerCase().includes('banner_url')) {
+      if (!dbRes.ok && !dbRes.missingColumn && dbRes.error) {
         setBannerError('Saved locally, but cloud banner sync failed.');
       }
     } catch {
@@ -1047,8 +1126,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             )}
           </div>
 
-          {/* Right Action Buttons (Edit Profile + Settings Gear for owner; Follow + Message for visitors) */}
-          <div className="pb-1 pt-2 flex flex-wrap items-center gap-2">
+          {/* Right Action Buttons (Coin Pill + Edit Profile + Settings Gear for owner; Follow + Message for visitors) */}
+          <div className="pb-1 pt-2 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
             {!canManageOwnProfile ? (
               <>
                 <button
@@ -1077,9 +1156,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             ) : (
               <>
                 <button
+                  id="profile-coin-pill"
+                  type="button"
+                  onClick={() => setShowCoinHistoryModal(true)}
+                  title={`${coinBalance.toLocaleString('en-IN')} coins (100 coins = ₹1.00) • Tap for history`}
+                  aria-label={`Open coin history. Balance ${coinBalance} coins, rupees ${(coinBalance / 100).toFixed(2)}`}
+                  className="px-2.5 py-1.5 rounded-full bg-neutral-950/95 hover:bg-neutral-900 border border-amber-500/45 text-amber-300 shadow-sm flex items-center gap-1.5 text-[11px] sm:text-xs font-bold tabular-nums whitespace-nowrap transition active:scale-95 cursor-pointer"
+                >
+                  <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    {coinBalance.toLocaleString('en-IN')}c • ₹{(coinBalance / 100).toFixed(2)}
+                  </span>
+                </button>
+                <button
                   id="edit-profile-btn"
                   onClick={onOpenEditProfile}
-                  className="px-4 py-1.5 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-900 dark:text-white rounded-lg text-sm font-semibold transition cursor-pointer"
+                  className="px-3 sm:px-4 py-1.5 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-900 dark:text-white rounded-lg text-xs sm:text-sm font-semibold transition cursor-pointer whitespace-nowrap"
                 >
                   {t.editProfile}
                 </button>
@@ -1745,6 +1837,36 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Per-User Coin History Modal */}
+      {canManageOwnProfile && (
+        <CoinHistoryModal
+          isOpen={showCoinHistoryModal}
+          onClose={() => setShowCoinHistoryModal(false)}
+          userId={user?.id || ''}
+          username={user?.username}
+          coinBalance={coinBalance}
+          posts={safeResolvedPosts}
+          onSelectPost={(post) => {
+            setShowCoinHistoryModal(false);
+            onSelectPost(post, safeResolvedPosts);
+          }}
+          onOpenEarnTab={() => {
+            setShowCoinHistoryModal(false);
+            setActiveTab('earn');
+          }}
+          onClaimBlueTick={({ persistedRemote }) => {
+            setShowCoinHistoryModal(false);
+            setActiveTab('earn');
+            setToastMsg(
+              persistedRemote
+                ? 'Blue Tick & Monetization review submitted (In Review)!'
+                : 'Blue Tick review queued locally. Opening Earn Studio.'
+            );
+            setTimeout(() => setToastMsg(null), 3200);
+          }}
+        />
       )}
 
       {/* Success Toast */}

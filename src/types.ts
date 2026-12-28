@@ -10,6 +10,7 @@ export interface User {
   followersCount: number;
   followingCount: number;
   watchHours?: number;
+  coinsBalance?: number;
   dailyReelsCount?: number;
   dailyPhotosCount?: number;
   lastUploadDate?: string;

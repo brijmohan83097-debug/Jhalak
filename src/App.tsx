@@ -90,6 +90,7 @@ import {
   getAuthErrorMessage,
   subscribeToConversations as subscribeToFirestoreConversations,
   sendMessage as sendFirestoreMessage,
+  recordCreatorCoinEvent,
 } from './services/supabaseService';
 import { SUPABASE_AUTH_STORAGE_KEY } from './lib/supabase';
 const testConnection = async () => (await verifySupabaseConfig()).databaseConnected;
@@ -2234,6 +2235,18 @@ export default function App() {
           if (post && nextLiked) {
             const authorUsername = (post.username || '').replace(/^@/, '').toLowerCase().trim();
             const currentClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
+            if (post.userId && activeId && post.userId !== activeId) {
+              recordCreatorCoinEvent({
+                creatorUserId: post.userId,
+                actorUserId: activeId,
+                postId: cleanId || targetId,
+                eventType: 'like',
+                videoType: post.mediaType === 'video' ? (post.videoType === 'long' ? 'video' : 'reel') : 'post',
+                videoTitle: (post.title || post.caption || '').slice(0, 120),
+                thumbnailUrl: post.thumbnailUrl,
+                idempotencyKey: `like:${activeId}:${cleanId || targetId}`,
+              }).catch(() => {});
+            }
             if (authorUsername && authorUsername !== currentClean) {
               createNotificationInFirestore({
                 recipientUsername: authorUsername,
@@ -3675,6 +3688,18 @@ export default function App() {
           if (targetReel && nextLiked) {
             const authorUsername = (targetReel.username || '').replace(/^@/, '').toLowerCase().trim();
             const currentClean = (currentUser.username || '').replace(/^@/, '').toLowerCase().trim();
+            if (targetReel.userId && activeId && targetReel.userId !== activeId) {
+              recordCreatorCoinEvent({
+                creatorUserId: targetReel.userId,
+                actorUserId: activeId,
+                postId: cleanId || canonicalPostId,
+                eventType: 'like',
+                videoType: 'reel',
+                videoTitle: (targetReel.caption || targetReel.audioTitle || '').slice(0, 120),
+                thumbnailUrl: (targetReel as any).thumbnailUrl,
+                idempotencyKey: `like:${activeId}:${cleanId || canonicalPostId}`,
+              }).catch(() => {});
+            }
             if (authorUsername && authorUsername !== currentClean) {
               createNotificationInFirestore({
                 recipientUsername: authorUsername,

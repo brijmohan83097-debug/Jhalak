@@ -54,7 +54,11 @@ import { moderationService } from '../services/moderationService';
 import { adMobService, AdMobNativeAd, ADMOB_CONFIG } from '../services/adMobService';
 import { AdMobNativeReelAd } from './AdMobNativeReelAd';
 import { safeEncodeURIComponent } from '../utils/safeEncoding';
-import { auth, incrementViewCount as incrementViewCountInFirestore } from '../services/supabaseService';
+import {
+  auth,
+  incrementViewCount as incrementViewCountInFirestore,
+  recordCreatorCoinEvent,
+} from '../services/supabaseService';
 import { isPostOwnedByUser } from '../utils/ownership';
 import {
   pauseAllMedia,
@@ -277,8 +281,27 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     if (viewedReelsSessionRef.current.has(reelId)) return;
     viewedReelsSessionRef.current.add(reelId);
 
-    // Persist real view count to Firestore asynchronously
+    // Persist real view count to Supabase asynchronously
     incrementViewCountInFirestore(reelId, myId, authorId, authorUsername).catch(() => {});
+
+    // Idempotent creator coin credit (RPC with local preview fallback)
+    if (reelUserId && myId !== authorId) {
+      const cleanReelId = reelId.replace(/^reel-/, '');
+      const dayBucket = new Date().toISOString().slice(0, 10);
+      const reelMeta = queueRef.current.find(
+        (item) => item && !('adUnitId' in item) && (item as Reel).id === reelId
+      ) as Reel | undefined;
+      recordCreatorCoinEvent({
+        creatorUserId: reelUserId,
+        actorUserId: myId || undefined,
+        postId: cleanReelId || reelId,
+        eventType: 'watch',
+        videoType: 'reel',
+        videoTitle: (reelMeta?.caption || reelMeta?.audioTitle || '').slice(0, 120),
+        thumbnailUrl: (reelMeta as any)?.thumbnailUrl || undefined,
+        idempotencyKey: `watch:${myId || 'viewer'}:${cleanReelId || reelId}:${dayBucket}`,
+      }).catch(() => {});
+    }
 
     setReelViewsMap((prev) => {
       const initialCount =

@@ -1556,7 +1556,7 @@ export async function updateUserProfile(
 export async function updateUserBanner(
   userId: string,
   bannerUrl: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; missingColumn?: boolean }> {
   if (!userId) return { ok: false, error: 'Missing user id.' };
   if (!supabase) return { ok: false, error: 'Database unavailable.' };
 
@@ -1565,6 +1565,18 @@ export async function updateUserBanner(
   if (sessionUid && sessionUid !== userId) {
     return { ok: false, error: 'Cannot update another creator banner.' };
   }
+
+  const isMissingColErr = (err: any, col: string) => {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || err.details || '').toLowerCase();
+    return (
+      code === '42703' ||
+      code === 'PGRST204' ||
+      (msg.includes(col.toLowerCase()) &&
+        (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('could not find')))
+    );
+  };
 
   try {
     const { error } = await supabase
@@ -1577,8 +1589,7 @@ export async function updateUserBanner(
 
     if (error) {
       // Fall back gracefully if DB schema uses cover_url instead of banner_url
-      const msg = String(error.message || '');
-      if (msg.toLowerCase().includes('banner_url')) {
+      if (isMissingColErr(error, 'banner_url')) {
         const { error: coverErr } = await supabase
           .from('users')
           .update({
@@ -1590,6 +1601,10 @@ export async function updateUserBanner(
           emitDbChange('users', { id: userId });
           return { ok: true };
         }
+        if (isMissingColErr(coverErr, 'cover_url')) {
+          return { ok: false, missingColumn: true };
+        }
+        logDbFailure('users', 'update:cover_url', coverErr);
         return { ok: false, error: coverErr.message };
       }
       logDbFailure('users', 'update:banner_url', error);
@@ -3597,4 +3612,439 @@ export async function submitMonetizationApplication(
     };
   }
 }
+
+// ==============================================================================
+// CREATOR COINS & IDEMPOTENT RPC (record_creator_coin_event)
+// ==============================================================================
+
+export type CreatorCoinEventType = 'watch' | 'like' | 'comment' | 'share' | 'shagun';
+
+export interface CreatorCoinHistoryRow {
+  id: string;
+  userId: string;
+  postId?: string;
+  title?: string;
+  videoType?: 'reel' | 'video' | 'post';
+  thumbnailUrl?: string;
+  coins: number;
+  reason?: string;
+  createdAt?: number;
+}
+
+export interface RecordCreatorCoinEventParams {
+  creatorUserId: string;
+  actorUserId?: string;
+  postId?: string;
+  eventType: CreatorCoinEventType;
+  videoTitle?: string;
+  videoType?: 'reel' | 'video' | 'post';
+  thumbnailUrl?: string;
+  idempotencyKey: string;
+}
+
+export interface RecordCreatorCoinEventResult {
+  ok: boolean;
+  credited: boolean;
+  duplicate?: boolean;
+  coinsAdded: number;
+  coinsBalance?: number;
+  source: 'rpc' | 'local_preview' | 'skipped';
+  error?: string;
+}
+
+const LOCAL_COIN_REWARDS: Record<string, number> = {
+  watch_reel: 2,
+  watch_video: 5,
+  watch_post: 2,
+  like: 5,
+  comment: 10,
+  share: 15,
+  shagun: 25,
+};
+
+const COIN_EVENT_LABELS: Record<CreatorCoinEventType, string> = {
+  watch: 'Video watch',
+  like: 'Like received',
+  comment: 'Comment received',
+  share: 'Share bonus',
+  shagun: 'Shagun support',
+};
+
+function isMissingCoinRpcOrTableError(error: any): boolean {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    code === '42883' ||
+    code === '42P01' ||
+    code === 'PGRST202' ||
+    code === 'PGRST205' ||
+    (msg.includes('record_creator_coin_event') && (msg.includes('does not exist') || msg.includes('not find'))) ||
+    (msg.includes('creator_coin_') && msg.includes('does not exist'))
+  );
+}
+
+function getLocalCoinBalance(userId: string): number {
+  if (!userId) return 0;
+  try {
+    const raw = localStorage.getItem(`jhalak_coins_${userId}`);
+    const parsed = raw !== null ? Number(raw) : NaN;
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveLocalCoinCredit(params: {
+  creatorUserId: string;
+  idempotencyKey: string;
+  coinsToAdd: number;
+  explicitBalance?: number;
+  postId?: string;
+  title?: string;
+  videoType: 'reel' | 'video' | 'post';
+  thumbnailUrl?: string;
+  reason: string;
+  skipIdempotencyCheck?: boolean;
+}): { credited: boolean; duplicate: boolean; coinsBalance: number } {
+  const uid = params.creatorUserId;
+  const idemKey = `jhalak_coin_idem_${uid}`;
+  const histKey = `jhalak_coin_history_${uid}`;
+  const balKey = `jhalak_coins_${uid}`;
+
+  let seenKeys: string[] = [];
+  try {
+    const rawSeen = localStorage.getItem(idemKey);
+    const parsed = rawSeen ? JSON.parse(rawSeen) : [];
+    if (Array.isArray(parsed)) seenKeys = parsed.map(String);
+  } catch {
+    seenKeys = [];
+  }
+
+  if (!params.skipIdempotencyCheck && seenKeys.includes(params.idempotencyKey)) {
+    return { credited: false, duplicate: true, coinsBalance: getLocalCoinBalance(uid) };
+  }
+
+  const prevBalance = getLocalCoinBalance(uid);
+  const nextBalance =
+    typeof params.explicitBalance === 'number' && Number.isFinite(params.explicitBalance)
+      ? Math.max(0, Math.floor(params.explicitBalance))
+      : prevBalance + Math.max(0, Math.floor(params.coinsToAdd));
+
+  try {
+    localStorage.setItem(balKey, String(nextBalance));
+  } catch {}
+
+  try {
+    const nextSeen = Array.from(new Set([...seenKeys, params.idempotencyKey])).slice(-500);
+    localStorage.setItem(idemKey, JSON.stringify(nextSeen));
+  } catch {}
+
+  try {
+    const rawHist = localStorage.getItem(histKey);
+    const prevHist: CreatorCoinHistoryRow[] = rawHist ? JSON.parse(rawHist) : [];
+    const safeHist = Array.isArray(prevHist) ? prevHist : [];
+    if (!safeHist.some((item) => item && item.id === params.idempotencyKey)) {
+      const entry: CreatorCoinHistoryRow = {
+        id: params.idempotencyKey,
+        userId: uid,
+        postId: params.postId,
+        title: (params.title || '').trim().slice(0, 140),
+        videoType: params.videoType,
+        thumbnailUrl: params.thumbnailUrl,
+        coins: Math.max(0, Math.floor(params.coinsToAdd)),
+        reason: params.reason,
+        createdAt: Date.now(),
+      };
+      localStorage.setItem(histKey, JSON.stringify([entry, ...safeHist].slice(0, 200)));
+    }
+  } catch {}
+
+  try {
+    window.dispatchEvent(
+      new CustomEvent('jhalak:coins-updated', {
+        detail: { userId: uid, coinsBalance: nextBalance, delta: params.coinsToAdd },
+      })
+    );
+  } catch {}
+
+  return { credited: true, duplicate: false, coinsBalance: nextBalance };
+}
+
+/**
+ * Idempotently credits creator coins on watch/engagement via Supabase RPC
+ * `record_creator_coin_event`. Falls back cleanly to a strictly per-user_id
+ * local preview ledger if the RPC/table is not yet deployed.
+ */
+export async function recordCreatorCoinEvent(
+  params: RecordCreatorCoinEventParams
+): Promise<RecordCreatorCoinEventResult> {
+  const creatorUserId = (params.creatorUserId || '').trim();
+  const idempotencyKey = (params.idempotencyKey || '').trim();
+  const actorUserId = (params.actorUserId || cachedAuthUser?.uid || '').trim();
+  const videoType: 'reel' | 'video' | 'post' = params.videoType || 'reel';
+  const reasonLabel = COIN_EVENT_LABELS[params.eventType] || 'Engagement';
+
+  if (!creatorUserId || !idempotencyKey) {
+    return { ok: false, credited: false, coinsAdded: 0, source: 'skipped' };
+  }
+  // Never credit demo/placeholder IDs or self-actions
+  if (creatorUserId === 'user-me' || creatorUserId.startsWith('guest')) {
+    return { ok: true, credited: false, coinsAdded: 0, source: 'skipped' };
+  }
+  if (actorUserId && actorUserId === creatorUserId) {
+    return { ok: true, credited: false, coinsAdded: 0, source: 'skipped' };
+  }
+
+  const localReward =
+    params.eventType === 'watch'
+      ? LOCAL_COIN_REWARDS[`watch_${videoType}`] ?? 2
+      : LOCAL_COIN_REWARDS[params.eventType] ?? 2;
+
+  const fallbackLocal = (): RecordCreatorCoinEventResult => {
+    const res = saveLocalCoinCredit({
+      creatorUserId,
+      idempotencyKey,
+      coinsToAdd: localReward,
+      postId: params.postId,
+      title: params.videoTitle,
+      videoType,
+      thumbnailUrl: params.thumbnailUrl,
+      reason: reasonLabel,
+    });
+    return {
+      ok: true,
+      credited: res.credited,
+      duplicate: res.duplicate,
+      coinsAdded: res.credited ? localReward : 0,
+      coinsBalance: res.coinsBalance,
+      source: 'local_preview',
+    };
+  };
+
+  if (!supabase || !cachedAuthUser?.uid) {
+    return fallbackLocal();
+  }
+
+  try {
+    const { data, error } = await supabase.rpc('record_creator_coin_event', {
+      p_idempotency_key: idempotencyKey,
+      p_creator_user_id: creatorUserId,
+      p_post_id: params.postId || null,
+      p_event_type: params.eventType,
+      p_video_title: (params.videoTitle || '').trim().slice(0, 160),
+      p_video_type: videoType,
+      p_thumbnail_url: (params.thumbnailUrl || '').trim().slice(0, 500),
+    });
+
+    if (error) {
+      if (isMissingCoinRpcOrTableError(error)) {
+        return fallbackLocal();
+      }
+      return {
+        ok: false,
+        credited: false,
+        coinsAdded: 0,
+        source: 'rpc',
+        error: error.message || 'Could not credit coins.',
+      };
+    }
+
+    const payload = (data && typeof data === 'object' ? data : {}) as Record<string, any>;
+    const credited = Boolean(payload.credited);
+    const duplicate = Boolean(payload.duplicate);
+    const coinsAdded = Math.max(0, Math.floor(Number(payload.coins_added || 0)));
+    const serverBalance =
+      typeof payload.coins_balance === 'number' || typeof payload.coins_balance === 'string'
+        ? Math.max(0, Math.floor(Number(payload.coins_balance) || 0))
+        : undefined;
+
+    if (credited || typeof serverBalance === 'number') {
+      saveLocalCoinCredit({
+        creatorUserId,
+        idempotencyKey,
+        coinsToAdd: coinsAdded,
+        explicitBalance: serverBalance,
+        postId: params.postId,
+        title: params.videoTitle,
+        videoType,
+        thumbnailUrl: params.thumbnailUrl,
+        reason: reasonLabel,
+        skipIdempotencyCheck: !credited,
+      });
+    }
+
+    return {
+      ok: true,
+      credited,
+      duplicate,
+      coinsAdded,
+      coinsBalance: serverBalance,
+      source: 'rpc',
+    };
+  } catch {
+    return fallbackLocal();
+  }
+}
+
+export async function fetchCreatorCoinBalance(userId: string): Promise<{
+  coinsBalance: number;
+  tableAvailable: boolean;
+}> {
+  const uid = (userId || '').trim();
+  const localBal = getLocalCoinBalance(uid);
+  if (!uid || !supabase) {
+    return { coinsBalance: localBal, tableAvailable: false };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('creator_coin_balances')
+      .select('coins_balance')
+      .eq('user_id', uid)
+      .maybeSingle();
+
+    if (error) {
+      if (isMissingCoinRpcOrTableError(error)) {
+        return { coinsBalance: localBal, tableAvailable: false };
+      }
+      return { coinsBalance: localBal, tableAvailable: true };
+    }
+
+    if (!data) {
+      return { coinsBalance: localBal, tableAvailable: true };
+    }
+
+    const remoteBal = Math.max(0, Math.floor(Number(data.coins_balance || 0)));
+    try {
+      localStorage.setItem(`jhalak_coins_${uid}`, String(remoteBal));
+    } catch {}
+    return { coinsBalance: remoteBal, tableAvailable: true };
+  } catch {
+    return { coinsBalance: localBal, tableAvailable: false };
+  }
+}
+
+export async function fetchCreatorCoinHistory(userId: string): Promise<{
+  entries: CreatorCoinHistoryRow[];
+  tableAvailable: boolean;
+}> {
+  const uid = (userId || '').trim();
+  if (!uid) return { entries: [], tableAvailable: false };
+
+  const readLocal = (): CreatorCoinHistoryRow[] => {
+    try {
+      const raw = localStorage.getItem(`jhalak_coin_history_${uid}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((x: any) => x && (!x.userId || x.userId === uid));
+    } catch {
+      return [];
+    }
+  };
+
+  if (!supabase) return { entries: readLocal(), tableAvailable: false };
+
+  try {
+    const { data, error } = await supabase
+      .from('creator_coin_events')
+      .select('id, creator_user_id, post_id, video_title, video_type, thumbnail_url, event_type, coins, created_at')
+      .eq('creator_user_id', uid)
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      if (isMissingCoinRpcOrTableError(error)) {
+        return { entries: readLocal(), tableAvailable: false };
+      }
+      return { entries: readLocal(), tableAvailable: true };
+    }
+
+    const rows: CreatorCoinHistoryRow[] = (data || []).map((r: any) => ({
+      id: String(r.id),
+      userId: uid,
+      postId: r.post_id || undefined,
+      title: r.video_title || undefined,
+      videoType:
+        r.video_type === 'video' ? 'video' : r.video_type === 'post' ? 'post' : 'reel',
+      thumbnailUrl: r.thumbnail_url || undefined,
+      coins: Math.max(0, Math.floor(Number(r.coins || 0))),
+      reason: COIN_EVENT_LABELS[r.event_type as CreatorCoinEventType] || r.event_type || 'Reward',
+      createdAt: r.created_at ? new Date(r.created_at).getTime() : undefined,
+    }));
+
+    return { entries: rows, tableAvailable: true };
+  } catch {
+    return { entries: readLocal(), tableAvailable: false };
+  }
+}
+
+/**
+ * Backend review hook when a creator reaches >= ₹100 (10,000 coins) and taps
+ * "Open Monetization & Claim Blue Tick".
+ * Transitions creator_monetization.status from 'not_eligible' -> 'in_review'
+ * without overwriting server-authoritative fields.
+ * TODO: Call Supabase Edge Function `request-blue-tick-verification` (service_role)
+ * to queue final identity & payout review before granting is_verified = true.
+ */
+export async function claimBlueTickWithMonetizationHook(
+  userId: string,
+  coinsBalance: number
+): Promise<{
+  success: boolean;
+  status: 'in_review';
+  persistedRemote?: boolean;
+  error?: string;
+}> {
+  const uid = (userId || '').trim();
+  if (!uid) {
+    return { success: false, status: 'in_review', error: 'Sign in with Google required.' };
+  }
+  if (coinsBalance < 10000) {
+    return {
+      success: false,
+      status: 'in_review',
+      error: 'Reach ₹100 (10,000 coins) to unlock Blue Tick claim.',
+    };
+  }
+
+  const res = await submitMonetizationApplication(uid);
+  if (!res.success) {
+    return {
+      success: false,
+      status: 'in_review',
+      error: res.error || 'Could not submit Blue Tick review request.',
+    };
+  }
+
+  try {
+    localStorage.setItem(
+      `jhalak_blue_tick_claim_${uid}`,
+      JSON.stringify({
+        userId: uid,
+        status: 'in_review',
+        requestedAt: new Date().toISOString(),
+        coinsAtRequest: Math.floor(coinsBalance),
+      })
+    );
+  } catch {}
+
+  try {
+    window.dispatchEvent(
+      new CustomEvent('jhalak:monetization-updated', {
+        detail: {
+          userId: uid,
+          status: 'in_review',
+          blueTickRequested: true,
+        },
+      })
+    );
+  } catch {}
+
+  return {
+    success: true,
+    status: 'in_review',
+    persistedRemote: res.persistedRemote,
+  };
+}
+
 
