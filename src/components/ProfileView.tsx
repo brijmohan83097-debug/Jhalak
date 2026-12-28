@@ -34,9 +34,9 @@ import {
   subscribeToFollowingList,
   toggleFollowUser as toggleFollowUserInFirestore,
   loadUserPosts as loadUserPostsFromFirestore,
-  uploadMediaToSupabaseStorage,
   getUserProfile,
   updateUserBanner,
+  uploadProfileBanner,
   fetchCreatorCoinBalance,
 } from '../services/supabaseService';
 import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
@@ -290,28 +290,47 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
       let finalUrl = localDataUrl;
       let uploadedToCloud = false;
+      let persistedDb = false;
+      let missingColumn = false;
+      let syncErrMsg: string | undefined;
+
       try {
-        const blob = await (await fetch(uploadDataUrl)).blob();
-        const uploaded = await uploadMediaToSupabaseStorage(
-          blob,
-          'photos',
-          undefined,
-          `banner_${user.id}_${Date.now()}`
-        );
-        if (uploaded?.url) {
-          finalUrl = uploaded.url;
+        const rawExt = file.name.split('.').pop()?.toLowerCase() || '';
+        const ext = rawExt === 'png' || rawExt === 'webp' || rawExt === 'gif' ? rawExt : 'jpg';
+        const uploadMime =
+          ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'gif' ? 'image/gif' : 'image/jpeg';
+        const sourceBlob =
+          ext === 'gif' || file.size <= 3 * 1024 * 1024
+            ? file
+            : await (await fetch(uploadDataUrl)).blob();
+        const uploadFile = new File([sourceBlob], `banner.${ext}`, {
+          type: sourceBlob.type || uploadMime,
+        });
+
+        const bannerRes = await uploadProfileBanner(uploadFile, user.id);
+        if (bannerRes.ok && bannerRes.url) {
+          finalUrl = bannerRes.url;
           uploadedToCloud = true;
+          persistedDb = Boolean(bannerRes.persistedDb);
+          missingColumn = Boolean(bannerRes.missingColumn);
+          syncErrMsg = bannerRes.error;
+        } else {
+          syncErrMsg = bannerRes.error;
         }
       } catch {
-        // Keep compact dataUrl fallback if storage upload is temporarily unavailable
+        // Keep compact local preview fallback if storage is temporarily unavailable
       }
 
       setBannerUrl(finalUrl);
       safeSetItem(`jhalak_profile_banner_${user.id}`, uploadedToCloud ? finalUrl : localDataUrl);
 
-      const dbRes = await updateUserBanner(user.id, finalUrl);
-      if (!dbRes.ok && !dbRes.missingColumn && dbRes.error) {
-        setBannerError('Saved locally, but cloud banner sync failed.');
+      if (!uploadedToCloud) {
+        const dbRes = await updateUserBanner(user.id, finalUrl);
+        if (!dbRes.ok && !dbRes.missingColumn && (dbRes.error || syncErrMsg)) {
+          setBannerError(syncErrMsg || 'Saved locally, but cloud banner sync failed.');
+        }
+      } else if (!persistedDb && !missingColumn && syncErrMsg) {
+        setBannerError('Banner uploaded, but profile link sync failed.');
       }
     } catch {
       setBannerError('Banner upload failed. Please try another image.');
@@ -1060,13 +1079,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           )}
 
           {canManageOwnProfile && bannerUrl && (
-            <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+            <div className="absolute top-2 right-2 sm:top-2.5 sm:right-2.5 z-20 flex items-center gap-1.5 opacity-95 transition-opacity">
               <button
                 id="profile-banner-replace-btn"
                 type="button"
                 disabled={isUploadingBanner}
                 onClick={() => bannerInputRef.current?.click()}
-                className="px-2.5 py-1 rounded-full bg-black/70 hover:bg-black/85 backdrop-blur-md text-white text-[11px] font-semibold flex items-center gap-1 border border-white/20 cursor-pointer transition"
+                className="px-2.5 py-1 rounded-full bg-black/75 hover:bg-black/90 backdrop-blur-md text-white text-[11px] font-semibold flex items-center gap-1 border border-white/25 shadow-sm cursor-pointer transition"
               >
                 {isUploadingBanner ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
@@ -1078,10 +1097,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <button
                 id="profile-banner-remove-btn"
                 type="button"
+                disabled={isUploadingBanner}
                 onClick={handleRemoveBanner}
                 aria-label="Remove banner"
                 title="Remove banner"
-                className="p-1.5 rounded-full bg-black/70 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/20 cursor-pointer transition"
+                className="p-1.5 rounded-full bg-black/75 hover:bg-rose-600/90 backdrop-blur-md text-white border border-white/25 shadow-sm cursor-pointer transition disabled:opacity-50"
               >
                 <X className="w-3 h-3" />
               </button>

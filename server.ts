@@ -515,7 +515,7 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       return;
     }
 
-    const allowedFolders = new Set(['reels', 'photos', 'thumbnails', 'stories', 'avatars', 'audio']);
+    const allowedFolders = new Set(['reels', 'photos', 'thumbnails', 'stories', 'avatars', 'banners', 'audio']);
     const rawFolder = String(req.body?.folder || req.query?.folder || 'reels')
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '');
@@ -551,7 +551,7 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
       res.status(400).json({ error: 'Unsupported media file type.' });
       return;
     }
-    if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars') && !isImage) {
+    if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars' || folder === 'banners') && !isImage) {
       res.status(400).json({ error: 'Image folder accepts only JPG, PNG, WebP, or GIF files.' });
       return;
     }
@@ -562,7 +562,7 @@ app.post('/api/supabase/upload', memoryUpload.single('media'), async (req, res) 
 
     const maxBytes = isVideo
       ? 105 * 1024 * 1024
-      : folder === 'avatars' || folder === 'thumbnails'
+      : folder === 'avatars' || folder === 'thumbnails' || folder === 'banners'
       ? 10 * 1024 * 1024
       : 15 * 1024 * 1024;
     if (req.file.size > maxBytes) {

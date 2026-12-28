@@ -1619,6 +1619,51 @@ export async function updateUserBanner(
   }
 }
 
+/**
+ * Upload a creator's profile banner to `banners/${auth.uid()}/banner.<ext>` (upsert: true)
+ * and persist its public URL into `public.users.banner_url` so public profile visitors see it.
+ */
+export async function uploadProfileBanner(
+  fileOrBlob: File | Blob,
+  userId: string
+): Promise<{
+  ok: boolean;
+  url?: string;
+  path?: string;
+  persistedDb?: boolean;
+  missingColumn?: boolean;
+  error?: string;
+}> {
+  const cleanUserId = (userId || '').trim();
+  const sessionUid = (cachedAuthUser?.uid || cachedSession?.user?.id || '').trim();
+  if (!cleanUserId) return { ok: false, error: 'Missing user id.' };
+  if (sessionUid && sessionUid !== cleanUserId) {
+    return { ok: false, error: 'You can only update your own profile banner.' };
+  }
+
+  const uploaded = await uploadMediaToSupabaseStorage(fileOrBlob, 'banners', undefined, 'banner');
+  if (!uploaded?.url) {
+    return {
+      ok: false,
+      error: uploaded?.errorMessage || 'Could not upload banner to storage.',
+    };
+  }
+
+  // Append version query param so upsert: true updates show immediately across browsers
+  const cacheBustSep = uploaded.url.includes('?') ? '&' : '?';
+  const publicBannerUrl = `${uploaded.url}${cacheBustSep}v=${Date.now()}`;
+
+  const dbRes = await updateUserBanner(cleanUserId, publicBannerUrl);
+  return {
+    ok: true,
+    url: publicBannerUrl,
+    path: uploaded.path,
+    persistedDb: dbRes.ok,
+    missingColumn: dbRes.missingColumn,
+    error: !dbRes.ok && !dbRes.missingColumn ? dbRes.error : undefined,
+  };
+}
+
 export async function getUserProfile(
   userId: string,
   userEmail?: string,
@@ -2702,7 +2747,7 @@ const UPLOAD_SIZE_LIMITS_BYTES = {
 
 export async function uploadMediaToSupabaseStorage(
   fileOrBlob: File | Blob,
-  folder: 'reels' | 'videos' | 'photos' | 'thumbnails' | 'stories' | 'avatars' | 'audio' = 'reels',
+  folder: 'reels' | 'videos' | 'photos' | 'thumbnails' | 'stories' | 'avatars' | 'banners' | 'audio' = 'reels',
   onProgress?: (percent: number, bytesTransferred?: number, totalBytes?: number) => void,
   mediaId?: string,
   signal?: AbortSignal
@@ -2743,7 +2788,7 @@ export async function uploadMediaToSupabaseStorage(
       errorMessage: 'Audio uploads must be MP3, WAV, M4A, OGG, or WebM audio files.',
     };
   }
-  if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars') && !isImageMime) {
+  if ((folder === 'photos' || folder === 'thumbnails' || folder === 'avatars' || folder === 'banners') && !isImageMime) {
     return {
       url: '',
       errorCode: 'INVALID_FILE_TYPE',
@@ -2764,7 +2809,7 @@ export async function uploadMediaToSupabaseStorage(
     ? UPLOAD_SIZE_LIMITS_BYTES.longVideo
     : isVideoMime
     ? UPLOAD_SIZE_LIMITS_BYTES.video
-    : folder === 'avatars' || folder === 'thumbnails'
+    : folder === 'avatars' || folder === 'thumbnails' || folder === 'banners'
     ? UPLOAD_SIZE_LIMITS_BYTES.avatarOrThumbnail
     : UPLOAD_SIZE_LIMITS_BYTES.image;
 
