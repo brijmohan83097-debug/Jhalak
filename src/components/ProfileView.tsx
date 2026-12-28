@@ -10,6 +10,7 @@ import {
   Camera,
   Film,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   ArrowLeft,
   X,
@@ -1316,6 +1317,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 {user.bio}
               </p>
             )}
+            <p
+              id="profile-originality-notice"
+              className="flex items-center gap-1.5 text-[11px] font-medium text-neutral-500 dark:text-neutral-400"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span>Original content only • No re-uploads</span>
+            </p>
             {user?.website && (
               <a
                 href={user.website}
