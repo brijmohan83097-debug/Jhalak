@@ -434,7 +434,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                         Monetization / Creator Studio
                       </span>
                       <span className="text-xs text-neutral-500 block truncate">
-                        Eligibility, earnings & payout settings
+                        Eligibility, earnings &amp; creator studio
                       </span>
                     </div>
                   </div>
@@ -514,7 +514,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                       Account Settings
                     </span>
                     <span className="text-xs text-neutral-500">
-                      Email, security & Delete Account & Data
+                      Privacy, security &amp; Delete Account &amp; Data
                     </span>
                   </div>
                 </div>
@@ -575,39 +575,41 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform" />
               </button>
 
-              {/* 8. Supabase & Cloud Storage Diagnostics */}
-              <button
-                id="settings-supabase-diagnostics-opt"
-                onClick={() => {
-                  setSubView('supabase');
-                  setIsTestingSupabase(true);
-                  verifySupabaseConfig().then((diag) => {
-                    setSupabaseDiagnostics(diag);
-                    setIsTestingSupabase(false);
-                  });
-                }}
-                className="w-full flex items-center justify-between p-3.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800/70 transition group text-left"
-              >
-                <div className="flex items-center gap-3.5">
-                  <div className="w-9 h-9 rounded-xl bg-sky-500/10 text-sky-500 flex items-center justify-center">
-                    <Database className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <span className="text-sm font-semibold text-neutral-900 dark:text-white flex items-center gap-2">
-                      Supabase & Cloud Storage
-                      <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20 font-bold">
-                        Active
+              {/* 8. Diagnostics (Super Admin only — hidden from normal users) */}
+              {isSuperAdmin(currentUser) && (
+                <button
+                  id="settings-supabase-diagnostics-opt"
+                  onClick={() => {
+                    setSubView('supabase');
+                    setIsTestingSupabase(true);
+                    verifySupabaseConfig().then((diag) => {
+                      setSupabaseDiagnostics(diag);
+                      setIsTestingSupabase(false);
+                    });
+                  }}
+                  className="w-full flex items-center justify-between p-3.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800/70 transition group text-left"
+                >
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-9 h-9 rounded-xl bg-sky-500/10 text-sky-500 flex items-center justify-center">
+                      <Database className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-sm font-semibold text-neutral-900 dark:text-white flex items-center gap-2">
+                        System Diagnostics
+                        <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20 font-bold">
+                          Admin
+                        </span>
                       </span>
-                    </span>
-                    <span className="text-xs text-neutral-500">
-                      Verify config, bucket connectivity & purge offline cache
-                    </span>
+                      <span className="text-xs text-neutral-500">
+                        Check connectivity &amp; clear offline cache
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform" />
-              </button>
+                  <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:translate-x-0.5 transition-transform" />
+                </button>
+              )}
 
-              {/* 7. Moderation Dashboard (Super Admin View strictly for Brijmohan83097@gmail.com) */}
+              {/* 7. Moderation Dashboard (Super Admin only) */}
               {isSuperAdmin(currentUser) && (
                 <button
                   id="settings-moderation-dashboard-btn"
@@ -673,7 +675,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   </span>
                 </div>
                 <p className="text-[10px] text-neutral-400">
-                  Version 2.4.0 • Google Play Store Verified App
+                  Version 2.4.0
                 </p>
               </div>
             </div>
@@ -981,32 +983,25 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
             </div>
           )}
 
-          {/* 7. Supabase & Cloud Storage Diagnostics Subview */}
-          {subView === 'supabase' && (
+          {/* 7. System Diagnostics Subview (Super Admin only) */}
+          {subView === 'supabase' && isSuperAdmin(currentUser) && (
             <div className="space-y-4 py-1">
               <div className="p-4 rounded-xl bg-sky-500/10 border border-sky-500/20">
                 <div className="flex items-center gap-2 mb-1.5">
                   <Database className="w-5 h-5 text-sky-500" />
                   <h4 className="text-sm font-bold text-neutral-900 dark:text-white">
-                    Supabase & Cloud Storage Status
+                    System Connectivity Status
                   </h4>
                 </div>
                 <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
-                  All authentication, database records, and video uploads connect directly to Supabase.
+                  Admin-only health check for backend database and media uploads.
                 </p>
               </div>
 
-              {/* Status Report Card */}
+              {/* Status Report Card (no hardcoded project IDs or storage paths) */}
               <div className="p-4 rounded-xl bg-neutral-100 dark:bg-neutral-800/80 border border-neutral-200 dark:border-neutral-700/80 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
-                  <span className="text-neutral-500 font-medium">Supabase Project:</span>
-                  <span className="font-mono font-semibold text-neutral-900 dark:text-white">
-                    {supabaseDiagnostics?.projectId || 'giknffyesvkxszcktwsh'}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
-                  <span className="text-neutral-500 font-medium">Supabase Database:</span>
+                  <span className="text-neutral-500 font-medium">Database:</span>
                   <span
                     className={`flex items-center gap-1.5 font-semibold ${
                       supabaseDiagnostics?.databaseConnected
@@ -1015,19 +1010,12 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                     }`}
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    {supabaseDiagnostics?.databaseConnected ? 'Connected' : 'Pending Key / Schema'}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700">
-                  <span className="text-neutral-500 font-medium">Storage Bucket:</span>
-                  <span className="font-mono text-[11px] text-neutral-800 dark:text-neutral-200 truncate max-w-[200px]">
-                    {supabaseDiagnostics?.storageBucket || 'media'}
+                    {supabaseDiagnostics?.databaseConnected ? 'Connected' : 'Pending'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between">
-                  <span className="text-neutral-500 font-medium">Bucket Reachability:</span>
+                  <span className="text-neutral-500 font-medium">Media Upload:</span>
                   <span
                     className={`font-semibold flex items-center gap-1.5 ${
                       supabaseDiagnostics?.storageReachable

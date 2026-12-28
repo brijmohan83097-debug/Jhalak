@@ -1163,6 +1163,7 @@ export default function App() {
             name: rawName,
             username: cleanUsername,
             avatar: avatar,
+            bannerUrl: profile?.bannerUrl || '',
             email: email,
             isGoogleAuth: true,
             bio: profile?.bio || 'Creator on Jhalak Reels 🇮🇳',
@@ -4351,6 +4352,7 @@ export default function App() {
       username: resolvedUsername,
       name,
       avatar,
+      bannerUrl: userObj?.bannerUrl || matchingFromList?.bannerUrl || '',
       bio: matchingFromList?.bio || '',
       website: matchingFromList?.website || '',
       postsCount: matchingFromList?.postsCount ?? 0,
@@ -4386,6 +4388,7 @@ export default function App() {
               username: remoteProfile.username || prev.username,
               name: remoteProfile.name || prev.name,
               avatar: remoteProfile.avatar || prev.avatar,
+              bannerUrl: remoteProfile.bannerUrl ?? prev.bannerUrl ?? '',
               bio: remoteProfile.bio ?? prev.bio,
               website: remoteProfile.website ?? prev.website,
               followersCount: remoteProfile.followersCount ?? prev.followersCount,
@@ -4398,6 +4401,33 @@ export default function App() {
         .catch(() => {});
     }
   };
+
+  useEffect(() => {
+    const handleBannerUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ userId?: string; bannerUrl?: string }>).detail;
+      const uid = (detail?.userId || '').trim();
+      if (!uid) return;
+      const nextBanner = (detail?.bannerUrl || '').trim();
+
+      setCurrentUser((prev) => {
+        if (!prev?.id || prev.id !== uid) return prev;
+        if ((prev.bannerUrl || '') === nextBanner) return prev;
+        const updated = { ...prev, bannerUrl: nextBanner };
+        try {
+          safeSetItem('ig_current_user', JSON.stringify(updated));
+        } catch {}
+        return updated;
+      });
+
+      setSelectedProfileUser((prev) => {
+        if (!prev?.id || prev.id !== uid) return prev;
+        if ((prev.bannerUrl || '') === nextBanner) return prev;
+        return { ...prev, bannerUrl: nextBanner };
+      });
+    };
+    window.addEventListener('jhalak:banner-updated', handleBannerUpdated);
+    return () => window.removeEventListener('jhalak:banner-updated', handleBannerUpdated);
+  }, []);
 
   const userPosts = useMemo(() => {
     const postMap = new Map<string, Post>();

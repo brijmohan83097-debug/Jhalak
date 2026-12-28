@@ -1117,7 +1117,10 @@ function mapUserRow(row: any): User {
     username: String(row.username || row.name || 'creator'),
     name: String(row.name || row.username || 'Creator'),
     avatar: String(row.avatar || ''),
-    bannerUrl: String(row.banner_url || row.cover_url || ''),
+    bannerUrl: (() => {
+      const raw = String(row.banner_url || row.cover_url || '').trim();
+      return raw && raw !== 'null' && raw !== 'undefined' ? raw : '';
+    })(),
     bio: String(row.bio || ''),
     email: String(row.email || ''),
     website: String(row.website || ''),
@@ -1556,7 +1559,7 @@ export async function updateUserProfile(
 export async function updateUserBanner(
   userId: string,
   bannerUrl: string
-): Promise<{ ok: boolean; error?: string; missingColumn?: boolean }> {
+): Promise<{ ok: boolean; bannerUrl?: string; error?: string; missingColumn?: boolean }> {
   if (!userId) return { ok: false, error: 'Missing user id.' };
   if (!supabase) return { ok: false, error: 'Database unavailable.' };
 
@@ -1565,6 +1568,8 @@ export async function updateUserBanner(
   if (sessionUid && sessionUid !== userId) {
     return { ok: false, error: 'Cannot update another creator banner.' };
   }
+
+  const normalizedUrl = (bannerUrl || '').trim();
 
   const isMissingColErr = (err: any, col: string) => {
     if (!err) return false;
@@ -1579,27 +1584,35 @@ export async function updateUserBanner(
   };
 
   try {
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from('users')
       .update({
-        banner_url: bannerUrl || '',
+        banner_url: normalizedUrl,
         updated_at: new Date().toISOString(),
       })
-      .eq('id', userId);
+      .eq('id', userId)
+      .select('*')
+      .maybeSingle();
 
     if (error) {
       // Fall back gracefully if DB schema uses cover_url instead of banner_url
       if (isMissingColErr(error, 'banner_url')) {
-        const { error: coverErr } = await supabase
+        const { data: coverData, error: coverErr } = await supabase
           .from('users')
           .update({
-            cover_url: bannerUrl || '',
+            cover_url: normalizedUrl,
             updated_at: new Date().toISOString(),
           })
-          .eq('id', userId);
+          .eq('id', userId)
+          .select('*')
+          .maybeSingle();
         if (!coverErr) {
+          if (!coverData) {
+            return { ok: false, error: 'Could not update profile banner (user row not found or blocked by RLS).' };
+          }
+          const syncedCover = String(coverData.cover_url || '').trim();
           emitDbChange('users', { id: userId });
-          return { ok: true };
+          return { ok: true, bannerUrl: syncedCover };
         }
         if (isMissingColErr(coverErr, 'cover_url')) {
           return { ok: false, missingColumn: true };
@@ -1611,11 +1624,84 @@ export async function updateUserBanner(
       return { ok: false, error: error.message };
     }
 
+    if (!data) {
+      return {
+        ok: false,
+        error: 'Banner could not be saved to your profile row (check RLS / sign-in).',
+      };
+    }
+
+    const syncedBanner = String(data.banner_url || data.cover_url || '').trim();
     emitDbChange('users', { id: userId });
-    return { ok: true };
+    return { ok: true, bannerUrl: syncedBanner };
   } catch (err: any) {
     logDbFailure('users', 'update:banner_url', err);
     return { ok: false, error: err?.message || 'Could not save banner.' };
+  }
+}
+
+/**
+ * Fetch a creator's authoritative public `banner_url` from `public.users`.
+ * Queries strictly by `id` first; falls back to case-insensitive `username`
+ * ONLY when no row exists for `id` (or when `id` was not supplied).
+ */
+export async function fetchPublicUserBanner(
+  userId?: string,
+  username?: string
+): Promise<{ bannerUrl: string; userId?: string; found: boolean; error?: string }> {
+  if (!supabase) return { bannerUrl: '', found: false, error: 'Database unavailable.' };
+
+  const cleanId = (userId || '').trim();
+  const cleanUsername = (username || '').replace(/^@/, '').trim();
+
+  const extractBanner = (row: any) => {
+    const raw = String(row?.banner_url || row?.cover_url || '').trim();
+    return raw && raw !== 'null' && raw !== 'undefined' ? raw : '';
+  };
+
+  try {
+    if (cleanId) {
+      const { data, error } = await supabase
+        .from('users')
+        .select('*')
+        .eq('id', cleanId)
+        .maybeSingle();
+      if (error) {
+        logDbFailure('users', 'select:banner_by_id', error);
+        return { bannerUrl: '', found: false, error: error.message };
+      }
+      if (data) {
+        return {
+          bannerUrl: extractBanner(data),
+          userId: String(data.id),
+          found: true,
+        };
+      }
+    }
+
+    if (cleanUsername) {
+      const { data: byUname, error: unameErr } = await supabase
+        .from('users')
+        .select('*')
+        .ilike('username', cleanUsername)
+        .maybeSingle();
+      if (unameErr) {
+        logDbFailure('users', 'select:banner_by_username', unameErr);
+        return { bannerUrl: '', found: false, error: unameErr.message };
+      }
+      if (byUname) {
+        return {
+          bannerUrl: extractBanner(byUname),
+          userId: String(byUname.id),
+          found: true,
+        };
+      }
+    }
+
+    return { bannerUrl: '', found: false };
+  } catch (err: any) {
+    logDbFailure('users', 'fetchPublicUserBanner', err);
+    return { bannerUrl: '', found: false, error: err?.message || 'Could not load banner.' };
   }
 }
 
@@ -1654,9 +1740,21 @@ export async function uploadProfileBanner(
   const publicBannerUrl = `${uploaded.url}${cacheBustSep}v=${Date.now()}`;
 
   const dbRes = await updateUserBanner(cleanUserId, publicBannerUrl);
+  let syncedUrl = publicBannerUrl;
+  if (dbRes.ok) {
+    if (dbRes.bannerUrl) {
+      syncedUrl = dbRes.bannerUrl;
+    } else {
+      const reloaded = await fetchPublicUserBanner(cleanUserId);
+      if (reloaded.found && reloaded.bannerUrl) {
+        syncedUrl = reloaded.bannerUrl;
+      }
+    }
+  }
+
   return {
     ok: true,
-    url: publicBannerUrl,
+    url: syncedUrl,
     path: uploaded.path,
     persistedDb: dbRes.ok,
     missingColumn: dbRes.missingColumn,

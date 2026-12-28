@@ -37,6 +37,7 @@ import {
   getUserProfile,
   updateUserBanner,
   uploadProfileBanner,
+  fetchPublicUserBanner,
   fetchCreatorCoinBalance,
 } from '../services/supabaseService';
 import { isPostOwnedByUser, isSameUserProfile } from '../utils/ownership';
@@ -108,7 +109,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [activeTab, setActiveTab] = useState<'posts' | 'reels' | 'videos' | 'saved' | 'tagged' | 'earn'>(
     requestedTab?.tab || 'posts'
   );
-  const [bannerUrl, setBannerUrl] = useState<string>(user?.bannerUrl || '');
+  const [bannerUrl, setBannerUrl] = useState<string>(() => (user?.bannerUrl || '').trim());
+  const [isLoadingBanner, setIsLoadingBanner] = useState<boolean>(false);
   const [isUploadingBanner, setIsUploadingBanner] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
@@ -183,59 +185,84 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   useEffect(() => {
     const uid = (user?.id || '').trim();
-    if (!uid) {
+    const uname = (user?.username || '').replace(/^@/, '').trim();
+    if (!uid && !uname) {
       setBannerUrl('');
+      setIsLoadingBanner(false);
       return;
     }
 
+    const propBanner = (user?.bannerUrl || '').trim();
     // Immediately sync to this profile's own banner (never reuse another creator's banner)
-    setBannerUrl(user?.bannerUrl || '');
+    setBannerUrl(propBanner);
     setBannerError(null);
+    setIsLoadingBanner(!propBanner);
 
     let cancelled = false;
-    const viewingOwn = Boolean(isOwnProfile && (!currentUser?.id || currentUser.id === uid));
+    const viewingOwn = Boolean(isOwnProfile && (!currentUser?.id || (uid && currentUser.id === uid)));
 
-    getUserProfile(uid, undefined, { strictById: true })
-      .then((profile) => {
+    fetchPublicUserBanner(uid, uname)
+      .then((res) => {
         if (cancelled) return;
-        const dbBanner = typeof profile?.bannerUrl === 'string' ? profile.bannerUrl.trim() : '';
+        const dbBanner = (res.bannerUrl || '').trim();
         if (dbBanner) {
           setBannerUrl(dbBanner);
-          if (viewingOwn) {
+          if (viewingOwn && uid) {
             safeSetItem(`jhalak_profile_banner_${uid}`, dbBanner);
+          }
+          if (dbBanner !== propBanner && (res.userId || uid)) {
+            window.dispatchEvent(
+              new CustomEvent('jhalak:banner-updated', {
+                detail: { userId: res.userId || uid, bannerUrl: dbBanner },
+              })
+            );
           }
           return;
         }
-        // Only read per-user local cache for the signed-in owner (if DB column not yet migrated)
-        if (viewingOwn) {
+        // Only fall back to per-user local cache on the signed-in owner's own profile
+        if (viewingOwn && uid) {
           try {
             const localSaved = localStorage.getItem(`jhalak_profile_banner_${uid}`);
-            setBannerUrl(localSaved || '');
+            setBannerUrl((localSaved || '').trim());
           } catch {
             setBannerUrl('');
           }
         } else {
-          setBannerUrl('');
+          // Row found with empty banner_url or not found -> keep clean empty state
+          setBannerUrl(res.found ? '' : propBanner);
         }
       })
       .catch(() => {
         if (cancelled) return;
-        if (viewingOwn) {
+        if (viewingOwn && uid) {
           try {
             const localSaved = localStorage.getItem(`jhalak_profile_banner_${uid}`);
-            setBannerUrl(localSaved || user?.bannerUrl || '');
+            setBannerUrl((localSaved || propBanner || '').trim());
           } catch {
-            setBannerUrl(user?.bannerUrl || '');
+            setBannerUrl(propBanner);
           }
         } else {
-          setBannerUrl(user?.bannerUrl || '');
+          setBannerUrl(propBanner);
         }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingBanner(false);
       });
+
+    const handleBannerUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ userId?: string; bannerUrl?: string }>).detail;
+      if (!detail?.userId) return;
+      if (uid && detail.userId !== uid) return;
+      const updatedUrl = (detail.bannerUrl || '').trim();
+      setBannerUrl(updatedUrl);
+    };
+    window.addEventListener('jhalak:banner-updated', handleBannerUpdated);
 
     return () => {
       cancelled = true;
+      window.removeEventListener('jhalak:banner-updated', handleBannerUpdated);
     };
-  }, [user?.id, user?.bannerUrl, isOwnProfile, currentUser?.id]);
+  }, [user?.id, user?.username, user?.bannerUrl, isOwnProfile, currentUser?.id]);
 
   const handleBannerFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -324,13 +351,34 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setBannerUrl(finalUrl);
       safeSetItem(`jhalak_profile_banner_${user.id}`, uploadedToCloud ? finalUrl : localDataUrl);
 
+      let syncedDbBanner = uploadedToCloud ? finalUrl : '';
       if (!uploadedToCloud) {
         const dbRes = await updateUserBanner(user.id, finalUrl);
-        if (!dbRes.ok && !dbRes.missingColumn && (dbRes.error || syncErrMsg)) {
-          setBannerError(syncErrMsg || 'Saved locally, but cloud banner sync failed.');
+        if (dbRes.ok && typeof dbRes.bannerUrl === 'string') {
+          syncedDbBanner = dbRes.bannerUrl;
+          setBannerUrl(syncedDbBanner);
+          safeSetItem(`jhalak_profile_banner_${user.id}`, syncedDbBanner);
+        } else if (!dbRes.ok && !dbRes.missingColumn && (dbRes.error || syncErrMsg)) {
+          setBannerError(syncErrMsg || dbRes.error || 'Saved locally, but cloud banner sync failed.');
+        }
+      } else if (persistedDb) {
+        // Reload authoritative public.users.banner_url from DB after upload
+        const reloaded = await fetchPublicUserBanner(user.id, user.username);
+        if (reloaded.found && reloaded.bannerUrl) {
+          syncedDbBanner = reloaded.bannerUrl;
+          setBannerUrl(syncedDbBanner);
+          safeSetItem(`jhalak_profile_banner_${user.id}`, syncedDbBanner);
         }
       } else if (!persistedDb && !missingColumn && syncErrMsg) {
         setBannerError('Banner uploaded, but profile link sync failed.');
+      }
+
+      if (syncedDbBanner) {
+        window.dispatchEvent(
+          new CustomEvent('jhalak:banner-updated', {
+            detail: { userId: user.id, bannerUrl: syncedDbBanner },
+          })
+        );
       }
     } catch {
       setBannerError('Banner upload failed. Please try another image.');
@@ -350,7 +398,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     } catch {
       // ignore
     }
-    await updateUserBanner(user.id, '');
+    const res = await updateUserBanner(user.id, '');
+    window.dispatchEvent(
+      new CustomEvent('jhalak:banner-updated', {
+        detail: { userId: user.id, bannerUrl: res.ok ? (res.bannerUrl || '') : '' },
+      })
+    );
   };
 
   useEffect(() => {
@@ -1070,6 +1123,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   )}
                   <span>Upload Poster</span>
                 </button>
+              ) : isLoadingBanner ? (
+                <div className="w-full h-full animate-pulse bg-gradient-to-r from-neutral-900 via-neutral-800/70 to-neutral-900" />
               ) : (
                 <span className="text-[11px] font-medium text-neutral-500 tracking-wide">
                   No banner uploaded yet
@@ -1146,7 +1201,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             )}
           </div>
 
-          {/* Right Action Buttons (Coin Pill + Edit Profile + Settings Gear for owner; Follow + Message for visitors) */}
+          {/* Right Action Buttons (Coin Pill + Settings Gear for owner; Follow + Message for visitors) */}
           <div className="pb-1 pt-2 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
             {!canManageOwnProfile ? (
               <>
@@ -1187,13 +1242,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <span>
                     {coinBalance.toLocaleString('en-IN')}c • ₹{(coinBalance / 100).toFixed(2)}
                   </span>
-                </button>
-                <button
-                  id="edit-profile-btn"
-                  onClick={onOpenEditProfile}
-                  className="px-3 sm:px-4 py-1.5 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-900 dark:text-white rounded-lg text-xs sm:text-sm font-semibold transition cursor-pointer whitespace-nowrap"
-                >
-                  {t.editProfile}
                 </button>
                 <button
                   id="profile-settings-btn"
