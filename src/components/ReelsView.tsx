@@ -428,36 +428,36 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
   const queueIdsKey = queue.map((q) => q.id).join('|');
 
-  // Proactively resolve IndexedDB / memory blob URLs when available for instant zero-latency playback
+  // Resolve IndexedDB / memory blob URLs only for the active reel (saves egress/work on inactive reels)
   useEffect(() => {
     let isMounted = true;
-    queue.forEach((item) => {
-      if (adMobService.isAdItem(item)) return;
-      const r = item as Reel;
-      if (getActiveMediaBlobUrl(r.id)) return;
-      const directCdn = [r.downloadURL, r.videoUrl, (r as any).mediaUrl]
-        .map((u) => normalizePlayableUrl(u))
-        .find(
-          (u) =>
-            typeof u === 'string' &&
-            !u.startsWith('blob:') &&
-            !u.includes('localhost') &&
-            !u.includes('127.0.0.1') &&
-            u.startsWith('https://')
-        );
-      if (directCdn) return;
+    const item = queue[activeIndex];
+    if (!item || adMobService.isAdItem(item)) return;
+    const r = item as Reel;
+    if (getActiveMediaBlobUrl(r.id)) return;
+    const directCdn = [r.downloadURL, r.videoUrl, (r as any).mediaUrl]
+      .map((u) => normalizePlayableUrl(u))
+      .find(
+        (u) =>
+          typeof u === 'string' &&
+          !u.startsWith('blob:') &&
+          !u.includes('localhost') &&
+          !u.includes('127.0.0.1') &&
+          u.startsWith('https://')
+      );
+    if (directCdn) return;
 
-      resolvePlayableMediaUrl(r.id, r.downloadURL || r.videoUrl || (r as any).mediaUrl || '')
-        .then((playable) => {
-          if (!isMounted || !playable) return;
-          setResolvedUrlsById((prev) => (prev[r.id] === playable ? prev : { ...prev, [r.id]: playable }));
-        })
-        .catch(() => {});
-    });
+    resolvePlayableMediaUrl(r.id, r.downloadURL || r.videoUrl || (r as any).mediaUrl || '')
+      .then((playable) => {
+        if (!isMounted || !playable) return;
+        setResolvedUrlsById((prev) => (prev[r.id] === playable ? prev : { ...prev, [r.id]: playable }));
+      })
+      .catch(() => {});
+
     return () => {
       isMounted = false;
     };
-  }, [queueIdsKey]);
+  }, [queueIdsKey, activeIndex]);
 
   // Set up IntersectionObserver to detect which reel is snapped into full view
   useEffect(() => {
@@ -1611,12 +1611,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                           }
                         }
                       }}
-                      src={videoSrc}
+                      src={index === activeIndex ? videoSrc : undefined}
                       playsInline
                       webkit-playsinline="true"
                       muted={isMuted}
                       loop={isLoopEnabled}
-                      preload={Math.abs(index - activeIndex) <= 1 ? 'auto' : 'metadata'}
+                      preload={index === activeIndex ? (isActive ? 'auto' : 'metadata') : 'none'}
                       poster={posterCandidate || ''}
                       className="absolute inset-0 w-full h-full object-cover z-10 cursor-pointer"
                       onClick={(e) => handleVideoClick(e, index, reel)}
@@ -1690,7 +1690,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       }}
                       onError={async (e) => {
                         const vid = e.currentTarget;
-                        if (!vid) return;
+                        if (!vid || index !== activeIndex || !vid.getAttribute('src')) return;
 
                         // 1. Check IndexedDB once for offline/same-browser cached upload
                         if (!checkedIdbRef.current[reel.id]) {

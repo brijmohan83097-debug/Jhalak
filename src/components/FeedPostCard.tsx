@@ -155,9 +155,9 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     return candidates[0];
   };
 
-  const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>(() =>
-    post.mediaType === 'video' && !isLongVideo ? computeInitialVideoUrl(post) : ''
-  );
+  const [isCardVisible, setIsCardVisible] = useState(false);
+  const [shouldLoadVideo, setShouldLoadVideo] = useState(false);
+  const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>('');
   const resolvedVideoSrcRef = useRef<string>(resolvedVideoSrc);
   resolvedVideoSrcRef.current = resolvedVideoSrc;
   const errorRetryStageRef = useRef<number>(0);
@@ -322,6 +322,10 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     const attemptPlayVideo = () => {
       const vid = videoRef.current;
       if (!vid || isUserPausedRef.current || !isActiveFeedVideo(feedVideoId)) return;
+      if (!vid.getAttribute('src')) {
+        setShouldLoadVideo(true);
+        return;
+      }
       if (!vid.paused) return;
 
       vid.defaultMuted = isMutedRef.current;
@@ -374,6 +378,12 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       (entries) => {
         entries.forEach((entry) => {
           const ratio = entry.isIntersecting ? entry.intersectionRatio : 0;
+          const isVisible = entry.isIntersecting && ratio > 0;
+          setIsCardVisible(isVisible);
+          if (isVisible) {
+            setShouldLoadVideo(true);
+          }
+
           isIntersectingRef.current = entry.isIntersecting && ratio >= FEED_AUTOPLAY_MIN_RATIO;
 
           if (!entry.isIntersecting || ratio < FEED_AUTOPLAY_MIN_RATIO) {
@@ -396,9 +406,9 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     };
   }, [post.mediaType, isLongVideo, feedVideoId]);
 
-  // Check and restore playable URL from IndexedDB or server route ONLY when the normalized URL genuinely changes
+  // Check and restore playable URL ONLY when card becomes visible/active (saves egress on off-screen feed items)
   useEffect(() => {
-    if (post.mediaType !== 'video' || isLongVideo) return;
+    if (post.mediaType !== 'video' || isLongVideo || !shouldLoadVideo) return;
     let isMounted = true;
     errorRetryStageRef.current = 0;
     isUserPausedRef.current = false;
@@ -427,7 +437,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType, isLongVideo]);
+  }, [post.id, post.mediaUrl, post.downloadURL, post.mediaType, isLongVideo, shouldLoadVideo]);
 
   // Track video watch time continuously for personalization & automatic Home Feed sorting
   const watchStartTimeRef = useRef<number | null>(null);
@@ -912,12 +922,12 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                       }
                     }
                   }}
-                  src={resolvedVideoSrc || computeInitialVideoUrl(post)}
+                  src={shouldLoadVideo ? (resolvedVideoSrc || computeInitialVideoUrl(post)) : undefined}
                   playsInline
                   webkit-playsinline="true"
                   muted={isMuted}
                   loop
-                  preload="metadata"
+                  preload={isCardVisible ? (isPlaying ? 'auto' : 'metadata') : 'none'}
                   poster={posterThumbnail || (isImageUrl(post.thumbnailUrl) ? post.thumbnailUrl! : '')}
                   className={`w-full h-full max-h-[520px] object-cover z-10 cursor-pointer ${post.filter ? post.filter : ''}`}
                   onLoadedMetadata={(e) => {
@@ -1032,7 +1042,8 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                   onEnded={() => {
                     setIsPlaying(false);
                   }}
-                  onError={async () => {
+                  onError={async (e) => {
+                    if (!shouldLoadVideo || !e.currentTarget.getAttribute('src')) return;
                     // Stage A: Try IndexedDB once on same browser
                     if (!checkedIdbRef.current) {
                       checkedIdbRef.current = true;

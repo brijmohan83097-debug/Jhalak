@@ -184,16 +184,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setShowCoinHistoryModal(false);
   }, [user?.id]);
 
+  const lastBannerFetchKeyRef = useRef<string>('');
+
   useEffect(() => {
     const uid = (user?.id || '').trim();
     const uname = (user?.username || '').replace(/^@/, '').trim();
     if (!uid && !uname) {
       setBannerUrl('');
       setIsLoadingBanner(false);
+      lastBannerFetchKeyRef.current = '';
       return;
     }
 
     const propBanner = (user?.bannerUrl || '').trim();
+    const profileKey = `${uid}::${uname.toLowerCase()}`;
+    const isSameProfile = lastBannerFetchKeyRef.current === profileKey;
+
+    if (isSameProfile) {
+      if (propBanner) {
+        setBannerUrl((prev) => (prev === propBanner ? prev : propBanner));
+      }
+      setIsLoadingBanner(false);
+      return;
+    }
+
     // Immediately sync to this profile's own banner (never reuse another creator's banner)
     setBannerUrl(propBanner);
     setBannerError(null);
@@ -205,6 +219,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     fetchPublicUserBanner(uid, uname)
       .then((res) => {
         if (cancelled) return;
+        lastBannerFetchKeyRef.current = profileKey;
         const dbBanner = (res.bannerUrl || '').trim();
         if (dbBanner) {
           setBannerUrl(dbBanner);
@@ -250,20 +265,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         if (!cancelled) setIsLoadingBanner(false);
       });
 
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, user?.username, user?.bannerUrl, isOwnProfile, currentUser?.id]);
+
+  useEffect(() => {
+    const uid = (user?.id || '').trim();
     const handleBannerUpdated = (evt: Event) => {
       const detail = (evt as CustomEvent<{ userId?: string; bannerUrl?: string }>).detail;
       if (!detail?.userId) return;
       if (uid && detail.userId !== uid) return;
       const updatedUrl = (detail.bannerUrl || '').trim();
-      setBannerUrl(updatedUrl);
+      setBannerUrl((prev) => (prev === updatedUrl ? prev : updatedUrl));
     };
     window.addEventListener('jhalak:banner-updated', handleBannerUpdated);
-
-    return () => {
-      cancelled = true;
-      window.removeEventListener('jhalak:banner-updated', handleBannerUpdated);
-    };
-  }, [user?.id, user?.username, user?.bannerUrl, isOwnProfile, currentUser?.id]);
+    return () => window.removeEventListener('jhalak:banner-updated', handleBannerUpdated);
+  }, [user?.id]);
 
   const handleBannerFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -361,14 +379,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           safeSetItem(`jhalak_profile_banner_${user.id}`, syncedDbBanner);
         } else if (!dbRes.ok && !dbRes.missingColumn && (dbRes.error || syncErrMsg)) {
           setBannerError(syncErrMsg || dbRes.error || 'Saved locally, but cloud banner sync failed.');
-        }
-      } else if (persistedDb) {
-        // Reload authoritative public.users.banner_url from DB after upload
-        const reloaded = await fetchPublicUserBanner(user.id, user.username);
-        if (reloaded.found && reloaded.bannerUrl) {
-          syncedDbBanner = reloaded.bannerUrl;
-          setBannerUrl(syncedDbBanner);
-          safeSetItem(`jhalak_profile_banner_${user.id}`, syncedDbBanner);
         }
       } else if (!persistedDb && !missingColumn && syncErrMsg) {
         setBannerError('Banner uploaded, but profile link sync failed.');

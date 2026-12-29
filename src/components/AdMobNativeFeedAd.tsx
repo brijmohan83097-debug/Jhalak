@@ -55,6 +55,8 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [isCardVisible, setIsCardVisible] = useState(false);
+  const [shouldLoadVideo, setShouldLoadVideo] = useState(false);
 
   // All sponsored ads are video ads (never static photos)
   const isVideo = true;
@@ -120,6 +122,10 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
     const attemptPlayVideo = () => {
       const video = videoRef.current;
       if (!video || isUserPausedRef.current || !isActiveFeedVideo(adVideoId)) return;
+      if (!video.getAttribute('src')) {
+        setShouldLoadVideo(true);
+        return;
+      }
       if (!video.paused) return;
 
       video.defaultMuted = isMutedRef.current;
@@ -173,6 +179,10 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
       (entries) => {
         entries.forEach((entry) => {
           const ratio = entry.isIntersecting ? entry.intersectionRatio : 0;
+          const isVisible = entry.isIntersecting && ratio > 0;
+          setIsCardVisible(isVisible);
+          if (isVisible) setShouldLoadVideo(true);
+
           isIntersectingRef.current = entry.isIntersecting && ratio >= FEED_AUTOPLAY_MIN_RATIO;
 
           if (!entry.isIntersecting || ratio < FEED_AUTOPLAY_MIN_RATIO) {
@@ -369,13 +379,13 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
       >
         <video
           ref={videoRef}
-          src={videoSource}
+          src={shouldLoadVideo ? videoSource : undefined}
           poster={ad.posterUrl}
           loop
           playsInline
           webkit-playsinline="true"
           muted={isMuted}
-          preload="metadata"
+          preload={isCardVisible ? (isPlaying ? 'auto' : 'metadata') : 'none'}
           onCanPlay={(e) => {
             const vid = e.currentTarget;
             if (
@@ -413,6 +423,7 @@ export const AdMobNativeFeedAd: React.FC<AdMobNativeFeedAdProps> = ({
           onPause={() => setIsPlaying(false)}
           onError={(e) => {
             const vid = e.currentTarget;
+            if (!shouldLoadVideo || !vid.getAttribute('src')) return;
             if (!vid.src.includes('sample/ForBiggerBlazes')) {
               vid.src = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4';
               vid.load();

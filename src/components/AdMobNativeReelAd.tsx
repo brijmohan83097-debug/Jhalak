@@ -64,6 +64,10 @@ export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
     if (!video) return;
 
     if (isActive) {
+      if (!video.getAttribute('src')) {
+        setIsPlaying(false);
+        return;
+      }
       if (video.currentTime > 0.1) {
         try {
           video.currentTime = 0;
@@ -168,14 +172,14 @@ export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
       {/* Video Media Element */}
       <video
         ref={videoRef}
-        src={ad.mediaUrl}
+        src={isActive ? ad.mediaUrl : undefined}
         poster={ad.posterUrl}
-        autoPlay
+        autoPlay={isActive}
         loop
         playsInline
         webkit-playsinline="true"
         muted={isMuted}
-        preload="auto"
+        preload={isActive ? 'auto' : 'none'}
         onCanPlay={(e) => {
           if (isActive) {
             const vid = e.currentTarget;
@@ -191,6 +195,7 @@ export const AdMobNativeReelAd: React.FC<AdMobNativeReelAdProps> = ({
         }}
         onError={(e) => {
           const target = e.currentTarget;
+          if (!isActive || !target.getAttribute('src')) return;
           if (!target.src.includes('sample/ForBiggerBlazes')) {
             target.src = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4';
             target.load();

@@ -1138,6 +1138,41 @@ function isMissingRpcError(err: any): boolean {
   return code === '42883' || code === 'PGRST202' || msg.includes('could not find the function');
 }
 
+function formatStableBannerUrl(rawUrl: unknown, updatedAt?: unknown): string {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || raw === 'null' || raw === 'undefined') return '';
+  if (raw.startsWith('data:') || raw.startsWith('blob:')) return raw;
+  // Preserve any existing version query param so URL stays identical across renders/reloads
+  try {
+    const parsed = new URL(raw);
+    if (parsed.searchParams.has('v')) {
+      return parsed.toString();
+    }
+    const ts = updatedAt ? Date.parse(String(updatedAt)) : NaN;
+    if (Number.isFinite(ts) && ts > 0) {
+      parsed.searchParams.set('v', String(ts));
+      return parsed.toString();
+    }
+    return raw;
+  } catch {
+    return raw;
+  }
+}
+
+function replaceBannerVersionParam(rawUrl: string, versionToken: string): string {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    parsed.searchParams.set('v', versionToken);
+    return parsed.toString();
+  } catch {
+    const cleaned = raw.replace(/([?&])v=[^&]*&?/g, '$1').replace(/[?&]$/, '');
+    const sep = cleaned.includes('?') ? '&' : '?';
+    return `${cleaned}${sep}v=${encodeURIComponent(versionToken)}`;
+  }
+}
+
 function mapUserRow(row: any, options?: { includeEmail?: boolean }): User {
   const rowId = String(row.id);
   const currentUid = (cachedAuthUser?.uid || cachedSession?.user?.id || '').trim();
@@ -1147,10 +1182,7 @@ function mapUserRow(row: any, options?: { includeEmail?: boolean }): User {
     username: String(row.username || row.name || 'creator'),
     name: String(row.name || row.username || 'Creator'),
     avatar: String(row.avatar || ''),
-    bannerUrl: (() => {
-      const raw = String(row.banner_url || row.cover_url || '').trim();
-      return raw && raw !== 'null' && raw !== 'undefined' ? raw : '';
-    })(),
+    bannerUrl: formatStableBannerUrl(row.banner_url || row.cover_url, row.updated_at),
     bio: String(row.bio || ''),
     email: canIncludeEmail ? String(row.email || '') : '',
     website: String(row.website || ''),
@@ -1724,21 +1756,20 @@ export async function fetchPublicUserBanner(
   const cleanUsername = (username || '').replace(/^@/, '').trim();
 
   const extractBanner = (row: any) => {
-    const raw = String(row?.banner_url || row?.cover_url || '').trim();
-    return raw && raw !== 'null' && raw !== 'undefined' ? raw : '';
+    return formatStableBannerUrl(row?.banner_url || row?.cover_url, row?.updated_at);
   };
 
   try {
     if (cleanId) {
       let { data, error } = await supabase
         .from('users')
-        .select('id, banner_url')
+        .select('id, banner_url, updated_at')
         .eq('id', cleanId)
         .maybeSingle();
       if (error && isMissingColumnError(error, 'banner_url')) {
         const coverRes = await supabase
           .from('users')
-          .select('id, cover_url')
+          .select('id, cover_url, updated_at')
           .eq('id', cleanId)
           .maybeSingle();
         data = coverRes.data as any;
@@ -1760,13 +1791,13 @@ export async function fetchPublicUserBanner(
     if (cleanUsername) {
       let { data: byUname, error: unameErr } = await supabase
         .from('users')
-        .select('id, banner_url')
+        .select('id, banner_url, updated_at')
         .ilike('username', cleanUsername)
         .maybeSingle();
       if (unameErr && isMissingColumnError(unameErr, 'banner_url')) {
         const coverRes = await supabase
           .from('users')
-          .select('id, cover_url')
+          .select('id, cover_url, updated_at')
           .ilike('username', cleanUsername)
           .maybeSingle();
         byUname = coverRes.data as any;
@@ -1822,9 +1853,8 @@ export async function uploadProfileBanner(
     };
   }
 
-  // Append version query param so upsert: true updates show immediately across browsers
-  const cacheBustSep = uploaded.url.includes('?') ? '&' : '?';
-  const publicBannerUrl = `${uploaded.url}${cacheBustSep}v=${Date.now()}`;
+  // Replace any previous v= token once on upload (not on render/reload) so upsert: true refreshes cleanly
+  const publicBannerUrl = replaceBannerVersionParam(uploaded.url, String(Date.now()));
 
   const dbRes = await updateUserBanner(cleanUserId, publicBannerUrl);
   let syncedUrl = publicBannerUrl;
