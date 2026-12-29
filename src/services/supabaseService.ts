@@ -1111,9 +1111,39 @@ export function subscribeToAuthState(callback: (user: AppAuthUser | null) => voi
 // ==============================================================================
 // ROW MAPPERS
 // ==============================================================================
-function mapUserRow(row: any): User {
+// Public creator columns explicitly exclude private `email`.
+const PUBLIC_USER_COLUMNS =
+  'id, username, name, avatar, banner_url, bio, website, followers_count, following_count, posts_count, watch_hours, is_verified, creator_category, daily_reels_count, daily_photos_count, last_upload_date, created_at, updated_at';
+const PUBLIC_USER_COLUMNS_LEGACY =
+  'id, username, name, avatar, bio, website, followers_count, following_count, posts_count, watch_hours, is_verified, creator_category, daily_reels_count, daily_photos_count, last_upload_date, created_at, updated_at';
+const OWN_USER_COLUMNS = `${PUBLIC_USER_COLUMNS}, email`;
+const OWN_USER_COLUMNS_LEGACY = `${PUBLIC_USER_COLUMNS_LEGACY}, email`;
+
+function isMissingColumnError(err: any, columnName: string): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes(columnName.toLowerCase()) &&
+      (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('could not find')))
+  );
+}
+
+function isMissingRpcError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return code === '42883' || code === 'PGRST202' || msg.includes('could not find the function');
+}
+
+function mapUserRow(row: any, options?: { includeEmail?: boolean }): User {
+  const rowId = String(row.id);
+  const currentUid = (cachedAuthUser?.uid || cachedSession?.user?.id || '').trim();
+  const canIncludeEmail = Boolean(options?.includeEmail || (currentUid && rowId === currentUid));
   return {
-    id: String(row.id),
+    id: rowId,
     username: String(row.username || row.name || 'creator'),
     name: String(row.name || row.username || 'Creator'),
     avatar: String(row.avatar || ''),
@@ -1122,7 +1152,7 @@ function mapUserRow(row: any): User {
       return raw && raw !== 'null' && raw !== 'undefined' ? raw : '';
     })(),
     bio: String(row.bio || ''),
-    email: String(row.email || ''),
+    email: canIncludeEmail ? String(row.email || '') : '',
     website: String(row.website || ''),
     followersCount: Number(row.followers_count || 0),
     followingCount: Number(row.following_count || 0),
@@ -1328,12 +1358,22 @@ export async function syncUserProfile(
     try {
       const today = new Date().toISOString().split('T')[0];
 
-      // 1. Always look up existing profile strictly by id first
-      const { data: existing, error: selectError } = await supabase
+      // 1. Always look up existing profile strictly by id first (own row only)
+      let { data: existing, error: selectError } = await supabase
         .from('users')
-        .select('*')
+        .select(OWN_USER_COLUMNS)
         .eq('id', userId)
         .maybeSingle();
+
+      if (selectError && isMissingColumnError(selectError, 'banner_url')) {
+        const legacyRes = await supabase
+          .from('users')
+          .select(OWN_USER_COLUMNS_LEGACY)
+          .eq('id', userId)
+          .maybeSingle();
+        existing = legacyRes.data as any;
+        selectError = legacyRes.error;
+      }
 
       if (selectError) {
         logDbFailure('users', 'select:sync', selectError, undefined, 'id');
@@ -1392,12 +1432,23 @@ export async function syncUserProfile(
         }
 
         updatePatch.updated_at = new Date().toISOString();
-        const { data: updated, error: updateError } = await supabase
+        let { data: updated, error: updateError } = await supabase
           .from('users')
           .update(updatePatch)
           .eq('id', userId)
-          .select('*')
+          .select(OWN_USER_COLUMNS)
           .maybeSingle();
+
+        if (updateError && isMissingColumnError(updateError, 'banner_url')) {
+          const legacyUpd = await supabase
+            .from('users')
+            .update(updatePatch)
+            .eq('id', userId)
+            .select(OWN_USER_COLUMNS_LEGACY)
+            .maybeSingle();
+          updated = legacyUpd.data as any;
+          updateError = legacyUpd.error;
+        }
 
         if (updateError) {
           // If a generated fallback username collided, retry once without touching username
@@ -1461,14 +1512,24 @@ export async function syncUserProfile(
           updated_at: new Date().toISOString(),
         };
 
-        const { data: inserted, error: insertError } = await supabase
+        let { data: inserted, error: insertError } = await supabase
           .from('users')
           .insert(insertPayload)
-          .select('*')
+          .select(OWN_USER_COLUMNS)
           .maybeSingle();
 
+        if (insertError && isMissingColumnError(insertError, 'banner_url')) {
+          const legacyIns = await supabase
+            .from('users')
+            .insert(insertPayload)
+            .select(OWN_USER_COLUMNS_LEGACY)
+            .maybeSingle();
+          inserted = legacyIns.data as any;
+          insertError = legacyIns.error;
+        }
+
         if (!insertError) {
-          const mapped = inserted ? mapUserRow(inserted) : mapUserRow(insertPayload);
+          const mapped = inserted ? mapUserRow(inserted, { includeEmail: true }) : mapUserRow(insertPayload, { includeEmail: true });
           recentSyncedProfiles.set(userId, { at: Date.now(), profile: mapped });
           emitDbChange('users', { id: userId });
           return mapped;
@@ -1478,13 +1539,21 @@ export async function syncUserProfile(
 
         // If another concurrent call inserted this user id first, treat as success cleanly
         if (String(insertError.code || '') === '23505') {
-          const { data: racedRow } = await supabase
+          let { data: racedRow, error: racedErr } = await supabase
             .from('users')
-            .select('*')
+            .select(OWN_USER_COLUMNS)
             .eq('id', userId)
             .maybeSingle();
+          if (racedErr && isMissingColumnError(racedErr, 'banner_url')) {
+            const legacyRaced = await supabase
+              .from('users')
+              .select(OWN_USER_COLUMNS_LEGACY)
+              .eq('id', userId)
+              .maybeSingle();
+            racedRow = legacyRaced.data as any;
+          }
           if (racedRow) {
-            const mapped = mapUserRow(racedRow);
+            const mapped = mapUserRow(racedRow, { includeEmail: true });
             recentSyncedProfiles.set(userId, { at: Date.now(), profile: mapped });
             return mapped;
           }
@@ -1591,7 +1660,7 @@ export async function updateUserBanner(
         updated_at: new Date().toISOString(),
       })
       .eq('id', userId)
-      .select('*')
+      .select('id, banner_url')
       .maybeSingle();
 
     if (error) {
@@ -1604,13 +1673,13 @@ export async function updateUserBanner(
             updated_at: new Date().toISOString(),
           })
           .eq('id', userId)
-          .select('*')
+          .select('id, cover_url')
           .maybeSingle();
         if (!coverErr) {
           if (!coverData) {
             return { ok: false, error: 'Could not update profile banner (user row not found or blocked by RLS).' };
           }
-          const syncedCover = String(coverData.cover_url || '').trim();
+          const syncedCover = String((coverData as any).cover_url || '').trim();
           emitDbChange('users', { id: userId });
           return { ok: true, bannerUrl: syncedCover };
         }
@@ -1631,7 +1700,7 @@ export async function updateUserBanner(
       };
     }
 
-    const syncedBanner = String(data.banner_url || data.cover_url || '').trim();
+    const syncedBanner = String((data as any).banner_url || (data as any).cover_url || '').trim();
     emitDbChange('users', { id: userId });
     return { ok: true, bannerUrl: syncedBanner };
   } catch (err: any) {
@@ -1661,11 +1730,20 @@ export async function fetchPublicUserBanner(
 
   try {
     if (cleanId) {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('users')
-        .select('*')
+        .select('id, banner_url')
         .eq('id', cleanId)
         .maybeSingle();
+      if (error && isMissingColumnError(error, 'banner_url')) {
+        const coverRes = await supabase
+          .from('users')
+          .select('id, cover_url')
+          .eq('id', cleanId)
+          .maybeSingle();
+        data = coverRes.data as any;
+        error = coverRes.error;
+      }
       if (error) {
         logDbFailure('users', 'select:banner_by_id', error);
         return { bannerUrl: '', found: false, error: error.message };
@@ -1680,11 +1758,20 @@ export async function fetchPublicUserBanner(
     }
 
     if (cleanUsername) {
-      const { data: byUname, error: unameErr } = await supabase
+      let { data: byUname, error: unameErr } = await supabase
         .from('users')
-        .select('*')
+        .select('id, banner_url')
         .ilike('username', cleanUsername)
         .maybeSingle();
+      if (unameErr && isMissingColumnError(unameErr, 'banner_url')) {
+        const coverRes = await supabase
+          .from('users')
+          .select('id, cover_url')
+          .ilike('username', cleanUsername)
+          .maybeSingle();
+        byUname = coverRes.data as any;
+        unameErr = coverRes.error;
+      }
       if (unameErr) {
         logDbFailure('users', 'select:banner_by_username', unameErr);
         return { bannerUrl: '', found: false, error: unameErr.message };
@@ -1770,14 +1857,28 @@ export async function getUserProfile(
   if (!supabase) return null;
   try {
     const cleanId = (userId || '').trim();
+    const sessionUid = (cachedAuthUser?.uid || cachedSession?.user?.id || '').trim();
+    const isOwnLookup = Boolean(cleanId && sessionUid && cleanId === sessionUid);
+    const cols = isOwnLookup ? OWN_USER_COLUMNS : PUBLIC_USER_COLUMNS;
+    const colsLegacy = isOwnLookup ? OWN_USER_COLUMNS_LEGACY : PUBLIC_USER_COLUMNS_LEGACY;
+
     if (cleanId) {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('users')
-        .select('*')
+        .select(cols)
         .eq('id', cleanId)
         .maybeSingle();
+      if (error && isMissingColumnError(error, 'banner_url')) {
+        const legacyRes = await supabase
+          .from('users')
+          .select(colsLegacy)
+          .eq('id', cleanId)
+          .maybeSingle();
+        data = legacyRes.data as any;
+        error = legacyRes.error;
+      }
       if (error) logDbFailure('users', 'select:by_id', error);
-      if (data) return mapUserRow(data);
+      if (data) return mapUserRow(data, { includeEmail: isOwnLookup });
 
       // When viewing a specific targetUserId, never fall back to a different user by username/email
       if (options?.strictById) {
@@ -1785,26 +1886,46 @@ export async function getUserProfile(
       }
 
       const cleanUname = cleanId.replace(/^@/, '');
-      const { data: byUname, error: unameErr } = await supabase
+      let { data: byUname, error: unameErr } = await supabase
         .from('users')
-        .select('*')
+        .select(PUBLIC_USER_COLUMNS)
         .ilike('username', cleanUname)
         .maybeSingle();
+      if (unameErr && isMissingColumnError(unameErr, 'banner_url')) {
+        const legacyRes = await supabase
+          .from('users')
+          .select(PUBLIC_USER_COLUMNS_LEGACY)
+          .ilike('username', cleanUname)
+          .maybeSingle();
+        byUname = legacyRes.data as any;
+        unameErr = legacyRes.error;
+      }
       if (unameErr) logDbFailure('users', 'select:by_username', unameErr);
-      if (byUname) return mapUserRow(byUname);
+      if (byUname) return mapUserRow(byUname, { includeEmail: false });
     }
 
     if (options?.strictById) return null;
 
+    // Only allow email lookup for the signed-in user's own email
     const cleanEmail = (userEmail || '').trim().toLowerCase();
-    if (cleanEmail) {
-      const { data: byEmail, error: emailErr } = await supabase
+    const sessionEmail = String(cachedAuthUser?.email || '').trim().toLowerCase();
+    if (cleanEmail && sessionEmail && cleanEmail === sessionEmail) {
+      let { data: byEmail, error: emailErr } = await supabase
         .from('users')
-        .select('*')
+        .select(OWN_USER_COLUMNS)
         .eq('email', cleanEmail)
         .maybeSingle();
+      if (emailErr && isMissingColumnError(emailErr, 'banner_url')) {
+        const legacyRes = await supabase
+          .from('users')
+          .select(OWN_USER_COLUMNS_LEGACY)
+          .eq('email', cleanEmail)
+          .maybeSingle();
+        byEmail = legacyRes.data as any;
+        emailErr = legacyRes.error;
+      }
       if (emailErr) logDbFailure('users', 'select:by_email', emailErr);
-      if (byEmail) return mapUserRow(byEmail);
+      if (byEmail) return mapUserRow(byEmail, { includeEmail: true });
     }
     return null;
   } catch (err) {
@@ -1816,17 +1937,26 @@ export async function getUserProfile(
 export async function loadUsers(): Promise<User[]> {
   if (!supabase) return [];
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('users')
-      .select('*')
+      .select(PUBLIC_USER_COLUMNS)
       .order('updated_at', { ascending: false })
       .limit(500);
+    if (error && isMissingColumnError(error, 'banner_url')) {
+      const legacyRes = await supabase
+        .from('users')
+        .select(PUBLIC_USER_COLUMNS_LEGACY)
+        .order('updated_at', { ascending: false })
+        .limit(500);
+      data = legacyRes.data as any;
+      error = legacyRes.error;
+    }
     if (error) {
       logDbFailure('users', 'select:list', error);
       return [];
     }
     if (!Array.isArray(data)) return [];
-    return data.map(mapUserRow);
+    return data.map((row) => mapUserRow(row, { includeEmail: false }));
   } catch (err) {
     logDbFailure('users', 'select:list', err);
     return [];
@@ -2179,6 +2309,25 @@ export async function toggleLike(
   }
 
   try {
+    // Prefer scoped SECURITY DEFINER RPC (works with owner-only posts_update_own RLS)
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('toggle_post_like', {
+      p_post_id: postId,
+      p_is_liked: isLiked,
+    });
+    if (!rpcErr && rpcData) {
+      const persistedLikedBy = Array.isArray(rpcData.liked_by) ? rpcData.liked_by : [];
+      const persistedLikesCount = Number(rpcData.likes_count ?? persistedLikedBy.length);
+      emitDbChange('posts', { id: String(rpcData.id || postId) });
+      return { ok: true, likedBy: persistedLikedBy, likesCount: persistedLikesCount };
+    }
+    if (rpcErr && !isMissingRpcError(rpcErr)) {
+      logDbFailure('posts', 'rpc:toggle_post_like', rpcErr);
+      return {
+        ok: false,
+        error: { code: rpcErr.code, message: rpcErr.message },
+      };
+    }
+
     const cleanId = postId.replace(/^(?:reel|post)-/i, '').trim();
     const candidateIds = Array.from(
       new Set([postId, cleanId, `post-${cleanId}`, `reel-${cleanId}`].filter(Boolean))
@@ -2262,6 +2411,12 @@ export async function incrementViewCount(
 ): Promise<void> {
   if (!supabase || !cachedAuthUser || !postId) return;
   try {
+    const { error: rpcErr } = await supabase.rpc('increment_post_view', {
+      p_post_id: postId,
+    });
+    if (!rpcErr) return;
+    if (!isMissingRpcError(rpcErr)) return;
+
     const { data } = await supabase
       .from('posts')
       .select('views_count')
@@ -2275,6 +2430,19 @@ export async function incrementViewCount(
 export async function addComment(postId: string, comment: Comment): Promise<void> {
   if (!supabase || !cachedAuthUser || !postId) return;
   try {
+    const { error: rpcErr } = await supabase.rpc('add_post_comment', {
+      p_post_id: postId,
+      p_comment: comment,
+    });
+    if (!rpcErr) {
+      emitDbChange('posts', { id: postId });
+      return;
+    }
+    if (!isMissingRpcError(rpcErr)) {
+      logDbFailure('posts', 'rpc:add_post_comment', rpcErr);
+      return;
+    }
+
     const { data, error: selectErr } = await supabase
       .from('posts')
       .select('comments')
@@ -2593,15 +2761,24 @@ export async function loadFollowersList(userId: string, username?: string): Prom
     }
     const ids = (edges || []).map((e: any) => String(e.follower_id));
     if (ids.length === 0) return [];
-    const { data: usersData, error: usersErr, status: usersStatus } = await supabase
+    let { data: usersData, error: usersErr, status: usersStatus } = await supabase
       .from('users')
-      .select('*')
+      .select(PUBLIC_USER_COLUMNS)
       .in('id', ids);
+    if (usersErr && isMissingColumnError(usersErr, 'banner_url')) {
+      const legacyRes = await supabase
+        .from('users')
+        .select(PUBLIC_USER_COLUMNS_LEGACY)
+        .in('id', ids);
+      usersData = legacyRes.data as any;
+      usersErr = legacyRes.error;
+      usersStatus = legacyRes.status;
+    }
     if (usersErr) {
-      logDbFailure('users', 'select:followers_profiles', usersErr, usersStatus, '*');
+      logDbFailure('users', 'select:followers_profiles', usersErr, usersStatus, PUBLIC_USER_COLUMNS);
       return [];
     }
-    return (usersData || []).map(mapUserRow);
+    return (usersData || []).map((row) => mapUserRow(row, { includeEmail: false }));
   } catch (err) {
     logDbFailure('follows', 'select:followers', err, undefined, 'follower_id, following_id');
     return [];
@@ -2623,15 +2800,24 @@ export async function loadFollowingList(userId: string, username?: string): Prom
     }
     const ids = (edges || []).map((e: any) => String(e.following_id));
     if (ids.length === 0) return [];
-    const { data: usersData, error: usersErr, status: usersStatus } = await supabase
+    let { data: usersData, error: usersErr, status: usersStatus } = await supabase
       .from('users')
-      .select('*')
+      .select(PUBLIC_USER_COLUMNS)
       .in('id', ids);
+    if (usersErr && isMissingColumnError(usersErr, 'banner_url')) {
+      const legacyRes = await supabase
+        .from('users')
+        .select(PUBLIC_USER_COLUMNS_LEGACY)
+        .in('id', ids);
+      usersData = legacyRes.data as any;
+      usersErr = legacyRes.error;
+      usersStatus = legacyRes.status;
+    }
     if (usersErr) {
-      logDbFailure('users', 'select:following_profiles', usersErr, usersStatus, '*');
+      logDbFailure('users', 'select:following_profiles', usersErr, usersStatus, PUBLIC_USER_COLUMNS);
       return [];
     }
-    return (usersData || []).map(mapUserRow);
+    return (usersData || []).map((row) => mapUserRow(row, { includeEmail: false }));
   } catch (err) {
     logDbFailure('follows', 'select:following', err, undefined, 'follower_id, following_id');
     return [];

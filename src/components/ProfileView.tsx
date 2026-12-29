@@ -1993,7 +1993,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </span>
         </div>
         <p className="text-[10px] text-neutral-500 dark:text-neutral-400">
-          Official Indian Short Video Platform • Google Play Store Verified App
+          Official Indian Short Video Platform
         </p>
       </footer>
       </>)}

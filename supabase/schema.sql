@@ -291,7 +291,11 @@ create policy "posts_select_public_or_owner" on public.posts for select using (
 drop policy if exists "posts_insert_own" on public.posts;
 create policy "posts_insert_own" on public.posts for insert with check (auth.uid()::text = user_id);
 drop policy if exists "posts_update_auth" on public.posts;
-create policy "posts_update_auth" on public.posts for update using (auth.role() = 'authenticated');
+drop policy if exists "posts_update_own" on public.posts;
+create policy "posts_update_own" on public.posts
+  for update
+  using (auth.role() = 'authenticated' and auth.uid()::text = user_id)
+  with check (auth.role() = 'authenticated' and auth.uid()::text = user_id);
 drop policy if exists "posts_delete_own" on public.posts;
 create policy "posts_delete_own" on public.posts for delete using (auth.uid()::text = user_id);
 
@@ -406,16 +410,65 @@ drop policy if exists "media_public_read" on storage.objects;
 create policy "media_public_read" on storage.objects
   for select using (bucket_id = 'media');
 
+drop policy if exists "banners_owner_insert" on storage.objects;
+create policy "banners_owner_insert" on storage.objects
+  for insert with check (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] = 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
+    and ((metadata ->> 'size') is null or ((metadata ->> 'size')::bigint > 0 and (metadata ->> 'size')::bigint <= 10485760))
+    and (
+      (metadata ->> 'mimetype') is null
+      or lower(metadata ->> 'mimetype') in (
+        'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'
+      )
+    )
+  );
+
+drop policy if exists "banners_owner_update" on storage.objects;
+create policy "banners_owner_update" on storage.objects
+  for update
+  using (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] = 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
+  )
+  with check (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] = 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
+    and ((metadata ->> 'size') is null or ((metadata ->> 'size')::bigint > 0 and (metadata ->> 'size')::bigint <= 10485760))
+    and (
+      (metadata ->> 'mimetype') is null
+      or lower(metadata ->> 'mimetype') in (
+        'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'
+      )
+    )
+  );
+
+drop policy if exists "banners_owner_delete" on storage.objects;
+create policy "banners_owner_delete" on storage.objects
+  for delete using (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] = 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
+  );
+
 drop policy if exists "media_auth_upload" on storage.objects;
 create policy "media_auth_upload" on storage.objects
   for insert with check (
     bucket_id = 'media'
     and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] <> 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
     and (
       (storage.foldername(name))[1] <> 'audio'
       or (
-        auth.uid()::text = (storage.foldername(name))[2]
-        and ((metadata ->> 'size') is null or ((metadata ->> 'size')::bigint > 0 and (metadata ->> 'size')::bigint <= 26214400))
+        ((metadata ->> 'size') is null or ((metadata ->> 'size')::bigint > 0 and (metadata ->> 'size')::bigint <= 26214400))
         and (
           (metadata ->> 'mimetype') is null
           or lower(metadata ->> 'mimetype') in (
@@ -427,10 +480,27 @@ create policy "media_auth_upload" on storage.objects
     )
   );
 
+drop policy if exists "media_owner_update" on storage.objects;
+create policy "media_owner_update" on storage.objects
+  for update
+  using (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] <> 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
+  )
+  with check (
+    bucket_id = 'media'
+    and auth.role() = 'authenticated'
+    and (storage.foldername(name))[1] <> 'banners'
+    and auth.uid()::text = (storage.foldername(name))[2]
+  );
+
 drop policy if exists "media_owner_delete" on storage.objects;
 create policy "media_owner_delete" on storage.objects
   for delete using (
     bucket_id = 'media'
+    and (storage.foldername(name))[1] <> 'banners'
     and (
       auth.uid()::text = (storage.foldername(name))[2]
       or lower(coalesce(auth.jwt() ->> 'email', '')) = 'brijmohan83097@gmail.com'
@@ -442,7 +512,16 @@ create policy "media_owner_delete" on storage.objects
 -- ==============================================================================
 grant usage on schema public to anon, authenticated, service_role;
 
-grant select on public.users, public.follows, public.posts, public.audio_tracks to anon;
+-- Prevent anon (logged-out) callers from reading private email column on public.users
+revoke select on public.users from anon;
+grant select (
+  id, username, name, avatar, banner_url, bio, website,
+  followers_count, following_count, posts_count, watch_hours,
+  is_verified, creator_category, daily_reels_count, daily_photos_count,
+  last_upload_date, created_at, updated_at
+) on public.users to anon;
+
+grant select on public.follows, public.posts, public.audio_tracks to anon;
 grant select, insert, update, delete on public.users, public.posts, public.audio_tracks to authenticated;
 grant select, insert, delete on public.follows to authenticated;
 grant select, insert, update on public.conversations, public.notifications to authenticated;
@@ -729,6 +808,192 @@ $$;
 revoke all on function public.record_creator_coin_event(text, text, text, text, text, text, text) from public;
 grant execute on function public.record_creator_coin_event(text, text, text, text, text, text, text) to authenticated;
 grant execute on function public.record_creator_coin_event(text, text, text, text, text, text, text) to service_role;
+
+-- ==============================================================================
+-- 10. SCOPED POST ENGAGEMENT RPCs (Pairs with owner-only posts_update_own RLS)
+-- ==============================================================================
+create or replace function public.toggle_post_like(
+  p_post_id text,
+  p_is_liked boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor_id text := auth.uid()::text;
+  v_clean_id text := regexp_replace(trim(coalesce(p_post_id, '')), '^(reel|post)-', '', 'i');
+  v_target_id text;
+  v_existing jsonb;
+  v_updated jsonb;
+begin
+  if v_actor_id is null or v_actor_id = '' then
+    raise exception 'Authentication required to like posts' using errcode = '42501';
+  end if;
+
+  if trim(coalesce(p_post_id, '')) = '' then
+    raise exception 'post_id is required' using errcode = '22023';
+  end if;
+
+  select id, coalesce(liked_by, '[]'::jsonb)
+  into v_target_id, v_existing
+  from public.posts
+  where id in (trim(p_post_id), v_clean_id, 'post-' || v_clean_id, 'reel-' || v_clean_id)
+    and ((not is_private and privacy = 'public') or user_id = v_actor_id)
+  limit 1
+  for update;
+
+  if v_target_id is null then
+    raise exception 'Post not found' using errcode = 'P0002';
+  end if;
+
+  if jsonb_typeof(v_existing) <> 'array' then
+    v_existing := '[]'::jsonb;
+  end if;
+
+  if coalesce(p_is_liked, false) then
+    select coalesce(jsonb_agg(distinct elem), '[]'::jsonb)
+    into v_updated
+    from (
+      select value as elem from jsonb_array_elements_text(v_existing)
+      union
+      select v_actor_id
+    ) s;
+  else
+    select coalesce(jsonb_agg(elem), '[]'::jsonb)
+    into v_updated
+    from jsonb_array_elements_text(v_existing) as t(elem)
+    where elem <> v_actor_id;
+  end if;
+
+  update public.posts
+  set liked_by = v_updated,
+      likes_count = jsonb_array_length(v_updated),
+      updated_at = now()
+  where id = v_target_id;
+
+  return jsonb_build_object(
+    'id', v_target_id,
+    'liked_by', v_updated,
+    'likes_count', jsonb_array_length(v_updated)
+  );
+end;
+$$;
+
+revoke all on function public.toggle_post_like(text, boolean) from public;
+grant execute on function public.toggle_post_like(text, boolean) to authenticated;
+grant execute on function public.toggle_post_like(text, boolean) to service_role;
+
+create or replace function public.increment_post_view(
+  p_post_id text
+)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor_id text := auth.uid()::text;
+  v_views integer := 0;
+begin
+  if v_actor_id is null or v_actor_id = '' then
+    return 0;
+  end if;
+
+  update public.posts
+  set views_count = coalesce(views_count, 0) + 1
+  where id = trim(coalesce(p_post_id, ''))
+    and ((not is_private and privacy = 'public') or user_id = v_actor_id)
+  returning views_count into v_views;
+
+  return coalesce(v_views, 0);
+end;
+$$;
+
+revoke all on function public.increment_post_view(text) from public;
+grant execute on function public.increment_post_view(text) to authenticated;
+grant execute on function public.increment_post_view(text) to service_role;
+
+create or replace function public.add_post_comment(
+  p_post_id text,
+  p_comment jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor_id text := auth.uid()::text;
+  v_existing jsonb;
+  v_updated jsonb;
+  v_comment_id text;
+  v_comment_text text;
+  v_sanitized jsonb;
+begin
+  if v_actor_id is null or v_actor_id = '' then
+    raise exception 'Authentication required to comment' using errcode = '42501';
+  end if;
+
+  if p_comment is null or jsonb_typeof(p_comment) <> 'object' then
+    raise exception 'Invalid comment payload' using errcode = '22023';
+  end if;
+
+  v_comment_id := left(trim(coalesce(p_comment ->> 'id', '')), 120);
+  v_comment_text := left(trim(coalesce(p_comment ->> 'text', '')), 1000);
+  if v_comment_id = '' or v_comment_text = '' then
+    raise exception 'Comment id and text are required' using errcode = '22023';
+  end if;
+
+  select coalesce(comments, '[]'::jsonb)
+  into v_existing
+  from public.posts
+  where id = trim(coalesce(p_post_id, ''))
+    and ((not is_private and privacy = 'public') or user_id = v_actor_id)
+  for update;
+
+  if not found then
+    raise exception 'Post not found' using errcode = 'P0002';
+  end if;
+
+  if jsonb_typeof(v_existing) <> 'array' then
+    v_existing := '[]'::jsonb;
+  end if;
+
+  if exists (
+    select 1 from jsonb_array_elements(v_existing) as elem
+    where elem ->> 'id' = v_comment_id
+  ) then
+    return jsonb_build_object(
+      'comments_count', jsonb_array_length(v_existing),
+      'duplicate', true
+    );
+  end if;
+
+  v_sanitized := p_comment || jsonb_build_object(
+    'id', v_comment_id,
+    'text', v_comment_text,
+    'userId', v_actor_id
+  );
+  v_updated := v_existing || jsonb_build_array(v_sanitized);
+
+  update public.posts
+  set comments = v_updated,
+      comments_count = jsonb_array_length(v_updated),
+      updated_at = now()
+  where id = trim(p_post_id);
+
+  return jsonb_build_object(
+    'comments_count', jsonb_array_length(v_updated),
+    'duplicate', false
+  );
+end;
+$$;
+
+revoke all on function public.add_post_comment(text, jsonb) from public;
+grant execute on function public.add_post_comment(text, jsonb) to authenticated;
+grant execute on function public.add_post_comment(text, jsonb) to service_role;
 
 -- ==============================================================================
 -- REALTIME & SCHEMA CACHE RELOAD
