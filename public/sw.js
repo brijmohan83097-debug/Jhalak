@@ -200,7 +200,7 @@ self.addEventListener('fetch', (event) => {
       .catch(async () => {
         const cached = await caches.match(request);
         if (cached) return cached;
-        throw new Error('Offline and asset not in cache');
+        return Response.error();
       })
   );
 });

@@ -1116,13 +1116,24 @@ const PUBLIC_USER_COLUMNS =
   'id, username, name, avatar, banner_url, bio, website, followers_count, following_count, posts_count, watch_hours, is_verified, creator_category, daily_reels_count, daily_photos_count, last_upload_date, created_at, updated_at';
 const PUBLIC_USER_COLUMNS_LEGACY =
   'id, username, name, avatar, bio, website, followers_count, following_count, posts_count, watch_hours, is_verified, creator_category, daily_reels_count, daily_photos_count, last_upload_date, created_at, updated_at';
+const PUBLIC_USER_COLUMNS_MIN =
+  'id, username, name, avatar, bio, followers_count, following_count, posts_count, is_verified';
 const OWN_USER_COLUMNS = `${PUBLIC_USER_COLUMNS}, email`;
 const OWN_USER_COLUMNS_LEGACY = `${PUBLIC_USER_COLUMNS_LEGACY}, email`;
+const OWN_USER_COLUMNS_MIN = `${PUBLIC_USER_COLUMNS_MIN}, email`;
 
-function isMissingColumnError(err: any, columnName: string): boolean {
+function isMissingColumnError(err: any, columnName?: string): boolean {
   if (!err) return false;
   const code = String(err.code || '').toUpperCase();
   const msg = String(err.message || err.details || '').toLowerCase();
+  if (!columnName) {
+    return (
+      code === '42703' ||
+      code === 'PGRST204' ||
+      msg.includes('does not exist') ||
+      (msg.includes('could not find') && msg.includes('column'))
+    );
+  }
   return (
     code === '42703' ||
     code === 'PGRST204' ||
@@ -1135,7 +1146,12 @@ function isMissingRpcError(err: any): boolean {
   if (!err) return false;
   const code = String(err.code || '').toUpperCase();
   const msg = String(err.message || '').toLowerCase();
-  return code === '42883' || code === 'PGRST202' || msg.includes('could not find the function');
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
 }
 
 function formatStableBannerUrl(rawUrl: unknown, updatedAt?: unknown): string {
@@ -1397,14 +1413,24 @@ export async function syncUserProfile(
         .eq('id', userId)
         .maybeSingle();
 
-      if (selectError && isMissingColumnError(selectError, 'banner_url')) {
+      if (selectError && isMissingColumnError(selectError)) {
         const legacyRes = await supabase
           .from('users')
           .select(OWN_USER_COLUMNS_LEGACY)
           .eq('id', userId)
           .maybeSingle();
-        existing = legacyRes.data as any;
-        selectError = legacyRes.error;
+        if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+          const minRes = await supabase
+            .from('users')
+            .select(OWN_USER_COLUMNS_MIN)
+            .eq('id', userId)
+            .maybeSingle();
+          existing = minRes.data as any;
+          selectError = minRes.error;
+        } else {
+          existing = legacyRes.data as any;
+          selectError = legacyRes.error;
+        }
       }
 
       if (selectError) {
@@ -1766,14 +1792,24 @@ export async function fetchPublicUserBanner(
         .select('id, banner_url, updated_at')
         .eq('id', cleanId)
         .maybeSingle();
-      if (error && isMissingColumnError(error, 'banner_url')) {
-        const coverRes = await supabase
+      if (error && isMissingColumnError(error)) {
+        const noTsRes = await supabase
           .from('users')
-          .select('id, cover_url, updated_at')
+          .select('id, banner_url')
           .eq('id', cleanId)
           .maybeSingle();
-        data = coverRes.data as any;
-        error = coverRes.error;
+        if (noTsRes.error && isMissingColumnError(noTsRes.error, 'banner_url')) {
+          const coverRes = await supabase
+            .from('users')
+            .select('id, cover_url')
+            .eq('id', cleanId)
+            .maybeSingle();
+          data = coverRes.data as any;
+          error = coverRes.error;
+        } else {
+          data = noTsRes.data as any;
+          error = noTsRes.error;
+        }
       }
       if (error) {
         logDbFailure('users', 'select:banner_by_id', error);
@@ -1794,14 +1830,24 @@ export async function fetchPublicUserBanner(
         .select('id, banner_url, updated_at')
         .ilike('username', cleanUsername)
         .maybeSingle();
-      if (unameErr && isMissingColumnError(unameErr, 'banner_url')) {
-        const coverRes = await supabase
+      if (unameErr && isMissingColumnError(unameErr)) {
+        const noTsRes = await supabase
           .from('users')
-          .select('id, cover_url, updated_at')
+          .select('id, banner_url')
           .ilike('username', cleanUsername)
           .maybeSingle();
-        byUname = coverRes.data as any;
-        unameErr = coverRes.error;
+        if (noTsRes.error && isMissingColumnError(noTsRes.error, 'banner_url')) {
+          const coverRes = await supabase
+            .from('users')
+            .select('id, cover_url')
+            .ilike('username', cleanUsername)
+            .maybeSingle();
+          byUname = coverRes.data as any;
+          unameErr = coverRes.error;
+        } else {
+          byUname = noTsRes.data as any;
+          unameErr = noTsRes.error;
+        }
       }
       if (unameErr) {
         logDbFailure('users', 'select:banner_by_username', unameErr);
@@ -1892,20 +1938,32 @@ export async function getUserProfile(
     const cols = isOwnLookup ? OWN_USER_COLUMNS : PUBLIC_USER_COLUMNS;
     const colsLegacy = isOwnLookup ? OWN_USER_COLUMNS_LEGACY : PUBLIC_USER_COLUMNS_LEGACY;
 
+    const colsMin = isOwnLookup ? OWN_USER_COLUMNS_MIN : PUBLIC_USER_COLUMNS_MIN;
+
     if (cleanId) {
       let { data, error } = await supabase
         .from('users')
         .select(cols)
         .eq('id', cleanId)
         .maybeSingle();
-      if (error && isMissingColumnError(error, 'banner_url')) {
+      if (error && isMissingColumnError(error)) {
         const legacyRes = await supabase
           .from('users')
           .select(colsLegacy)
           .eq('id', cleanId)
           .maybeSingle();
-        data = legacyRes.data as any;
-        error = legacyRes.error;
+        if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+          const minRes = await supabase
+            .from('users')
+            .select(colsMin)
+            .eq('id', cleanId)
+            .maybeSingle();
+          data = minRes.data as any;
+          error = minRes.error;
+        } else {
+          data = legacyRes.data as any;
+          error = legacyRes.error;
+        }
       }
       if (error) logDbFailure('users', 'select:by_id', error);
       if (data) return mapUserRow(data, { includeEmail: isOwnLookup });
@@ -1921,14 +1979,24 @@ export async function getUserProfile(
         .select(PUBLIC_USER_COLUMNS)
         .ilike('username', cleanUname)
         .maybeSingle();
-      if (unameErr && isMissingColumnError(unameErr, 'banner_url')) {
+      if (unameErr && isMissingColumnError(unameErr)) {
         const legacyRes = await supabase
           .from('users')
           .select(PUBLIC_USER_COLUMNS_LEGACY)
           .ilike('username', cleanUname)
           .maybeSingle();
-        byUname = legacyRes.data as any;
-        unameErr = legacyRes.error;
+        if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+          const minRes = await supabase
+            .from('users')
+            .select(PUBLIC_USER_COLUMNS_MIN)
+            .ilike('username', cleanUname)
+            .maybeSingle();
+          byUname = minRes.data as any;
+          unameErr = minRes.error;
+        } else {
+          byUname = legacyRes.data as any;
+          unameErr = legacyRes.error;
+        }
       }
       if (unameErr) logDbFailure('users', 'select:by_username', unameErr);
       if (byUname) return mapUserRow(byUname, { includeEmail: false });
@@ -1945,14 +2013,24 @@ export async function getUserProfile(
         .select(OWN_USER_COLUMNS)
         .eq('email', cleanEmail)
         .maybeSingle();
-      if (emailErr && isMissingColumnError(emailErr, 'banner_url')) {
+      if (emailErr && isMissingColumnError(emailErr)) {
         const legacyRes = await supabase
           .from('users')
           .select(OWN_USER_COLUMNS_LEGACY)
           .eq('email', cleanEmail)
           .maybeSingle();
-        byEmail = legacyRes.data as any;
-        emailErr = legacyRes.error;
+        if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+          const minRes = await supabase
+            .from('users')
+            .select(OWN_USER_COLUMNS_MIN)
+            .eq('email', cleanEmail)
+            .maybeSingle();
+          byEmail = minRes.data as any;
+          emailErr = minRes.error;
+        } else {
+          byEmail = legacyRes.data as any;
+          emailErr = legacyRes.error;
+        }
       }
       if (emailErr) logDbFailure('users', 'select:by_email', emailErr);
       if (byEmail) return mapUserRow(byEmail, { includeEmail: true });
@@ -1972,14 +2050,23 @@ export async function loadUsers(): Promise<User[]> {
       .select(PUBLIC_USER_COLUMNS)
       .order('updated_at', { ascending: false })
       .limit(500);
-    if (error && isMissingColumnError(error, 'banner_url')) {
+    if (error && isMissingColumnError(error)) {
       const legacyRes = await supabase
         .from('users')
         .select(PUBLIC_USER_COLUMNS_LEGACY)
         .order('updated_at', { ascending: false })
         .limit(500);
-      data = legacyRes.data as any;
-      error = legacyRes.error;
+      if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+        const minRes = await supabase
+          .from('users')
+          .select(PUBLIC_USER_COLUMNS_MIN)
+          .limit(500);
+        data = minRes.data as any;
+        error = minRes.error;
+      } else {
+        data = legacyRes.data as any;
+        error = legacyRes.error;
+      }
     }
     if (error) {
       logDbFailure('users', 'select:list', error);
@@ -2795,14 +2882,24 @@ export async function loadFollowersList(userId: string, username?: string): Prom
       .from('users')
       .select(PUBLIC_USER_COLUMNS)
       .in('id', ids);
-    if (usersErr && isMissingColumnError(usersErr, 'banner_url')) {
+    if (usersErr && isMissingColumnError(usersErr)) {
       const legacyRes = await supabase
         .from('users')
         .select(PUBLIC_USER_COLUMNS_LEGACY)
         .in('id', ids);
-      usersData = legacyRes.data as any;
-      usersErr = legacyRes.error;
-      usersStatus = legacyRes.status;
+      if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+        const minRes = await supabase
+          .from('users')
+          .select(PUBLIC_USER_COLUMNS_MIN)
+          .in('id', ids);
+        usersData = minRes.data as any;
+        usersErr = minRes.error;
+        usersStatus = minRes.status;
+      } else {
+        usersData = legacyRes.data as any;
+        usersErr = legacyRes.error;
+        usersStatus = legacyRes.status;
+      }
     }
     if (usersErr) {
       logDbFailure('users', 'select:followers_profiles', usersErr, usersStatus, PUBLIC_USER_COLUMNS);
@@ -2834,14 +2931,24 @@ export async function loadFollowingList(userId: string, username?: string): Prom
       .from('users')
       .select(PUBLIC_USER_COLUMNS)
       .in('id', ids);
-    if (usersErr && isMissingColumnError(usersErr, 'banner_url')) {
+    if (usersErr && isMissingColumnError(usersErr)) {
       const legacyRes = await supabase
         .from('users')
         .select(PUBLIC_USER_COLUMNS_LEGACY)
         .in('id', ids);
-      usersData = legacyRes.data as any;
-      usersErr = legacyRes.error;
-      usersStatus = legacyRes.status;
+      if (legacyRes.error && isMissingColumnError(legacyRes.error)) {
+        const minRes = await supabase
+          .from('users')
+          .select(PUBLIC_USER_COLUMNS_MIN)
+          .in('id', ids);
+        usersData = minRes.data as any;
+        usersErr = minRes.error;
+        usersStatus = minRes.status;
+      } else {
+        usersData = legacyRes.data as any;
+        usersErr = legacyRes.error;
+        usersStatus = legacyRes.status;
+      }
     }
     if (usersErr) {
       logDbFailure('users', 'select:following_profiles', usersErr, usersStatus, PUBLIC_USER_COLUMNS);
